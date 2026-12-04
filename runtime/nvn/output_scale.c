@@ -22,6 +22,7 @@
 
 #include "../framepace.h"
 #include "../hle.h"
+#include "../pc_vr.h"
 #include "../platform.h"
 #include "../settings.h"
 #include "../window_size.h"  // (winsize_refresh_rate: the display's rate, the dynamic resolution's default target)
@@ -470,6 +471,12 @@ static volatile float g_window_shape = 1;  // the window's shape over 16:9, wide
 static uint32_t g_world_proj[4];  // tan(fovy / 2), aspect, near, far of the world camera's last matrix (rt_persp), float bits
 
 void output_scale(double dw, double dh, bool reshape_allowed, OutScale *o) {
+    if (pc_vr_output_scale(dw, dh, o)) {
+        g_out_lines = (int)dh;
+        g_window_shape = g_view_shape = g_fov = 1.0f;
+        g_map_extra_y = 0;
+        return;
+    }
     {   // (the window's size changed: the dynamic resolution's steps were chosen for the old one, start over)
         static double last_w, last_h;
         if (last_w > 0 && (dw != last_w || dh != last_h)) dynamic_res_reset();
@@ -749,6 +756,7 @@ void rt_jitter_set_size(uint32_t w, uint32_t h) {
 }
 
 bool rt_jitter_on(void) {
+    if (pc_vr_enabled()) return false;
     static int env = -2;
     if (env == -2) env = getenv("SAVAGEWIND_JITTER") ? atoi(getenv("SAVAGEWIND_JITTER")) != 0 : -1;
     return env >= 0 ? env : rt_temporal();
@@ -779,6 +787,7 @@ int rt_antialias(void) {
     uint64_t frame = n ? renderer_present_count() : 0;
     for (int i = 0; i < n; i++)
         if (frame >= at[i]) r = mode[i];
+    if (r == AA_TAA && pc_vr_enabled()) r = AA_SMAA;
     return r;
 }
 

@@ -19,6 +19,7 @@
 #include "../nvn/renderer.h"
 #include "../settings.h"
 #include "../input_bind.h"
+#include "../pc_vr.h"
 #include "../framepace.h"
 #include "../motion.h"
 #include "../pc_gyro_scene.h"
@@ -98,7 +99,7 @@ static _Atomic bool win_focused = true;  // main thread writes; guest input poll
 
 // The whole controller device stays live with the window in the background (Controls); keyboard and mouse do not.
 static bool pad_focused(void) {
-    return win_focused || g_settings.controller_unfocused;
+    return win_focused || g_settings.controller_unfocused || pc_vr_controller_without_focus();
 }
 
 // Host keys / buttons held by a test script (SAVAGEWIND_HOST_INPUT, input_frame): they go through the bindings

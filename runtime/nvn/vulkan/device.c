@@ -39,6 +39,7 @@
 #include "../output_scale.h"
 #include "../renderer.h"
 #include "dlss.h"
+#include "vr_device_hooks.inc"
 
 // SAVAGEWIND_VK_API12=1: the driver used as a Vulkan 1.2 one (api12_usable below)
 static int api12_forced(void) {  // (0: no, 1: yes, 2: and without dynamic rendering)
@@ -87,9 +88,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
                 (unsigned long long)renderer_present_count());
         return VK_FALSE;
     }
-    static int n;
-    if (sev >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && n++ < 500) {
-        LOG("[vk] %s\n", d->pMessage);
+    static atomic_uint n;
+    if (sev >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT && atomic_fetch_add(&n, 1) < 500) {
+        LOG("[vk] id=%s xr-call=%s %s\n", d->pMessageIdName ? d->pMessageIdName : "unknown",
+            xr_runtime_current_call(), d->pMessage);
         // SAVAGEWIND_VK_VALIDATION_BT=1: the call stack of each error (with SAVAGEWIND_VK_RECORDER=0 it is the caller's)
         static int bt = -1;
         if (bt < 0) bt = getenv("SAVAGEWIND_VK_VALIDATION_BT") != NULL;
@@ -106,6 +108,7 @@ static void create_instance(void) {
     // late. (Read when the driver loads, just below; an MVK_CONFIG_* set by the player wins.)
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
 #endif
+    vr_discover_runtime();
     Uint32 n_sdl = 0;
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
     const char *ext[28];
@@ -175,8 +178,8 @@ static void create_instance(void) {
                                .flags = g_portability ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.inst);
-    if (r != VK_SUCCESS && validate) {
+    VkResult r = vr_create_instance(&ci, &g_vk.inst);
+    if (r != VK_SUCCESS && validate && !pc_vr_enabled()) {
         LOG("[vk] validation layer unavailable (%d); continuing without\n", r);
         ci.enabledLayerCount = 0;
         ci.enabledExtensionCount--;
@@ -268,6 +271,7 @@ static void vk13_load(void) {
 // Discrete GPU first (SAVAGEWIND_GPU=<index> picks one), needs Vulkan 1.3 (or 1.2 with the extensions above) and a
 // queue that can present.
 static void pick_device(void) {
+    const VkPhysicalDevice xr_physical = vr_select_physical_device();
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(g_vk.inst, &n, NULL);
     if (!n) FATAL("no Vulkan device\n");
@@ -295,6 +299,10 @@ static void pick_device(void) {
                 why_add(why, sizeof why, " %s: its driver has Vulkan 1.2 without %s.", p.deviceName, lacks);
                 continue;
             }
+        }
+        if (pc_vr_enabled() && pd[i] != xr_physical) {
+            why_add(why, sizeof why, " %s: OpenXR selected a different GPU.", p.deviceName);
+            continue;
         }
         // Check presentation before scoring: a headless adapter must not hide a usable GPU.
         uint32_t nq = 0;
@@ -362,7 +370,8 @@ static void pick_device(void) {
         LOG("[vk] queue family %u: flags %#x, queues %u, present %s, sparse binding %s\n", i, qp[i].queueFlags,
             qp[i].queueCount, present ? "yes" : "no",
             (qp[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) ? "yes" : "no");
-        if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) {
+        if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present &&
+            (!pc_vr_enabled() || qp[i].queueCount >= 2)) {
             g_vk.qfam = i;
             g_vk.qfam_count = qp[i].queueCount;
             g_vk.sparse_queue = (qp[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
@@ -370,7 +379,9 @@ static void pick_device(void) {
         }
     }
     free(qp);
-    if (g_vk.qfam == UINT32_MAX) FATAL("no graphics+present queue\n");
+    if (g_vk.qfam == UINT32_MAX)
+        FATAL("no graphics+compute+present queue family%s\n", pc_vr_enabled() ?
+              " with a spare OpenXR queue; shared-queue synchronization is not implemented" : "");
     LOG("[vk] using %s\n", g_vk.props.deviceName);
     // Colour images with a list of their view formats (textures.c create_image), on integrated GPUs by default: there
     // the memory traffic it saves pays (Radeon 660M; LAS Recomp 03ee802f measured an Intel UHD 770 faster and an
@@ -1107,6 +1118,7 @@ static void create_device(void) {
         }
     }
     VkPhysicalDeviceFeatures *b = &f.features, *h = &have.features;
+    vr_enable_device_features(b, h);
     b->independentBlend = h->independentBlend;
     b->dualSrcBlend = h->dualSrcBlend;
     b->fillModeNonSolid = h->fillModeNonSolid;
@@ -1272,7 +1284,7 @@ static void create_device(void) {
     // fullscreen and windowed, at 120 fps with VSync and unlimited, the same or 1-3 fps more than with the second
     // queue. SAVAGEWIND_VK_PRESENT_THREAD=1: two queues and the present thread, as before (testing).
     const char *pt_env = getenv("SAVAGEWIND_VK_PRESENT_THREAD");
-    bool two_q = g_vk.qfam_count >= 2 && pt_env && strcmp(pt_env, "0") != 0;
+    bool two_q = g_vk.qfam_count >= (pc_vr_enabled() ? 3u : 2u) && (pt_env ? strcmp(pt_env, "0") != 0 : pc_vr_enabled());
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio};
     {   // (each once: NGX's list, above, may name one the device enables for itself below)
@@ -1286,7 +1298,8 @@ static void create_device(void) {
     }
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+    uint32_t xr_queue_index = 0;
+    VK_CHECK(vr_create_device_and_bind(&di, &xr_queue_index, two_q));
     free(ep);  // (read up to here: extended dynamic state and the FSR 4 checks above, #488)
     vk13_load();
     rtr_device_ready(rtr);
@@ -1303,7 +1316,8 @@ static void create_device(void) {
     }
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
     g_vk.present_queue = g_vk.queue;
-    if (qi.queueCount == 2) vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 1, &g_vk.present_queue);
+    if (two_q) vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 1, &g_vk.present_queue);
+    vr_bind_vulkan_session(xr_queue_index);
     if (plat_guest_sparse_heap_enabled()) {
         sparse_host_import_probe();
     }
@@ -2919,6 +2933,7 @@ static bool frame_begin(const float clear[4], bool hdr_game) {
         LOG("[window] %s (frame %llu)\n", covered ? "covered: not drawn to" : "drawn to again", (unsigned long long)renderer_present_count());
     }
     if (!w || !h || (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) || covered) return false;
+    if (pc_vr_enabled() && !vr_mirror_window_drawn(renderer_present_count() + 1)) return false;  // (PC VR experiment: as minimised)
     uint64_t tp = SDL_GetTicksNS();
     { SW_ZONE("present/wait_room"); present_wait_room(); }
     g_present_split[4] += SDL_GetTicksNS() - tp;
@@ -3261,6 +3276,7 @@ static int fg_mode(void) {
         const char *e = getenv("SAVAGEWIND_FG");
         forced = !e ? -1 : !strcmp(e, "dlss") ? FG_DLSS : !strcmp(e, "fsr3") ? FG_FSR3 : !strcmp(e, "off") ? FG_OFF : atoi(e);
     }
+    if (pc_vr_enabled()) return 0;  // (PC VR: the XR owner reprojects at the display's rate; no generated frames)
     int mode = forced >= 0 ? forced : g_settings.frame_gen;
     if (mode <= FG_OFF || mode >= FG_COUNT) return 0;
     // (Video > Advanced > Dynamic resolution measured no net gain from frame generation on this machine: leave it off
@@ -3674,8 +3690,9 @@ static void present_locked(NvnTexture *t) {
         }
         vk_frame_end(shot ? "build/window.png" : wpath[0] ? wpath : fg_real_shot[0] ? fg_real_shot : NULL);
         fg_real_shot[0] = 0;
-        if (shot && getenv("SAVAGEWIND_EXIT_AFTER_SHOT")) { fflush(stderr); _exit(0); }
+        if (shot && getenv("SAVAGEWIND_EXIT_AFTER_SHOT")) vr_exit_after_screenshot();
     } else {
+        vr_mirror_undrawn_frame_scales(total_frames + 1);  // (PC VR: the scales a drawn frame sets above)
         renderer_submit();
     }
 presented:
@@ -3874,7 +3891,7 @@ presented:
                  (unsigned long long)total_frames);
         renderer_save_texture_tex(b, path);
         // a series (SCREENSHOT_FROM) runs on until SAVAGEWIND_WINDOW_SHOT exits
-        if (getenv("SAVAGEWIND_EXIT_AFTER_SHOT") && !shot_from) { fflush(stderr); _exit(0); }
+        if (getenv("SAVAGEWIND_EXIT_AFTER_SHOT") && !shot_from) vr_exit_after_screenshot();
     }
     double now = SDL_GetTicks() / 1000.0;
     static double fps_iv = -1, prev_present, max_gap;
@@ -3928,6 +3945,7 @@ static void vk_close_gate(void) {
 }
 
 static void quick_exit_handler(void) {
+    xr_runtime_shutdown();
     static int trace = -1;
     if (trace < 0) trace = getenv("SAVAGEWIND_VK_TRACE") != NULL;
     // (exit) producers that take no GPU lock stop first (vk_close_gate); the NVN queue thread takes the lock per op, so it can't be waited on under it.
@@ -4053,6 +4071,7 @@ void ui_window_init(void) {
     create_swapchain();
     vk_exec_init();
     vk_shaders_init();
+    vr_register_exit_handler(quick_exit_handler);
 }
 
 SDL_Window *ui_window(void) { return window; }
@@ -4084,6 +4103,7 @@ void backend_init(void) {
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)
 void backend_reset(void) {
+    xr_runtime_reset_game();
     if (!g_vk.dev) return;
     vk_present_idle();
     rec_drain();
@@ -4141,6 +4161,7 @@ int ui_run(void) {
             if (e.type == SDL_EVENT_QUIT) {
                 quit_log();
                 vk_close_gate();  // stop producers before exit(0)
+                xr_runtime_shutdown(); // Still outside C/C++ atexit destruction.
                 exit(0);
             }
             window_event_log(&e);
@@ -4173,7 +4194,10 @@ int ui_run(void) {
 
 // (game threads present while others submit; the window loop re-presents)
 void backend_present(NvnTexture *t) {
+    const uint64_t game_present_id = vr_present_begin();
     gpu_lock();
     present_locked(t);
+    vr_present_offer(game_present_id);
     gpu_unlock();
+    vr_present_end(game_present_id);
 }

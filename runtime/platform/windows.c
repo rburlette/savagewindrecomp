@@ -39,6 +39,13 @@ static atomic_uint_fast64_t sparse_heap_pages[SPARSE_HEAP_BITMAP_WORDS];
 static bool sparse_heap_enabled;
 static bool sparse_heap_configured;
 
+// hle/labo_guest_memory.h caches pages it found accessible for one generation. Anything that can take access away
+// from guest pages bumps it before (entries cached so far expire) and after (entries cached meanwhile expire).
+// Plain acquire load avoids a LOCK CMPXCHG cache-line bounce on every guest read across audio/game/render threads.
+static atomic_uint_fast64_t g_access_generation = 1;
+uint64_t plat_guest_access_generation(void) { return atomic_load_explicit(&g_access_generation, memory_order_acquire); }
+static void access_may_shrink(void) { atomic_fetch_add_explicit(&g_access_generation, 1, memory_order_seq_cst); }
+
 static void sparse_heap_note_commit(uint64_t addr, uint64_t size) {
     if (!size || addr >= sparse_heap_base + sparse_heap_size ||
         (addr < sparse_heap_base && size <= sparse_heap_base - addr)) return;
@@ -118,11 +125,14 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *ep) {
             extern uint64_t rt_watch_after_write(uint64_t addr, uint64_t value);
             uint64_t moved = rt_watch_after_write(t_written, v);
             DWORD o;
+            access_may_shrink();
             if (moved && moved != close) VirtualProtect((void *)(uintptr_t)moved, PLAT_PAGE, PAGE_NOACCESS, &o);
             t_written = 0;
         }
         DWORD old;
+        access_may_shrink();
         VirtualProtect((void *)(uintptr_t)close, PLAT_PAGE, PAGE_NOACCESS, &old);
+        access_may_shrink();
         t_reclose_page = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -182,12 +192,14 @@ int plat_any_written(uint64_t addr, uint64_t size) {
 
 // Decommit everything: the range stays reserved, and pages come back zeroed when committed again (lazily).
 bool plat_reset_guest(uint64_t lo, uint64_t hi) {
-    bool ok = VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
+    access_may_shrink();
+    const bool ok = VirtualFree((void *)(uintptr_t)lo, hi - lo, MEM_DECOMMIT) != 0;
     if (ok) {
         atomic_fetch_add_explicit(&guest_commit_gen, 1, memory_order_relaxed);
         if (lo < sparse_heap_base + sparse_heap_size && hi > sparse_heap_base)
             sparse_heap_clear_pages();
     }
+    access_may_shrink();
     return ok;
 }
 
@@ -257,13 +269,20 @@ bool plat_committed_range(uint64_t addr, uint64_t end, uint64_t *a, uint64_t *e)
 
 void plat_decommit(uint64_t addr, uint64_t size) {
     uint64_t a = (addr + 0xFFF) & ~0xFFFull, e = (addr + size) & ~0xFFFull;  // (whole pages inside the range only)
-    if (e > a && a >= g_lo && e <= g_hi) VirtualFree((void *)(uintptr_t)a, e - a, MEM_DECOMMIT);
+    if (e > a && a >= g_lo && e <= g_hi) {
+        access_may_shrink();
+        VirtualFree((void *)(uintptr_t)a, e - a, MEM_DECOMMIT);
+        access_may_shrink();
+    }
 }
 
 int plat_protect(uint64_t addr, uint64_t size, int prot) {
     DWORD p = prot == PLAT_PROT_NONE ? PAGE_NOACCESS : prot == PLAT_PROT_READ ? PAGE_READONLY : PAGE_READWRITE, old;
     if (addr >= g_lo && addr < g_hi) plat_commit(addr, size);
-    return VirtualProtect((void *)(uintptr_t)addr, size, p, &old) ? 0 : -1;
+    access_may_shrink();
+    const int r = VirtualProtect((void *)(uintptr_t)addr, size, p, &old) ? 0 : -1;
+    access_may_shrink();
+    return r;
 }
 
 // ---- time

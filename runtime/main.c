@@ -188,6 +188,7 @@ static void boot(const char *root) {
     dispatch_init();
     { extern void rupees_start(void); rupees_start(); }  // (Cheats > Infinite rupees, `rupees`: runtime/rupees.c)
     { extern void collectibles_start(void); collectibles_start(); }  // (Cheats > Collectible hints on the map: collectibles.c)
+    { extern void pc_vr_stereo_init(void); pc_vr_stereo_init(); }
     { extern void jpeg_debug_init(void); jpeg_debug_init(); }
 
     uint32_t stack_size = 0x100000;

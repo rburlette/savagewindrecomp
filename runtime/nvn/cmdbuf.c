@@ -7,6 +7,7 @@
 #include "live_list.h"
 #include "ksync.h"
 #include "nvn.h"
+#include "pc_vr_command_tags.h"
 #include "cbreg.h"
 
 #define JUMP_RESERVE (sizeof(CmdRec) + 8)
@@ -405,6 +406,7 @@ static CmdRec *record(Cpu *c, uint32_t op, uint32_t extra, Snap *s) {
     CmdRec *r = rec(c, cb_of(s->x[0]), op, extra);
     memcpy(r->x, s->x + 1, sizeof r->x);
     memcpy(r->f, s->f, sizeof r->f);
+    pc_vr_cmdbuf_tag(r, op, s->x[0]);
     return r;
 }
 // record with a copy of `len` bytes from the guest pointer in argument `arg`
@@ -645,6 +647,7 @@ NVN(nvnCommandBufferDiscardDepthStencil) { (void)c; }
 // ---- draws (all integer arguments fit in x1..x7)
 NVN(nvnCommandBufferDrawArrays) { Snap s = snap(c); CmdRec *r = record(c, CMD_DRAW_ARRAYS, 0, &s); r->x[3] = 0; r->x[4] = 1; }
 NVN(nvnCommandBufferDrawArraysInstanced) { Snap s = snap(c); record(c, CMD_DRAW_ARRAYS, 0, &s); }
+
 // Debug: SAVAGEWIND_TRACE_COUNT=<n> logs the guest call chain of indexed draws with n indices.
 static void trace_draw(Cpu *c, uint64_t count) {
     static long want = -2;

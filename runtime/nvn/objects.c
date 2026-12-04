@@ -11,6 +11,9 @@
 #include "../platform.h"
 #include "../prof.h"
 #include "../perfmon.h"
+#include "../pc_vr.h"
+#include "../pc_vr_pace.h"
+#include "../xr/xr_runtime.h"
 #include "nvn.h"
 #include "output_scale.h"  // (dynamic_res_tick: Video > Advanced > Dynamic resolution)
 
@@ -222,6 +225,7 @@ static void qop_run(const QOp *o) {
         break;
     case QOP_FENCE: { NvnSync *s = o->p; s->seq = renderer_fence_seq(); s->signaled = 1; break; }
     case QOP_PRESENT:
+        pc_vr_present_set_id(o->a);
         backend_present(o->p);
         if (frame_split()) frame_split_log();
         break;
@@ -1257,6 +1261,13 @@ static void present_pace(int interval) {
     static int cap = -1;
     static uint64_t last;
     if (cap < 0) cap = getenv("SAVAGEWIND_FPS_CAP") ? atoi(getenv("SAVAGEWIND_FPS_CAP")) : 60;
+    PcVrPacedFrame paced;  // PC VR on the headset's grid (pc_vr_pace.h): its wait in place of the one below
+    if (pc_vr_pace_frame(framepace_on() ? framepace_period_ns() : 0, &paced)) {
+        g_pace_sleep_ns += paced.slept_ns;
+        last = paced.started_ns;
+        framepace_presented(paced.started_ns, paced.on_grid);
+        return;
+    }
     uint64_t period;
     if (framepace_on()) period = framepace_period_ns();
     else {
@@ -1277,31 +1288,40 @@ NVN(nvnQueuePresentTexture) {
     SW_ZONE("nvnQueuePresentTexture");
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
+    NvnTexture *tex = (i >= 0 && i < w->num) ? HOST(NvnTexture, w->textures[i]) : NULL;
+    static _Atomic uint64_t xr_game_present;
+    const uint64_t game_present_id = tex ? atomic_fetch_add(&xr_game_present, 1) + 1 : 0;
+    if (game_present_id) xr_runtime_notify_game_present(game_present_id);
     static int logged = -1;
     if (logged != w->interval) { logged = w->interval; LOG("[nvn] window present interval %d\n", w->interval); }
     TL("present (pace)");
-    present_pace(w->interval);
+    const bool pace_after = pc_vr_pace_on();  // (pc_vr_pace.h: the wait comes after the present is handed on)
+    if (!pace_after) present_pace(w->interval);
     if (frame_split()) g_fs_pace = plat_now_ns();
     perfmon_frame();
     {   // Video > Advanced > Dynamic resolution: the scene's size or the upscaler's factor follows the frame rate
         // (nvn/output_scale.c). With frame generation on, the presented rate (generated frames included) is what it
         // holds; frame generation itself is left alone unless it has no net gain.
         static PerfStats ps;
-        perfmon_snapshot(&ps);
+        // (PC VR: only while the Dynamic mode is in use. The first snapshot starts a thread that polls the graphics
+        // card's and the firmware's sensors twice a second for the rest of the run, and no frames are generated.)
+        if (!pc_vr_enabled() || dynamic_res_active()) perfmon_snapshot(&ps);
         // (fps_generated counts the frames made in the last second: a steadier signal than g_fg_active, which is
         // just whether the last present was a generated one)
         dynamic_res_tick(ps.fps, ps.fps_generated, ps.fps_generated > 0);
     }
     TL("present (backend)");
     if (async_exec()) {
-        if (i >= 0 && i < w->num) queue_put(QOP_PRESENT, 0, HOST(NvnTexture, w->textures[i]));
+        if (tex) queue_put(QOP_PRESENT, game_present_id, tex);
         TL("present queued");
+        if (pace_after) present_pace(w->interval);
         return;
     }
     if (host_work()) kernel_host_work_begin();
-    if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
+    if (tex) { pc_vr_present_set_id(game_present_id); backend_present(tex); }
     if (host_work()) kernel_host_work_end();
     TL("presented");
+    if (pace_after) present_pace(w->interval);
 }
 
 // ================================================================== small state objects

@@ -14,6 +14,7 @@
 
 #include "game_cpu.h"
 #include "game_sites.h"
+#include "pc_vr_gamelib.h"
 #include "paths.h"
 #include "rt.h"
 #include "settings.h"
@@ -92,6 +93,7 @@ static bool take_sites(const GameLibTables *t) {
         }
         *(uint64_t *)((char *)&g_site + want[i].off) = t->sites[k].addr;
     }
+    pc_vr_take_sites(t);
     g_game_version = t->version;
     return true;
 }

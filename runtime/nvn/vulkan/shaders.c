@@ -12,6 +12,7 @@
 #include "../../hash.h"
 #include "../shader_archive.h"
 #include "shaders.h"
+#include "vr_shaders_hooks.inc"
 
 // What the translated shaders depend on besides their binaries: the translator's sources (maxwell_translator_id)
 // and the GLSL -> SPIR-V step's (vk_spirv_id). Caches built from translated shaders (cache/xlate, the pipeline cache,
@@ -461,6 +462,7 @@ static uint64_t xlate_id_as(const char *id, const uint8_t *code, size_t max_size
         float g[2] = {maxwell_star_gain, maxwell_star_size};
         h = hash64(h, g, sizeof g);
     }
+    vr_xlate_hash_extra(code, hd->bin_size, stage, &h);
     return h ? h : 1;
 }
 
@@ -509,7 +511,7 @@ int vk_precompile_one(const uint8_t *code, size_t max_size, int stage, const Sha
     ShaderInfo *si = xlate_load(h, &hd, stage);
     bool made = false;
     if (!si) {
-        si = maxwell_translate(code, max_size, stage, key);
+        si = translate_stage(code, max_size, stage, key, hd.bin_size);
         if (!si->msl) {
             snprintf(why, nwhy, "translation failed: %s", si->error);
             maxwell_free(si);
@@ -544,7 +546,7 @@ ShaderInfo *vk_translate_peek(const uint8_t *code, size_t max_size, int stage, c
 }
 
 ShaderInfo *vk_translate_cached(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key) {
-    if (xlate_off()) return maxwell_translate(code, max_size, stage, key);
+    if (xlate_off()) return translate_stage(code, max_size, stage, key, maxwell_binary_size(code, max_size, stage));
     XlateHeader hd;
     uint64_t h = xlate_id(code, max_size, stage, key, &hd);
     pthread_mutex_lock(&xlate_lock);
@@ -556,7 +558,7 @@ ShaderInfo *vk_translate_cached(const uint8_t *code, size_t max_size, int stage,
     keylog_add(code, max_size, stage, key);
     si = xlate_load(h, &hd, stage);
     if (si && getenv("SAVAGEWIND_XLATE_VERIFY")) {  // (debugging) the cached translation is the one the translator gives
-        ShaderInfo *f = maxwell_translate(code, max_size, stage, key);
+        ShaderInfo *f = translate_stage(code, max_size, stage, key, hd.bin_size);
         ShaderInfo a = *si, b = *f;
         a.msl = b.msl = NULL;
         bool same = f->msl && !strcmp(f->msl, si->msl) && !memcmp(&a, &b, sizeof a);
@@ -570,7 +572,7 @@ ShaderInfo *vk_translate_cached(const uint8_t *code, size_t max_size, int stage,
         maxwell_free(f);
     }
     if (!si) {
-        si = maxwell_translate(code, max_size, stage, key);
+        si = translate_stage(code, max_size, stage, key, hd.bin_size);
         if (!si->msl) return si;
         hd.msl_len = (uint32_t)strlen(si->msl);
         xlate_store(h, &hd, si);

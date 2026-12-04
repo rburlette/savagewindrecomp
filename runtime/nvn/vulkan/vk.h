@@ -126,6 +126,7 @@ typedef struct TexBackend {
     uint32_t width, height, depth, layers, levels, samples;
     VkImageAspectFlags aspect;
     bool gpu_owned, uploaded, dynamic;
+    bool vr_screen_capture;  // PC VR: target holds pixels copied/filtered from the live screen (final image)
     bool slices_renderable;  // 3D image made 2D-array compatible: its slices are render targets
     bool not_attachable;     // made without a color or depth/stencil attachment usage (vk_view: no render view)
     bool cube_ok;            // made cube compatible: cube and cube-array views allowed
@@ -258,6 +259,11 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
 // ---- device / window (device.c)
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
 bool vk_replace_file(const char *tmp, const char *path);  // rename over an existing file, atomically
+
+#ifdef SAVAGEWIND_PC_VR
+VkResult vk_vr_device_wait_idle(VkDevice device);
+#define vkDeviceWaitIdle(device) vk_vr_device_wait_idle(device)
+#endif
 
 #ifdef __cplusplus
 }  // extern "C"

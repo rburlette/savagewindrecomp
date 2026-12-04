@@ -903,7 +903,8 @@ def _frustum_load(word, regs, what):
 
 def _proj_update(gen, a):
     assert _word(gen, a) == 0x39402008, hex(_word(gen, a))  # ldrb w8, [x0, #8]
-    return f'c->x[8] = 1;  /* {a:#x}: ldrb w8, [x0, #8] (projection update: dirty, always) */'
+    return ('{ extern uint32_t rt_proj_dirty(uint64_t); c->x[8] = rt_proj_dirty(c->x[0]); }'
+            f'  /* {a:#x}: ldrb w8, [x0, #8] (projection update: dirty, always outside PC VR) */')
 
 
 # ... and its load of the view's offset (+0xb4 x, +0xb8 y: a frustum moved by a fraction of its width and height; the
@@ -1973,3 +1974,7 @@ def table(sites):
         else:
             raise AssertionError('sites %s share %#x: give them a SHARED patch' % (', '.join(names), addr))
     return out
+
+
+import pc_vr_patches
+PATCHES.update(pc_vr_patches.PATCHES)
