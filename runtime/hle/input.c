@@ -291,6 +291,7 @@ static void recompute_pad(void) {
                     (fly_host2 >= 0 && fly_host2 < PADB_HOST_COUNT && (host >> fly_host2 & 1));
     if (fly_down && !fly_was_down && control_enabled() && !menu_input_captured() && !bind_capture_active(NULL, NULL, NULL))
         control_fly_toggle();
+    if (fly_down && !fly_was_down) pc_vr_eye_shot_request();  // (PC VR: the same press saves the eye images)
     fly_was_down = fly_down;
     if (!pad || host_test) pad_lx = test_lx, pad_ly = test_ly, pad_rx = test_rx, pad_ry = test_ry;
     else {
@@ -635,6 +636,7 @@ void input_mouse_update(SDL_Window *w) {
         recompute_keyboard();
     }
     vibration_update(pad, pad_focused() && !host_test);
+    pc_vr_eye_shot_key_poll();  // (PC VR: Right Ctrl saves the eye images, whichever window has the focus)
     static bool cur;
     pc_cursor_window(w);
     if (w) sheikah_cursor_use(w);  // (the pointer the F1 menu and a free mouse show: Savage Wind's, not the system's)

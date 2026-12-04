@@ -11,6 +11,7 @@
 #include <string.h>
 #include <shellapi.h>
 #include <timeapi.h>
+#include <tlhelp32.h>
 #include <io.h>
 
 #include "../gamelib.h"
@@ -115,6 +116,8 @@ static bool g_report_crashes;
 // open page, the trap flag brings us back here to close the page again, so no access slips through.
 static __thread uint64_t t_reclose_page, t_written;
 
+#include "pc_vr_data_watch_windows.inc"  // PC VR's data-watch audit: CPU data breakpoints
+
 static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     if (er->ExceptionCode == EXCEPTION_SINGLE_STEP && t_reclose_page) {
@@ -136,6 +139,7 @@ static LONG CALLBACK vectored_handler(EXCEPTION_POINTERS *ep) {
         t_reclose_page = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if (pc_vr_data_watch_exception(ep)) return EXCEPTION_CONTINUE_EXECUTION;
     if (er->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || er->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     uint64_t fa = er->ExceptionInformation[1];
     if (lazy_commit(fa, er->ExceptionInformation[0])) return EXCEPTION_CONTINUE_EXECUTION;

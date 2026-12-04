@@ -18,6 +18,7 @@
 #include "rt.h"
 #include "game_sites.h"
 #include "blood_moon.h"
+#include "pc_vr_tooling.h"
 
 uint64_t renderer_present_count(void);  // presented frames (the backend)
 bool control_camera_view(float view[12]);  // the world camera's view matrix (the backend; false: none)
@@ -126,6 +127,14 @@ static bool link_position(float p[3]) {
     if (!pinfo) return false;
     p[0] = *(float *)(uintptr_t)(pinfo + 0x88); p[1] = *(float *)(uintptr_t)(pinfo + 0x8c); p[2] = *(float *)(uintptr_t)(pinfo + 0x90);
     return p[0] != 0 || p[1] != 0 || p[2] != 0;
+}
+
+// (PC VR) The `pos` line for an eye shot's log entry (runtime/pc_vr.c); false before Link is in the world.
+bool control_place_line(char *line, size_t size) {
+    float p[3];
+    if (!link_position(p)) return false;
+    place_string(line, size, p);
+    return true;
 }
 
 // The place in savagewind.log: the `pos` line every PLACE_LOG_NS while Link moves (no line while he stands still: the
@@ -524,6 +533,7 @@ void control_game_init(void) {
     control_prof_init();
     control_input_init();
     control_mem_init();
+    rt_data_watch_control_init();
     control_cells_init();
     control_fly_init();
     control_items_init();
