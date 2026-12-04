@@ -49,6 +49,56 @@
     X(main_data)               /* main's .data (then .bss, up to main_end) */                                           \
     X(main_end)
 
+// PC VR's sites (tools/game_sites.py: one optional group): all of them, or all 0 and PC VR stays off (pc_vr_main_
+// compatible). Code addresses unless marked; "ret" / "caller": the return address after a call.
+#define GAME_SITES_PC_VR(X)                                                                                            \
+    X(pcvr_matrix_builder)      /* the camera matrix builder (head look composes the eye views into it) */            \
+    X(pcvr_eye_caller)          /* its call for a Labo eye camera (ret) */                                             \
+    X(pcvr_proj_builder)        /* the projection builder */                                                           \
+    X(pcvr_proj_device)         /* the projection's device transform */                                                \
+    X(pcvr_proj_build_caller)   /* the projection update's call to the builder (ret) */                                \
+    X(pcvr_proj_device_caller)  /* its call to the device transform (ret) */                                           \
+    X(pcvr_proj_root_return)    /* the render tree's root traversal (ret) */                                           \
+    X(pcvr_proj_sibling_return) /* a sibling layer's traversal (ret) */                                                \
+    X(pcvr_render_begin)        /* a render layer's begin */                                                           \
+    X(pcvr_render_end)          /* a render layer's end */                                                             \
+    X(pcvr_render_begin_caller) /* the layer loop's call to begin (ret) */                                             \
+    X(labo_set_vr)              /* the Labo VR object's switch: (vr, on) */                                            \
+    X(labo_end_vr_call)         /* the transition's EndVrMode call (redirected to BeginVrMode) */                      \
+    X(labo_enable_rec_call)     /* its EnableRecording call (redirected to the SevenSix timestamp reset) */            \
+    X(labo_vr_notify_1)         /* the first manager the Options screen notifies after the switch */                  \
+    X(labo_vr_notify_2)         /* the second one */                                                                   \
+    X(labo_sensor_ret)          /* the Labo sensor read's return address */                                            \
+    X(labo_track_start_ret)     /* tracking start's StopSevenSixAxisSensor call (ret) */                               \
+    X(pcvr_cam_update_0)        /* the eight camera types' update entries (runtime/hle/pc_vr_camera_update.c) */       \
+    X(pcvr_cam_update_1) X(pcvr_cam_update_2) X(pcvr_cam_update_3) X(pcvr_cam_update_4)                                \
+    X(pcvr_cam_update_5) X(pcvr_cam_update_6) X(pcvr_cam_update_7)                                                     \
+    X(pcvr_actor_vtable)        /* data: the camera controller actor's vtable */                                       \
+    X(pcvr_eye_vtable)          /* data: the eye camera's vtable */                                                    \
+    X(pcvr_proj_vtable)         /* data: the projection's vtable */                                                    \
+    X(pcvr_base_vtable)         /* data: the base camera's vtable */                                                   \
+    X(labo_manager_slot)        /* data: the Labo manager's singleton slot (manager +0x380: the VR object) */
+
+// PC VR optional sites (individually zero when their optional feature group was not found).
+#define GAME_SITES_PC_VR_OPTIONAL(X) \
+    X(pcvr_volume_view)       /* a view volume set from a view matrix (runtime/hle/pc_vr_cull_view.c) */ \
+    X(pcvr_volume_projection) /* a view volume set from a projection */ \
+    X(pcvr_volume_copy)       /* a view volume copied */ \
+    X(pcvr_listener_poser)    /* the sound listener poser's calc (runtime/hle/pc_vr_listener.c) */ \
+    X(pcvr_sound_3d_update)   /* a sound's 3D component per listener (runtime/hle/pc_vr_sound_hrtf.c) */ \
+    X(pcvr_sound_emitter_sector) /* an emitter's listener-frame positions into the listener's block */ \
+    X(pcvr_sound_panner)      /* a sound's panner (x0 the sound) */ \
+    X(pcvr_audio_system)      /* data: the engine's audio system (+0x610 its voices, +0x618 their count) */ \
+    X(pcvr_sound_client_vtable) /* data: the client sound object's vtable symbol (objects hold it + 0x10) */ \
+    X(pcvr_pane_fb_window_vtable) /* data: nn::ui2d FrameBufferUse window pane subclass vtable (runtime/pc_vr_hud.c) */ \
+    X(pcvr_pane_fb_picture_vtable) /* data: FrameBufferUse picture pane subclass vtable */ \
+    X(pcvr_pane_capture_vtable) /* data: CaptureOn container pane subclass vtable */ \
+    X(pcvr_pane_dyncap_vtable) /* data: DynamicCaptureOn container pane subclass vtable */ \
+    X(pcvr_pane_cap_use_picture_vtable) /* data: CaptureUseName picture pane subclass vtable */ \
+    X(pcvr_pane_dyncap_use_picture_vtable) /* data: DynamicCaptureUseName picture pane subclass vtable */ \
+    X(pcvr_pane_cap_use_window_vtable) /* data: CaptureUseName window pane subclass vtable */ \
+    X(pcvr_pane_dyncap_use_window_vtable) /* data: DynamicCaptureUseName window pane subclass vtable */
+
 // Optional helpers are zero when their complete feature group was not found.
 #define GAME_SITES_OPTIONAL(X) \
     X(ui_control_layer)       /* a UI screen's input layer (runtime/menu_wrap.c) */ \
@@ -118,6 +168,8 @@
 typedef struct {
 #define GAME_SITE_FIELD(n) uint64_t n;
     GAME_SITES(GAME_SITE_FIELD)
+    GAME_SITES_PC_VR(GAME_SITE_FIELD)
+    GAME_SITES_PC_VR_OPTIONAL(GAME_SITE_FIELD)
     GAME_SITES_OPTIONAL(GAME_SITE_FIELD)
 #undef GAME_SITE_FIELD
 } GameSites;

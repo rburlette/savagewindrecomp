@@ -17,6 +17,7 @@
 #include "launch_flags.h"
 #include "launch_flags_boot.h"
 #include "paths.h"
+#include "pc_vr_config.h"
 #include "platform.h"
 #include "post_update.h"
 #include "rt.h"
@@ -422,7 +423,8 @@ static int cmd_settings(int argc, char **argv) {
             Setting *now;
             int m = settings_now(&now);
             const Setting *is = m > 0 ? find_setting(now, m, a[1]) : NULL;
-            bool refused = !is || (!strcmp(is->value, was->value) && strcmp(a[2], was->value));
+            bool refused = !is || !pc_vr_setting_valid(a[1], a[2]) ||
+                           (!strcmp(is->value, was->value) && strcmp(a[2], was->value));
             if (refused) {
                 write_file(path, before, len);  // (the file as it was)
                 fprintf(cli_out, "Savage Wind doesn't take %s for %s; it stays %s\n", a[2], a[1], was->value);

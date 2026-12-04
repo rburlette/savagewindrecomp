@@ -63,6 +63,7 @@ typedef struct {
 
 bool mvec_enabled(void);  // Video > Anti-aliasing TAA, or SAVAGEWIND_MVEC=1
 bool mvec_for_framegen(void);  // frame generation takes them: SAVAGEWIND_FG_OBJECT_VECTORS=1 (default: the camera's)
+bool mvec_skip_drawn_textures(void);  // default on (SAVAGEWIND_MVEC_DRAWN=0 disables): draws reading GPU-drawn vertex textures use camera motion
 // A scene draw of the current frame, recorded in two steps by the thread that translates the game's command lists:
 // mvec_draw_begin gives the place to describe it in (NULL: off), mvec_draw_commit hands it on and returns its number.
 // The work itself - copying the vertex shader's inputs into the history, matching the draw with one of the previous

@@ -1389,5 +1389,9 @@ def main():
     sys.exit(1 if bad else 0)
 
 
+import pc_vr_sites
+pc_vr_sites.register(Site, SITES, OPTIONAL_GROUPS, OPTIONAL, KNOWN)
+
+
 if __name__ == '__main__':
     main()

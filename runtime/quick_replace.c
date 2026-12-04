@@ -7,6 +7,7 @@
 #include <string.h>
 #include "hle.h"
 #include "game_sites.h"
+#include "pc_vr_hud.h"
 #include "ui/quick_inventory_layout.h"
 
 static bool replace_ready;
@@ -1107,7 +1108,9 @@ void rt_quick_replace_ui_draw(Cpu *c, GuestFn native) {
             // drawn here; restore every native visibility/state byte afterward.
             ST8(replace_card + 0x100, 1); ST8(replace_card + 0x102, 0);
             ST8(replace_card + 0xfe, 2); ST8(replace_card + 0xff, 0);
+            uint32_t previous_screen = rt_screen_draw_begin(replace_card, 0x0b);
             native(&card_draw);
+            rt_screen_draw_end(previous_screen);
             replace_card_style_end(&style);
             if (style.count || style.shift_count) {
                 ST64(info + 0xf8, before.x[1]);
@@ -1150,7 +1153,11 @@ void rt_quick_replace_ui_draw(Cpu *c, GuestFn native) {
         LOG("[quick-replace] native toast draw caller=%" PRIx64 " pane=%" PRIx64 " fn=%" PRIx64 "\n",
             before.x[30], pane, draw);
     replace_toast_foreground = true;
+    uint32_t previous_screen = rt_screen_draw_begin(hud, 0x25);
+    uint64_t previous_pane = rt_pane_draw_begin(pane);
     replace_call(&before, draw, pane, info, commands + 8);
+    rt_pane_draw_end(previous_pane);
+    rt_screen_draw_end(previous_screen);
     replace_toast_foreground = false;
     replace_call(&before, g_site.replace_draw_info_reset, info, 0, 0);
     ST64(info + 0xf8, saved_context); ST64(info + 0xc0, saved_layout);

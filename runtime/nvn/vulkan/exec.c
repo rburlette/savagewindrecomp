@@ -39,6 +39,7 @@
 #include "record.h"
 #include "../renderer.h"
 #include "../../settings.h"
+#include "../../pc_vr.h"
 #include "../../color_grade.h"
 #include "../../colour_vision.h"
 #include "../output_scale.h"
@@ -53,6 +54,7 @@
 
 static uint64_t stat_build_waits;  // draws that waited for their pipeline (draw_must_happen)
 static uint64_t stat_links_now;    // pipelines linked on the render thread within the frame's budget (link_now)
+static uint64_t stat_stereo_holds; // PC VR draws skipped for the rest of a frame after a build landed mid-frame (stereo_hold)
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t draws_total;  // (every draw since the start, never reset: vk_draw_total)
 uint64_t vk_draw_total(void) { return draws_total; }  // (device.c boot_held: how much the game draws a frame)
@@ -337,12 +339,17 @@ static void pass_barrier(VkCommandBuffer cb) {
     barr.n = 0;
 }
 
+static void pass_barrier_note_image(VkImage image, VkImageAspectFlags aspect) {  // a raw target image of the pass begun
+    if (!image) return;
+    for (int i = 0; i < barr.n; i++) if (barr.img[i] == image) return;
+    if (barr.n == 64) { barr.other = true; return; }
+    barr.img[barr.n] = image;
+    barr.aspect[barr.n++] = aspect ? aspect : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
 static void pass_barrier_note(TexBackend *b) {  // a target of the pass begun
     if (!b || !b->image) return;
-    for (int i = 0; i < barr.n; i++) if (barr.img[i] == b->image) return;
-    if (barr.n == 64) { barr.other = true; return; }
-    barr.img[barr.n] = b->image;
-    barr.aspect[barr.n++] = b->aspect ? b->aspect : VK_IMAGE_ASPECT_COLOR_BIT;
+    pass_barrier_note_image(b->image, b->aspect);
 }
 
 static void ring_retire(void);
@@ -1389,6 +1396,9 @@ const char *renderer_stats(void) {
         n = strlen(stats_text);
         if (stat_clear_folds) snprintf(stats_text + n, sizeof stats_text - n, ", clears folded %llu", (unsigned long long)stat_clear_folds);
         stat_clear_folds = 0;
+        n = strlen(stats_text);
+        if (stat_stereo_holds) snprintf(stats_text + n, sizeof stats_text - n, ", stereo holds %llu", (unsigned long long)stat_stereo_holds);
+        stat_stereo_holds = 0;
         stat_uub = stat_uub_same = stat_gcopy_hit = stat_gcopy_miss = stat_gcopy_bytes = stat_ubo_direct = stat_chain_barriers = 0;
         ubo_check_done(true);
         stat_gw_waits = stat_gw_holds = 0;
@@ -2254,9 +2264,13 @@ static void pass_clear_fold_apply(PassClearFold *const st,
 }
 
 static VkRect2D scissor_rect(void);
+
+#include "vr_exec_hud_image.inc"  // PC VR's HUD image (D057)
+#include "vr_exec_motion.inc"     // PC VR's per-object motion vectors for the eyes' scenes
+
 static void begin_pass(void) {
     barr.after_dispatch = false;  // (dispatch_compute: a pass in between)
-    if (ps.open && !st.rt_dirty) return;
+    if (ps.open && !st.rt_dirty && vr_hud_pass_matches()) return;
     uint64_t new_key = det_on() ? det_key() : 0;  // (the hash of st.rt: only where targets are left out, Mali)
     uint8_t new_detached = det_predict(new_key);
     fbk.det_no_next = false;
@@ -2264,6 +2278,7 @@ static void begin_pass(void) {
     ps.key = new_key;
     ps.detached = new_detached;
     ps.serial++;
+    vr_hud_pass_sync();
     if (det_on()) {
         static uint64_t passes, slots, t0;
         passes++;
@@ -2423,6 +2438,8 @@ static void begin_pass(void) {
                 continue;
             }
         }
+        uint32_t hud_w = 0, hud_h = 0;
+        if (i == 0 && vr_hud_pass_color0(b, cb, &ca[0], &ps.color[0], &hud_w, &hud_h)) goto color_extent;
         ca[i].imageView = v;
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2457,8 +2474,10 @@ static void begin_pass(void) {
         // RGBA16 UINT block image: undefined in Vulkan (VUID-vkCmdDraw-colorAttachmentCount-06180), and the G / B / A
         // channels are the blocks' 48 index bits - what shapes the bubble's edges and rounded ends.)
         if (blocks && b->block) ps.color[i] = b->block->format;
+    color_extent:;
         uint32_t lv = st.rt.has_cview[i] && (st.rt.cview[i].setmask & 1) ? st.rt.cview[i].base_level : 0;
-        uint32_t ew = level_extent(b->width, lv), eh = level_extent(b->height, lv);
+        uint32_t ew = hud_w ? hud_w : level_extent(b->width, lv);
+        uint32_t eh = hud_h ? hud_h : level_extent(b->height, lv);
         if (blocks) ew = b->block->width, eh = b->block->height;
         if (!w) { renderer_texture_scale(t, &ps.sx, &ps.sy); ps.out = b->rs_group == RS_OUT; w = ew; }
         if (ew < minw) minw = ew;
@@ -2559,17 +2578,19 @@ static void begin_pass(void) {
                           has_s ? &sa : NULL);
     ps.mvec = -1;
     if (mvec_enabled() && has_d && ps.ncolor < 8 && ps.samples == 1) {  // (mvec.c) the motion target, appended
-        TexBackend *mt = mvec_pass_target(st.rt.depth, minw, minh);
+        VkAttachmentLoadOp eye_load = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        TexBackend *eye_target = vr_eye_motion_target(st.rt.depth, minw, minh, &eye_load);  // (PC VR: an eye's scene)
+        TexBackend *mt = eye_target ? eye_target : mvec_pass_target(st.rt.depth, minw, minh);
         if (mt) {
             pass_barrier_note(mt);  // (the motion target is drawn into too)
             uint64_t frame = renderer_present_count();
             ca[ps.ncolor] = (VkRenderingAttachmentInfo){.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                                           .imageView = post_view(mt), .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                                          .loadOp = mvec_cleared == frame ? VK_ATTACHMENT_LOAD_OP_LOAD
-                                                                                          : VK_ATTACHMENT_LOAD_OP_CLEAR,
+                                                          .loadOp = eye_target ? eye_load
+                                                                    : mvec_cleared == frame ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                                                                            : VK_ATTACHMENT_LOAD_OP_CLEAR,
                                                           .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-            mvec_cleared = frame;
-            mvec_depth = st.rt.depth;
+            if (!eye_target) mvec_cleared = frame, mvec_depth = st.rt.depth;
             ps.color[ps.ncolor] = mt->format;
             ps.mvec = (int)ps.ncolor++;
         }
@@ -2581,6 +2602,8 @@ static void begin_pass(void) {
     ps.open = true;
     key_gen++;  // (the pass's formats are in the pipeline key)
     drw.vp_sx = ps.sx; drw.vp_sy = ps.sy; drw.vp_ox = 0; drw.vp_oy = 0;
+    vr_hud_viewport_apply(&drw.vp_sx, &drw.vp_sy, &drw.vp_ox, &drw.vp_oy);
+    if (vr_pass_redirected()) { ps.sx = drw.vp_sx; ps.sy = drw.vp_sy; }
     stat_passes++;
 }
 
@@ -2916,6 +2939,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         if (cb_ && cb_->presented && !cb_->hdr_upgraded)
             vk_hdr_record(cb_->image, VK_NULL_HANDLE, VK_FORMAT_UNDEFINED, 0, 0);
     }
+    if (index >= 0 && index < st.rt.ncolor && st.rt.color[index]) vr_screen_capture_note_clear(st.rt.color[index]);
     if (index >= 0 && index < 8) {  // (a color target left out of the open pass: the pass ends, the next has it)
         if (ps.open && !st.rt_dirty && (ps.detached & (1u << index))) {
             det_note(ps.key, (uint8_t)(1u << index));
@@ -3004,13 +3028,17 @@ typedef struct Prog {
     VkPipelineLayout layout;
     struct StageBuildRef { void *v, *f; } stages;  // (the ProgBuild's StageBuilds: graphics pipeline libraries)
     bool vs_uses_vid;
+    bool vr_field_cloud;
+    bool vr_lens_about_axis;  // (its vertex program lays the lens polygon out about the view axis: vr_lens_program.h)
     uint8_t fs_gather;  // (drw.up_fix) the fragment stage's first gathered texture: 0 not looked yet, 1 none, 2 + its slot
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     // Its motion vector variants once they are built (draw_, mvec.c), by the pass's motion target slot: [0] the motion
-    // program, [1] the reactive mask's. (Looked up through get_program for every scene draw, their keys made anew
+    // program, [1] the reactive mask's, [2] the still zero-motion variant (0x40, used for draws whose vertex shader
+    // reads GPU-drawn textures like grass). (Looked up through get_program for every scene draw, their keys made anew
     // each time, they cost the translating thread ~0.2 ms a frame.)
-    void *mv[2][8];
+    void *mv[3][8];
     struct Prog *cap;  // its ray tracing capture variant once built (draw_, raytrace.c)
+    uint64_t skipped_at;  // (stereo_hold) present count + 1 of the frame a draw skipped it while building; 0 none
     // The fragment material cache (stage_set_reuse, SAVAGEWIND_VK_STAGE_REUSE): whether set 1 can be kept, and the
     // uniform buffers it compares. (Last: in the middle they moved the fields every draw reads, ~2% of the render
     // thread at 720p with the cache off.)
@@ -3530,6 +3558,9 @@ static void compile_program(void *arg) {
     bool made;
     const ProgBuild *b = prog_build(p->vi, p->fi, &made);
     if (!b) { atomic_store(&p->state, 2); return; }
+    p->vr_field_cloud = vr_field_cloud_patched(p->vi);
+    p->vr_lens_about_axis = pc_vr_enabled() &&
+                            vr_lens_program_about_axis(p->vi, (const uint8_t *)(uintptr_t)p->code[0], p->cmax[0]);
     p->nbinds = b->nbinds;
     memcpy(p->binds, b->binds, sizeof b->binds[0] * (size_t)b->nbinds);
     prog_index_sets(p);
@@ -4014,7 +4045,7 @@ typedef struct {
 } PipeState;
 typedef struct { Prog *prog; PipeState s; } PipeKey;
 
-typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; } Pipe;  // state: 0 building, 1 ready, 2 failed
+typedef struct { PipeKey k; uint64_t hash; VkPipeline pipe; _Atomic int state; uint64_t skipped_at; } Pipe;  // state: 0 building, 1 ready, 2 failed; skipped_at: stereo_hold
 #define PIPE_TAB 8192  // (the first size; grown at half load like prog_tab)
 typedef struct { uint64_t key; Pipe *pipe; } PipeSlot;
 static PipeSlot *pipe_tab;
@@ -4673,6 +4704,8 @@ static TexBackend *snapshot_image(NvnTexture *t, TexBackend *src) {
     }
     return d;
 }
+
+#include "vr_exec_hub.inc"  // PC VR's side of the renderer: eye images, the HUD's routes, the world-tied HUD
 
 // (debug frames) a depth image's depth values as a greyscale PGM, stretched over its own min..max
 static void debug_save_depth(TexBackend *b, const char *path) {
@@ -5710,6 +5743,8 @@ static bool fxaa_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out
 // own; and the buffer the copies are in
 static struct { uint64_t addr[16]; VkDescriptorBufferInfo bi; } gsnap_cs;
 
+#include "vr_exec_rune_target.inc"  // PC VR's rune targets at the aim ray's hit (D078) and the field haze's view
+
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 // The bytes cbuf_info copies of constant buffer k (k >= 3) bound to the range r (r.addr set).
 static inline uint64_t cbuf_copy_size(const ShaderInfo *si, int k, Range r) {
@@ -5786,6 +5821,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         return ubo_span(vk_transient_copy(zeros, size, 256), size);
     }
     VkDescriptorBufferInfo direct;
+    if (vr_cbuf_patch(stage, k, r, size, &direct)) return direct;
     if (stage == 1 && k == 3 && drw.fxaa_off && fxaa_patch(r.addr, size, &direct)) return direct;  // (see fxaa_patch)
     if (gw_ubo_direct(r.addr, size, &direct)) return direct;  // (written by a storing shader: read in place, see gw_note)
     if (stage == 1 && drw.sdw_fix.s > 1 && sdw_patch(r.addr, size, &direct)) return direct;  // (texel size: see drw.sdw_fix)
@@ -7627,6 +7663,7 @@ void vk_exec_reset(void) {
     hud_event_dialogue = false;
     hud_scope = (HudScope){0};
     hud_frame = UINT64_MAX; hud_quick_ns = 0; hud_quick = false;
+    vr_exec_reset();
     map_background_target = NULL;
     map_background_frame = map_background_main_frame = UINT64_MAX;
     map_chrome_frame = UINT64_MAX;
@@ -7742,12 +7779,16 @@ static void texture_info(int stage, ShaderInfo *si, int i, VkDescriptorImageInfo
     uint32_t tic = h & 0xFFFFF;
     NvnTexEntry *te = st.tpool && tic < (uint32_t)st.tpool->count ? &((NvnTexEntry *)st.tpool->entries)[tic] : NULL;
     TexBackend *tb = te && te->tex ? (TexBackend *)te->tex->backend : NULL;
-    if (nomemo || !h || !te || !te->tex || st_->shadow || fbk.n || scene_up.t || (tb && tb->in_feedback_layout)) {
+    // (PC VR: nor a HUD draw whose screen captures are drawn black, which only it sees)
+    if (nomemo || !h || !te || !te->tex || st_->shadow || fbk.n || scene_up.t || (tb && tb->in_feedback_layout) ||
+        vr_backdrop_pictures_black) {
         texture_info_(stage, si, i, out, sc, wh);
         return;
     }
     uint8_t blend = st.color_state[0] & 1;
-    float bias = stage == 1 && ps.mvec >= 0 && rt_jitter_on() ? scene_mip_bias : 0;  // (the material bias, if it is one)
+    // (the material bias, if it is one; PC VR's DLSS per eye takes precedence in the eyes' draws, vr_dlaa.h)
+    float bias = stage == 1 && pc_vr_enabled() && vr_draw_eye_tag ? vr_dlaa_mip_bias()
+               : stage == 1 && ps.mvec >= 0 && rt_jitter_on() ? scene_mip_bias : 0;
     uint64_t frame = vk_frame_counter();
     uint32_t sampler_gen = st.spool ? __atomic_load_n(&st.spool->sampler_gen, __ATOMIC_ACQUIRE) : 0;
     uint32_t k = (uint32_t)(h * 0x9E3779B97F4A7C15ull >> 53) ^ ((uint32_t)st_->type << 3) ^ ((uint32_t)stage << 7) ^ blend;
@@ -7771,7 +7812,7 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
     ShaderTexture *st_ = &si->tex[i];
     int slot = ((int)st_->handle_offset - 0x20) / 8;  // 64-bit handles from offset 0x20
     uint64_t h = (slot >= 0 && slot < 32) ? st.tex[stage][slot] : 0;
-    VkImageView view = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE, vr_bv = VK_NULL_HANDLE;
     VkSampler smp = VK_NULL_HANDLE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t tic = h & 0xFFFFF, tsc = (uint32_t)(h >> 20) & 0xFFF;
@@ -7825,6 +7866,11 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
                     layout = VK_IMAGE_LAYOUT_GENERAL;
                     if (st_->type == TEXTYPE_2D_ARRAY) view = vk_dummy_view(TEXTYPE_2D_ARRAY);  // (2D snapshot as array: rare)
                 }
+            vr_bv = stage == 1 ? vr_backdrop_replacement_view(et, e->has_view ? &e->view : NULL) : VK_NULL_HANDLE;
+            if (vr_bv) {
+                view = vr_bv;  // (PC VR: screen capture on the HUD panel or offscreen UI capture)
+                layout = VK_IMAGE_LAYOUT_GENERAL;
+            }
             NvnTexture *cascades = st_->shadow ? shadow_copy_source(et) : NULL;  // (the copy's readers: the cascades)
             if (cascades) {
                 VkImageView v = vk_view(cascades, &e->view, e->has_view, false, st_->type);
@@ -7837,7 +7883,8 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
             }
         }
     }
-    float bias = material && stage == 1 && ps.mvec >= 0 && rt_jitter_on() ? scene_mip_bias : 0;
+    float bias = material && stage == 1 && pc_vr_enabled() && vr_draw_eye_tag ? vr_dlaa_mip_bias()
+               : material && stage == 1 && ps.mvec >= 0 && rt_jitter_on() ? scene_mip_bias : 0;
     if (h && st.spool && tsc < (uint32_t)st.spool->count) {
         NvnSamplerDesc *sd = &((NvnSamplerDesc *)st.spool->entries)[tsc];
         // (Texture sharpness: the game's own textures only, not cube maps - read by level for reflections, #1357)
@@ -7852,6 +7899,7 @@ static void texture_info_(int stage, ShaderInfo *si, int i, VkDescriptorImageInf
         smp = vk_sampler(&d, false, 0);
     } else if (text_sheet) smp = vk_text_sampler();
     else if (glyph_sheet) smp = vk_glyph_sampler();
+    if (vr_bv) smp = vk_default_sampler(false);
     if (!view) view = vk_dummy_view(st_->type), layout = VK_IMAGE_LAYOUT_GENERAL;
     if (!smp) smp = vk_default_sampler(true);
     *out = (VkDescriptorImageInfo){smp, view, layout};
@@ -9294,6 +9342,7 @@ static bool topology(uint32_t mode, VkPrimitiveTopology *t, uint8_t *cls) {
     }
 }
 
+static void draw_(CmdRec *r, bool indexed);
 static int lst_on = -1;  // (SAVAGEWIND_VK_LIST_STATS, see exec_list)
 static void lst_draw(Prog *pr);
 // With "Asynchronous shaders" on, a draw whose program or pipeline is still being built is skipped. That is fine for
@@ -9368,7 +9417,10 @@ static void draw(CmdRec *r, bool indexed) {
     if (st.rasterizer_discard) { stat_discarded++; return; }
     PROFD_T0();
     SW_ACC("exec/draw");
+    vr_draw_begin(r);
     draw_(r, indexed);
+    if (vr_fade_hud_pass_due()) { draw_(r, indexed); vr_fade_hud_pass_done(); }
+    if (vr_hud_mask_apply_due()) vr_hud_mask_apply();
     PROFD_ADD(prof_draw);
 }
 static uint64_t prof_tp_;
@@ -9707,9 +9759,11 @@ static void draw_(CmdRec *r, bool indexed) {
         dmemo.prog.gen = key_gen; dmemo.prog.np = st.program; dmemo.prog.origin = origin; dmemo.prog.dmode = dmode; dmemo.prog.pr = pr; dmemo.prog.points = points;
     }
     if (pr && atomic_load(&pr->state) == 0 && (one_shot_target() || draw_must_happen())) wait_built(&pr->state);
-    if (!pr || atomic_load(&pr->state) != 1) {
+    int program_state = pr ? atomic_load(&pr->state) : 2;
+    if ((pr && vr_stereo_hold(&pr->skipped_at, program_state, one_shot_target() || draw_must_happen())) || program_state != 1) {
         if (st.rt.ncolor && vk_trace_tex(st.rt.color[0]))
-            vk_trace_event(st.rt.color[0], 2, NULL, 0, "draw skipped: program %s", pr ? "not compiled yet" : "missing");
+            vk_trace_event(st.rt.color[0], 2, NULL, 0, "draw skipped: program %s",
+                           !pr ? "missing" : program_state == 1 ? "held for both eyes" : "not compiled yet");
         stat_skipped++;
         return;
     }
@@ -10071,7 +10125,9 @@ static void draw_(CmdRec *r, bool indexed) {
         rtr_reflect_done(vk_cmd());
         st.rt_dirty = true;
     }
+    if (!vr_draw_route_begin(pr)) { stat_skipped++; return; }
     begin_pass();
+    vr_draw_route_end_pass_begin();
     if (ps.void_) { stat_skipped++; return; }
     if (rt_spike_period()) rt_spike_hook(pr, r, indexed);
     // ---- motion vectors (mvec.c): an opaque draw of a pass with the motion target is recorded (its identity and the
@@ -10081,15 +10137,21 @@ static void draw_(CmdRec *r, bool indexed) {
     bool mvec_draw = false;
     // Full-screen triangles and quads that write depth (BOTW fills the scene's depth with several: sky, far plane)
     // keep no vector: drawn after the geometry, their camera-independent positions would cover it with zeros (they get
-    // the camera's motion in the fallback).
-    bool fullscreen = r->x[2] <= 6 && st.viewport[0][2] >= ps.w * 0.9f / ps.sx && st.viewport[0][3] >= ps.h * 0.9f / ps.sy;
-    MvecDrawIn *mdp = ps.mvec >= 0 && st.ds[0] && st.ds[1] ? mvec_draw_begin(renderer_present_count()) : NULL;
+    // the camera's motion in the fallback). In Labo VR mode full-screen eye passes use the 48-index lens polygon
+    // instead of a 3- or 6-index screen quad, so treat recognised lens-polygon draws as full-screen too (both here
+    // and for the reactive mask below, so full-screen fog/light composites do not flood DLSS's Bias Current Color).
+    const bool lens_polygon = indexed && pc_vr_enabled() && vr_lens_is_polygon(nvn_layer_draw(r), r->x[3], r->x[2]);
+    bool fullscreen = (r->x[2] <= 6 || lens_polygon) && st.viewport[0][2] >= ps.w * 0.9f / ps.sx &&
+                      st.viewport[0][3] >= ps.h * 0.9f / ps.sy;
+    const bool mvec_drawn_tex = vr_mvec_skip_drawn_texture(&pr, fullscreen, origin, dmode);
+    MvecDrawIn *mdp = ps.mvec >= 0 && st.ds[0] && st.ds[1] && !mvec_drawn_tex ? mvec_draw_begin(renderer_present_count()) : NULL;
     if (mdp) {
 #define md (*mdp)  // (mvec.c's place for the draw being described: only what the head counts is handed on)
         md.h.iaddr = 0, md.h.first = 0, md.h.base_vertex = 0;
         md.h.ncb = 0, md.h.ninst = 0, md.h.skey = 0;
         md.h.gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
         md.h.pkey = mvec_mix(st.program->stages[0].code_addr, st.program->stages[1].code_addr);
+        vr_eye_motion_key(&md.h.pkey);  // (PC VR: each eye's draws matched to its own)
         md.h.vi = pr->vi;
         md.h.count = (uint32_t)r->x[2];
         if (indexed) {
@@ -10357,6 +10419,8 @@ static void draw_(CmdRec *r, bool indexed) {
     k.s.a2c = st.ms[0xC] != 0;
     k.s.topo_class = cls;
     k.s.poly_fill = st.poly[2] != 1;
+    // (direct eye/HUD passes do not feed back to combined; HUD/mask passes also keep premultiplied alpha coverage)
+    vr_pass_pipeline_adjust(&k.s);
     pp = dmemo.pipe.pp;
     if (!pp || memcmp(&dmemo.pipe.k, &k, sizeof k)) {
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
@@ -10376,7 +10440,7 @@ static void draw_(CmdRec *r, bool indexed) {
             pipe_tab[pslot].key = ph;
             pipe_tab[pslot].pipe = pp;
             pipe_n++;
-            bool must = one_shot_target() || draw_must_happen();
+            bool must = one_shot_target() || draw_must_happen() || vr_pass_to_hud_mask;
             VkPipeline ready = sync_shaders() ? VK_NULL_HANDLE : warm_ready(pr->vi, pr->fi, &k.s);
             if (ready) { pp->pipe = ready; atomic_store(&pp->state, 1); atomic_fetch_add(&stat_warm, 1); }
             else if (sync_shaders() || !link_now(pp, must)) run_job(build_pipeline, pp);  // (asynchronous: a link alone is done here)
@@ -10384,14 +10448,18 @@ static void draw_(CmdRec *r, bool indexed) {
         dmemo.pipe.k = k;
         dmemo.pipe.pp = pp;
     }
-have_pipe:
-    if (atomic_load(&pp->state) == 0 && (one_shot_target() || draw_must_happen())) wait_built(&pp->state);
-    if (atomic_load(&pp->state) != 1) {
+have_pipe: {
+    const bool must_draw = one_shot_target() || draw_must_happen() || vr_pass_to_hud_mask;
+    if (atomic_load(&pp->state) == 0 && must_draw) wait_built(&pp->state);
+    int pipeline_state = atomic_load(&pp->state);
+    if (vr_stereo_hold(&pp->skipped_at, pipeline_state, must_draw) || pipeline_state != 1) {
         if (st.rt.ncolor && vk_trace_tex(st.rt.color[0]))
-            vk_trace_event(st.rt.color[0], 3, NULL, 0, "draw skipped: pipeline %s", pp->state ? "failed" : "compiling");
+            vk_trace_event(st.rt.color[0], 3, NULL, 0, "draw skipped: pipeline %s",
+                           pipeline_state == 1 ? "held for both eyes" : pipeline_state ? "failed" : "compiling");
         stat_skipped++;
         return;
     }
+}
     if (no_dyn_cache) vk_dyn_forget();
     dyn_check();
     if (!DYN_SAME(pipe, pp->pipe)) rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pp->pipe);
@@ -10485,6 +10553,7 @@ have_pipe:
     float *vp = st.viewport[0];
     float zn = st.depth_range[0][0], zf = st.depth_range[0][1];
     drw.vp_sx = ps.sx; drw.vp_sy = ps.sy; drw.vp_ox = 0; drw.vp_oy = 0;
+    vr_hud_viewport_apply(&drw.vp_sx, &drw.vp_sy, &drw.vp_ox, &drw.vp_oy);
     float tint[8] = {0};  // per-draw tint (translate.c `ltint`): no game-specific highlight sets one yet
     // fragment textures are bound before deciding the viewport (drw.tex_sc / drw.tex_wh), rscale depends on the decision:
     // build the vertex set now and the fragment set after the decision (stage_set fills drw.tex_sc for stage 1).
@@ -10550,7 +10619,7 @@ have_pipe:
     if (profd) prof_tex += SDL_GetTicksNS() - prof_tx_;
     ProfZone pz5 = PZ_NOW();
     PZ_SPAN("exec/draw/tex", pz4, pz5);
-    if (fabsf(ps.sx - ps.sy) > 0.01f * ps.sy && st.rt.ncolor && renderer_texture_presented(st.rt.color[0])) {
+    if (output_ui_needs_centering(ps.sx, ps.sy, pc_vr_enabled()) && st.rt.ncolor && renderer_texture_presented(st.rt.color[0])) {
         // Draws into the swapchain image (see renderer.m): composites fill the window, UI goes in a centred 16:9 box.
         bool reads_scene = false;
         for (int i = 0; i < pr->fi->ntex && i < 64; i++)
@@ -10616,6 +10685,8 @@ have_pipe:
     }
     {
         float k = 1.0f;  // (horizontal stretch of a camera-attached effect: none, the view keeps its 16:9 shape)
+        // (in guest pixels. PC VR moves a world-tied HUD draw onto its marker's point in its vertices:
+        // vr_world_hud_patch)
         float vx = vp[0] * drw.vp_sx + drw.vp_ox, vw = vp[2] * drw.vp_sx;
         set_viewport(vx, vp[1] * drw.vp_sy + drw.vp_oy, vw, vp[3] * drw.vp_sy, zn, zf);
         if (g_debug_frame) {
@@ -10627,17 +10698,23 @@ have_pipe:
         }
     }
     apply_scissor();
+    vr_world_hud_scissor();
     float rs0[4] = {drw.vp_sx, drw.vp_sy, drw.vp_ox, drw.vp_oy};
+    vr_world_hud_rscale(rs0);
     uint64_t prof_t1_ = profd ? SDL_GetTicksNS() : 0;
     ProfZone pz6 = PZ_NOW();
-    // (Video > Game's FXAA: fxaa_patch; off under an upscaler that anti-aliases, rt_temporal_upscaler)
-    drw.fxaa_off = fxaa_shader(g_cur_fs_hash) && (!g_settings.game_fxaa || rt_temporal_upscaler());
+    // (Video > Game's FXAA: fxaa_patch; off under an upscaler that anti-aliases, rt_temporal_upscaler, and under
+    // PC VR's DLAA per eye, which anti-aliases the eye images itself)
+    drw.fxaa_off = fxaa_shader(g_cur_fs_hash) &&
+                   (!g_settings.game_fxaa || rt_temporal_upscaler() || (pc_vr_enabled() && vr_dlaa_enabled()));
     if (drw.fxaa_off) {
         static uint64_t logged[2];
         int i = g_cur_fs_hash == logged[0] ? -1 : !logged[0] ? 0 : g_cur_fs_hash == logged[1] ? -1 : !logged[1] ? 1 : -1;
         if (i >= 0) LOG("[fxaa] the game's FXAA off (fs hash %016llx)\n", (unsigned long long)(logged[i] = g_cur_fs_hash));
     }
-    VkDescriptorSet fset = stage_set_reuse(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn);
+    VkDescriptorSet fset = vr_draw_rune_test
+        ? stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn)
+        : stage_set_reuse(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn);
     drw.sdw_fix.s = 0, drw.up_fix.sx = 0, drw.fxaa_off = false;
     if (profd) prof_sets += SDL_GetTicksNS() - prof_t1_;
     PZ_SPAN("exec/draw/sets", pz6, PZ_NOW());
@@ -10675,8 +10752,16 @@ have_pipe:
     uint64_t prof_t2_ = profd ? SDL_GetTicksNS() : 0;
     ProfZone pz7 = PZ_NOW();
     uint64_t prof_index_start = prof_t2_;
+    // PC VR (D114): Labo's lens polygon and depth mask are drawn as the headset's visible and hidden areas
+    // (vr_lens_mask.h): their indices and stream 0 vertices in place of the game's
+    VrLensDraw lens;
+    const bool lens_draw = indexed && native &&
+        vr_lens_draw(nvn_layer_draw(r), r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)dmemo.pipe.k.s.stride[0],
+                     pr->vr_lens_about_axis, &lens);
+    VkSpan lens_vb = {0};
+    bool lens_cached = false;
     // ---- indices (copied; the largest index bounds the vertex data copied below)
-    uint32_t first = 0, count = (uint32_t)r->x[2], inst, base_inst, max_index = 0;
+    uint32_t first = 0, count = lens_draw ? lens.index_count : (uint32_t)r->x[2], inst, base_inst, max_index = 0;
     int32_t base_vertex = 0;
     VkSpan ib = {0};
     VkIndexType itype_vk = VK_INDEX_TYPE_UINT32;
@@ -10693,9 +10778,9 @@ have_pipe:
             free(e);
         }
     } else {
-        uint32_t itype = (uint32_t)r->x[1];
-        uint64_t iaddr = r->x[3];
-        base_vertex = (int32_t)r->x[4];
+        uint32_t itype = lens_draw ? 1u : (uint32_t)r->x[1];  // (1: 16-bit)
+        uint64_t iaddr = lens_draw ? (uint64_t)(uintptr_t)lens.indices : r->x[3];
+        base_vertex = lens_draw ? 0 : (int32_t)r->x[4];
         base_inst = (uint32_t)r->x[5];
         inst = (uint32_t)r->x[6] ? (uint32_t)r->x[6] : 1;
         const void *src = (const void *)(uintptr_t)iaddr;
@@ -10704,7 +10789,10 @@ have_pipe:
             uint32_t isz = itype == 1 ? 2 : 4;
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
-            if (iaddr % isz == 0 && guest_fetch(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            if (lens_draw) {
+                vr_lens_stage_draw(&lens, restart, &ib, &lens_vb, &max_index);
+                lens_cached = true;
+            } else if (iaddr % isz == 0 && guest_fetch(iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
                 if (profd) prof_index_direct++;
                 race_probe_note(iaddr, (uint64_t)count * isz, true);
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
@@ -10754,6 +10842,9 @@ have_pipe:
         if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
+        } else if (lens_draw && s == 0) {
+            // Host-owned replacement vertices (vr_lens_mask.c): reuse the submission-cached transient span.
+            sp = lens_cached ? lens_vb : vk_transient_copy((const void *)(uintptr_t)lens.vertex_address, lens.vertex_size, 16);
         } else {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
@@ -10805,6 +10896,8 @@ have_pipe:
     if (profd) prof_vtx += SDL_GetTicksNS() - prof_t2_;
     PZ_SPAN("exec/draw/vtx", pz7, PZ_NOW());
     // ---- draw (inside an occlusion query while SAMPLES_PASSED counts)
+    // (D085: the game's Labo lens pass; the window shows the left eye instead)
+    if (vr_window_mirror(pr, nvn_layer_draw(r))) return;
     int oq = -1;
     if (oq_counting && oq_nrun < OQ_RUN && oq_on()) {
         uint32_t i = oq_next++ % OQ_SLOTS;
@@ -10822,6 +10915,7 @@ have_pipe:
     if (!use_index) rec_CmdDraw(cb, count, inst, first, base_inst);
     else rec_CmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
     if (oq >= 0) rec_CmdEndQuery(cb, oq_pool, (uint32_t)oq);
+    vr_after_draw(pr, r);
     stat_draws++;
     draws_total++;
     barr.chunk_draws++;
@@ -10848,6 +10942,7 @@ have_pipe:
         GpSub *g = &gp_sub[cur_sub];
         if (g->started && g->n && g->gen == prof_generation() && prof_enabled()) g->draws[g->n - 1]++;
     }
+    vr_maybe_split_pass();
 }
 
 static void debug_save_channels(TexBackend *b, const char *path);
@@ -11700,7 +11795,10 @@ static void hdr_make_tonemap_prog(Prog *pr) {
 static bool mvec_scene_view(Prog *pr, CmdRec *r, NvnTexture **taa_t, TexBackend **taa);
 static TexBackend *fsr3_scene(VkCommandBuffer cb, TexBackend *b, uint32_t ow, uint32_t oh);
 
+#include "vr_exec_post.inc"
+
 static void scene_post(Prog *pr, CmdRec *r) {
+    if (pc_vr_enabled()) { vr_scene_post(pr, r); return; }
     scene_up.t = NULL;
     NvnTexture *taa_t = NULL;
     TexBackend *taa = NULL;  // (TAA's output for the scene taa_t: what FSR 1 and CAS start from)
@@ -12092,6 +12190,12 @@ static bool cam_motion(VkCommandBuffer cb, const float *m, const double *prev_vp
     }
     post_pass_pc(cb, "fg_mv.frag", &dv, 1, mv, pc, sizeof pc, false);
     return true;
+}
+
+// (vr_dlaa.c: an eye's camera vectors, made the same way from its own camera)
+bool vk_camera_motion_vectors(VkCommandBuffer cb, const float *camera, const double *previous_view_projection,
+                              const float *link, const float *previous_link, TexBackend *depth, TexBackend *vectors) {
+    return cam_motion(cb, camera, previous_view_projection, link, previous_link, depth, vectors);
 }
 
 typedef struct { VkCommandBuffer cb; FgConfig cfg; FgFrame f; } FgJob;
@@ -13362,8 +13466,8 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_RESET_COUNTER:
             if (r->x[0] == 1) { oq_counting = true; oq_nrun = 0; }  // SAMPLES_PASSED
             break;
-        case CMD_COPY_TEXTURE_TO_TEXTURE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); break; }
-        case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); break; }
+        case CMD_COPY_TEXTURE_TO_TEXTURE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
+        case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
         case CMD_COPY_BUFFER_TO_TEXTURE: copy_buffer_to_texture(r->x[0], x); break;
         case CMD_COPY_TEXTURE_TO_BUFFER: copy_texture_to_buffer(x, r->x[3]); break;
         case CMD_COPY_BUFFER_TO_BUFFER:

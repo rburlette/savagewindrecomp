@@ -64,6 +64,7 @@
 #include "cpu.h"
 #include "game_sites.h"
 #include "hle.h"
+#include "pc_vr.h"
 #include "settings.h"
 
 #define FAR_DIST 2000.0f  // (metres)
@@ -232,7 +233,7 @@ int rt_grass_range(uint64_t cam, uint32_t cell_bits, uint32_t *s0, uint32_t *a, 
         static long n;
         if ((++n & 511) < 2) {
             union { uint32_t u; float f; } x = {.u = *s0}, p = {.u = *a}, q = {.u = *b};
-            float t = *(float *)(uintptr_t)(cam + 0x134), tt = t > x.f ? t : x.f;
+            float t = pc_vr_grass_distance_tan(cam, *(float *)(uintptr_t)(cam + 0x134)), tt = t > x.f ? t : x.f;
             LOG("[grass] %s: tan(fovy/2) %g, region %g m (the game's), furthest %g m\n", quads ? "crossed quads" : "blades",
                 t, 1 / (tt * p.f) - 1 / (tt * q.f), 1 / (x.f * p.f));
         }
@@ -246,7 +247,8 @@ int rt_grass_range(uint64_t cam, uint32_t cell_bits, uint32_t *s0, uint32_t *a, 
     if (!quads) {  // (the blades' cone, for rt_grass_blade_lateral: at High only, past the game's own near distance)
         union { uint32_t u; float f; } x = {.u = *s0}, p = {.u = *a}, q = {.u = *b};
         float tn = *(float *)(uintptr_t)(cam + 0x134), asp = *(float *)(uintptr_t)(cam + 0x12c);
-        float tt = tn > x.f ? tn : x.f;
+        float dist_tn = pc_vr_grass_distance_tan(cam, tn);
+        float tt = dist_tn > x.f ? dist_tn : x.f;
         g_cone = f > 1.0f && grass_level() == DRAWDIST_HIGH && !getenv("SAVAGEWIND_GRASS_NOCONE");
         g_cone_from = 1 / (tt * p.f) - 1 / (tt * q.f);  // (the game's near distance this frame)
         g_cone_k = tn * (asp > 0 ? asp : 1.0f) * CONE_WIDEN;
@@ -263,7 +265,7 @@ int rt_grass_range(uint64_t cam, uint32_t cell_bits, uint32_t *s0, uint32_t *a, 
     }
     if (!quads) {  // (the near part's distance now, for the far part's cut)
         union { uint32_t u; float f; } x = {.u = *s0}, p = {.u = *a}, q = {.u = *b};
-        float tn = *(float *)(uintptr_t)(cam + 0x134), tt = tn > x.f ? tn : x.f;
+        float tn = pc_vr_grass_distance_tan(cam, *(float *)(uintptr_t)(cam + 0x134)), tt = tn > x.f ? tn : x.f;
         g_cone_to = 1 / (tt * p.f) - 1 / (tt * q.f);
     }
     return 1;

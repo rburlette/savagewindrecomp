@@ -240,7 +240,8 @@ bool mvec_enabled(void) {
     static bool on;
     uint64_t f = renderer_present_count();
     extern volatile int g_fg_want;  // (vulkan/exec.c: frame generation interpolates with them too)
-    if (f != at) at = f, on = rt_temporal() || (g_fg_want && mvec_for_framegen());
+    extern bool vr_dlaa_object_vectors(void);  // (PC VR: DLSS on the eye images, vr_dlaa.h)
+    if (f != at) at = f, on = rt_temporal() || (g_fg_want && mvec_for_framegen()) || vr_dlaa_object_vectors();
     return on;
 }
 
@@ -492,8 +493,13 @@ void mvec_resolve(uint32_t seq, uint32_t pc[MVEC_PUSH / 4]) {
 
 // T: a new presented frame: the slot it records into (W idle: its state of the last frame is read and reset here)
 static void frame_begin(uint64_t frame) {
+    extern bool pc_vr_enabled(void);
     mvec_sync();
-    if (cur >= 0) camera_finish(&slots[cur]);
+    if (cur >= 0) {
+        // PC VR supplies each eye's camera from its stereo frame; skip the flat write-combined BAR1 camera readback.
+        if (pc_vr_enabled()) ncamc = 0;
+        else camera_finish(&slots[cur]);
+    }
     if (cur >= 0) {
         if (slots[cur].used > mstat.max_used) mstat.max_used = slots[cur].used;
         log_stats(frame);
@@ -849,9 +855,7 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
     // DLSS threw its history away there (the grass shimmering while running; RTX 5070 Ti, 1440p DLAA, 2026-11-22).
     // The camera's motion instead: the grass stands, but for its sway. Trees and cloth, whose vertex textures are the
     // game's own, keep theirs. SAVAGEWIND_MVEC_DRAWN=0: (testing) such draws keep their own motion.
-    static int drawn = -1;
-    if (drawn < 0) drawn = !getenv("SAVAGEWIND_MVEC_DRAWN") || atoi(getenv("SAVAGEWIND_MVEC_DRAWN")) != 0;
-    if ((d->h.flags & MVEC_DRAWN_TEXTURE) && drawn) { mstat.drawn++; return; }
+    if ((d->h.flags & MVEC_DRAWN_TEXTURE) && mvec_skip_drawn_textures()) { mstat.drawn++; return; }
     for (int k = 0; k < r->ncb; k++) {
         int j = -1;
         for (int m = 0; m < p->ncb; m++) if (p->cb_slot[m] == r->cb_slot[k]) j = m;
@@ -866,6 +870,12 @@ static void w_draw(const MvecDrawIn *d, uint32_t *pc) {
 full:
     s->used = used_before;
     mstat.dropped++;
+}
+
+bool mvec_skip_drawn_textures(void) {
+    static int drawn = -1;
+    if (drawn < 0) drawn = !getenv("SAVAGEWIND_MVEC_DRAWN") || atoi(getenv("SAVAGEWIND_MVEC_DRAWN")) != 0;
+    return drawn;
 }
 
 void mvec_masked(void) { mstat.masked++; }
