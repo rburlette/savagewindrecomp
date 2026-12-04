@@ -13,6 +13,7 @@
 #include "../perfmon.h"
 #include "../pc_vr.h"
 #include "../pc_vr_pace.h"
+#include "../pc_vr_tooling.h"
 #include "../xr/xr_runtime.h"
 #include "nvn.h"
 #include "output_scale.h"  // (dynamic_res_tick: Video > Advanced > Dynamic resolution)
@@ -218,11 +219,14 @@ static void frame_split_log(void) {
 
 static void qop_run(const QOp *o) {
     switch (o->op) {
-    case QOP_EXEC:
+    case QOP_EXEC: {
         if (frame_split()) g_fs_x0 = plat_now_ns();
+        const uint64_t trace_began_ns = pc_vr_frame_trace_on() ? plat_now_ns() : 0;  // (PC VR: the late-frame trace)
         backend_execute(o->a);
+        pc_vr_frame_trace_executed(trace_began_ns);
         if (frame_split()) g_fs_x1 = plat_now_ns();
         break;
+    }
     case QOP_FENCE: { NvnSync *s = o->p; s->seq = renderer_fence_seq(); s->signaled = 1; break; }
     case QOP_PRESENT:
         pc_vr_present_set_id(o->a);
@@ -340,6 +344,7 @@ NVN(nvnQueueSubmitCommands) {
     const uint64_t *handles = AP(2);
     TL("submit %d lists (lr %llx)", n, (unsigned long long)c->x[30]);
     if (frame_split()) g_fs_submit = plat_now_ns();
+    pc_vr_frame_trace_submitted();  // (PC VR: the late-frame trace)
     if (async_exec()) {
         for (int i = 0; i < n; i++) queue_put(QOP_EXEC, handles[i], NULL);
         return;
@@ -408,6 +413,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
        (unsigned long long)vk_completed_seq(), (unsigned long long)c->x[30]);
     // the queue first: up to the fence that sets it (a fence inside a command list: everything submitted so far)
     if (frame_split() && s->ticket) g_fs_sync0 = plat_now_ns();
+    pc_vr_frame_trace_sync(false);  // (PC VR: the late-frame trace)
     if (async_exec()) queue_wait(flush || whole || s->in_list ? ~0ull : s->ticket);
     if (host_work()) kernel_host_work_begin();
     if (flush) renderer_flush();
@@ -415,6 +421,7 @@ NVN(nvnSyncWait) {  // NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED
     else renderer_wait_seq(s->seq);  // only the submission that holds this fence
     if (host_work()) kernel_host_work_end();
     if (frame_split() && s->ticket) g_fs_sync1 = plat_now_ns();
+    pc_vr_frame_trace_sync(true);
     TL("syncwait done");
     RET(0);
 }
@@ -1310,6 +1317,7 @@ NVN(nvnQueuePresentTexture) {
         // just whether the last present was a generated one)
         dynamic_res_tick(ps.fps, ps.fps_generated, ps.fps_generated > 0);
     }
+    pc_vr_frame_trace_queued(game_present_id);  // (PC VR: the late-frame trace)
     TL("present (backend)");
     if (async_exec()) {
         if (tex) queue_put(QOP_PRESENT, game_present_id, tex);
