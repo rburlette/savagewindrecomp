@@ -189,9 +189,93 @@ static void test_draw(void) {
     areas[0][0] = NULL;
 }
 
+static void test_hidden_overlap_filter(void) {
+    // Hidden-area depth mask triangles whose interior overlaps the visible polygon (such as VirtualDesktopXR 1.1.0's
+    // bottom-edge triangles 0 and 51) or that are degenerate are dropped, while disjoint shared-edge triangles stay.
+    VrLensDraw draw;
+    const VrEyeTag eye0_tag10 = vr_eye_tag_make(10, 0);
+    const float fov[4] = {-1.3764f, 0.8391f, 0.9657f, -1.4281f};
+    stereo_frame = (VrStereoFrame){0};
+    atomic_store(&stereo_frame.serial, 10);
+    atomic_store(&stereo_frame.ready_eyes, 3);
+    memcpy(stereo_frame.eyes[0].fov_tangents, fov, sizeof fov);
+    stereo_known = true;
+
+    // Visible polygon covering the bottom-center region (matches VDXR eye 0 bottom vertices 0, 1, 45..48).
+    static const float vis_xy[] = {
+        0.0f, 0.0f,         // 0: center
+        0.0f, -1.3900f,     // 1: bottom-center step
+        0.8391f, -0.8450f,  // 2: bottom-right rim
+        -1.0287f, -1.3407f, // 3: bottom-left slope
+        -0.8293f, -1.4281f, // 4: bottom edge
+        -0.1921f, -1.4281f, // 5: bottom edge near center
+    };
+    static const uint32_t vis_idx[] = {
+        0, 1, 2,
+        0, 3, 4,
+        0, 4, 5,
+        0, 5, 1,
+    };
+    static const XrMaskArea vis = {6, 12, vis_xy, vis_idx};
+
+    // Hidden mesh containing:
+    //   tri 0 (overlapping VDXR [4, 0, 3]): cuts straight across visible vertices 4 and 5
+    //   tri 1 (valid shared-edge bottom-right corner): strictly outside visible
+    //   tri 2 (valid shared-edge bottom-left corner): strictly outside visible
+    //   tri 3 (degenerate collinear bottom-edge triangle): zero area
+    //   tri 4 (overlapping VDXR [3, 51, 4]): cuts across visible vertex 4 with opposite winding
+    //   tri 5 (edge-crossing-only overlap with no vertex inside visible): crosses visible interior horizontally
+    static const float hid_xy[] = {
+        0.8391f, -1.4281f,  // 0: bottom-right FOV corner
+        -1.3764f, -1.4281f, // 1: bottom-left FOV corner
+        0.0f, -1.3900f,     // 2: visible v1
+        0.8391f, -0.8450f,  // 3: visible v2
+        -1.0287f, -1.3407f, // 4: visible v3
+        -0.8293f, -1.4281f, // 5: visible v4
+        -0.1921f, -1.4281f, // 6: visible v5
+        -1.35f, -0.50f,     // 7: left outside visible
+        0.82f, -0.50f,      // 8: right outside visible
+        0.82f, -0.60f,      // 9: right outside visible (edge 7-8 / 7-9 slices through visible interior)
+    };
+    static const uint32_t hid_idx[] = {
+        2, 0, 1,  // tri 0: overlaps visible (dropped)
+        0, 2, 3,  // tri 1: valid bottom-right corner (kept, turned CCW)
+        1, 4, 5,  // tri 2: valid bottom-left corner (kept, turned CCW)
+        1, 5, 6,  // tri 3: degenerate collinear on y = -1.4281 (dropped)
+        1, 6, 2,  // tri 4: overlaps visible (dropped)
+        7, 8, 9,  // tri 5: edge-crossing overlap with no vertex inside visible (dropped)
+    };
+    static const XrMaskArea hid = {10, 18, hid_xy, hid_idx};
+
+    areas[0][0] = &vis;
+    areas[1][0] = &hid;
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_EYE, DEPTH, 48, eye0_tag10, stride, false, &draw));
+    // Only the two valid disjoint corner triangles (6 indices) survive, both wound CCW.
+    CHECK(draw.index_count == 6 && draw.vertex_size == 10 * sizeof(VrLensVertex));
+    CHECK(draw.indices[0] == 0 && draw.indices[1] == 3 && draw.indices[2] == 2);
+    CHECK(draw.indices[3] == 1 && draw.indices[4] == 5 && draw.indices[5] == 4);
+
+    // If every hidden triangle overlaps visible, the depth mask falls back cleanly to the empty triangle.
+    static const uint32_t all_overlap_idx[] = {2, 0, 1, 1, 6, 2};
+    static const XrMaskArea all_overlap = {10, 6, hid_xy, all_overlap_idx};
+    areas[1][0] = &all_overlap;
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_EYE, DEPTH, 48, eye0_tag10, stride, false, &draw));
+    CHECK(draw.index_count == 3 && draw.indices[0] == 0 && draw.indices[1] == 0 && draw.indices[2] == 0);
+
+    // Publishing a new visible mask invalidates the cached hidden mesh for the same hidden area pointer.
+    static const float small_vis_xy[] = {-0.1f, 0.5f, 0.1f, 0.5f, 0.0f, 0.7f};
+    static const uint32_t small_vis_idx[] = {0, 1, 2};
+    static const XrMaskArea small_vis = {3, 3, small_vis_xy, small_vis_idx};
+    areas[0][0] = &small_vis;
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_EYE, DEPTH, 48, eye0_tag10, stride, false, &draw));
+    CHECK(draw.index_count == 6);  // neither triangle overlaps small_vis at y in [0.5, 0.7]
+    areas[0][0] = areas[1][0] = NULL;
+}
+
 int main(void) {
     test_vertex();
     test_draw();
+    test_hidden_overlap_filter();
     printf("vr_lens_mask fixture: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

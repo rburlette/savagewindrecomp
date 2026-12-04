@@ -15,6 +15,7 @@
 #define VR_LENS_MESHES 4
 typedef struct {
     const XrMaskArea *area;
+    const XrMaskArea *visible_area;  // for hidden meshes: the visible area filtered against
     float fov_tangents[4];
     VrLensVertex *vertices;
     uint16_t *indices;
@@ -35,13 +36,79 @@ static const uint16_t lens_empty_indices[3] = {0, 0, 0};
 
 static uint64_t lens_draws[2], lens_masked[2], lens_fallback[2];  // [hidden] (for the log)
 
+// 2D cross product of (b - a) x (c - a) in double precision for exact triangle-overlap tests.
+static double mask_cross2(const double a[2], const double b[2], const double c[2]) {
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+// True when any directed edge of CCW triangle `tri` separates its interior from `other` (all vertices of `other` lie
+// on or outside the edge within `tolerance` tangent units, so shared boundary edges/vertices do not count as overlap).
+static bool mask_tri_separated(const double tri[3][2], const double other[3][2], double tolerance) {
+    for (unsigned i = 0; i < 3; ++i) {
+        const double *p = tri[i], *q = tri[(i + 1) % 3];
+        const double dx = q[0] - p[0], dy = q[1] - p[1];
+        const double limit = tolerance * sqrt(dx * dx + dy * dy);
+        if (mask_cross2(p, q, other[0]) <= limit && mask_cross2(p, q, other[1]) <= limit &&
+            mask_cross2(p, q, other[2]) <= limit)
+            return true;
+    }
+    return false;
+}
+
+// True when two 2D triangles have strictly overlapping interiors (SAT on all 6 edge normals). Used to keep a runtime's
+// hidden-area depth mask strictly disjoint from its visible-area polygon: any hidden triangle that cuts into the
+// visible area writes near-plane depth (z = 0) inside BOTW's DepthAnalyzer region, pinning mNear at 0.1 and cutting
+// distant depth precision by ~9x (observed on VirtualDesktopXR 1.1.0 bottom-edge triangles 0 and 51).
+static bool mask_tris_overlap_interior(const double a_in[3][2], const double b_in[3][2]) {
+    static const double area_eps = 1e-9;
+    static const double edge_tol = 1e-5;
+    double a[3][2] = {{a_in[0][0], a_in[0][1]}, {a_in[1][0], a_in[1][1]}, {a_in[2][0], a_in[2][1]}};
+    double b[3][2] = {{b_in[0][0], b_in[0][1]}, {b_in[1][0], b_in[1][1]}, {b_in[2][0], b_in[2][1]}};
+    const double ca = mask_cross2(a[0], a[1], a[2]);
+    const double cb = mask_cross2(b[0], b[1], b[2]);
+    if (fabs(ca) <= area_eps || fabs(cb) <= area_eps) return false;
+    // Fast AABB rejection before SAT.
+    const double ax_min = fmin(a[0][0], fmin(a[1][0], a[2][0])), ax_max = fmax(a[0][0], fmax(a[1][0], a[2][0]));
+    const double bx_min = fmin(b[0][0], fmin(b[1][0], b[2][0])), bx_max = fmax(b[0][0], fmax(b[1][0], b[2][0]));
+    if (ax_max <= bx_min + edge_tol || bx_max <= ax_min + edge_tol) return false;
+    const double ay_min = fmin(a[0][1], fmin(a[1][1], a[2][1])), ay_max = fmax(a[0][1], fmax(a[1][1], a[2][1]));
+    const double by_min = fmin(b[0][1], fmin(b[1][1], b[2][1])), by_max = fmax(b[0][1], fmax(b[1][1], b[2][1]));
+    if (ay_max <= by_min + edge_tol || by_max <= ay_min + edge_tol) return false;
+    if (ca < 0) {
+        const double tx = a[1][0], ty = a[1][1];
+        a[1][0] = a[2][0]; a[1][1] = a[2][1];
+        a[2][0] = tx; a[2][1] = ty;
+    }
+    if (cb < 0) {
+        const double tx = b[1][0], ty = b[1][1];
+        b[1][0] = b[2][0]; b[1][1] = b[2][1];
+        b[2][0] = tx; b[2][1] = ty;
+    }
+    return !mask_tri_separated(a, b, edge_tol) && !mask_tri_separated(b, a, edge_tol);
+}
+
+static bool hidden_tri_overlaps_visible(const double htri[3][2], const XrMaskArea *visible) {
+    if (!visible || !visible->tangents_xy || !visible->indices) return false;
+    for (uint32_t i = 0; i + 2 < visible->index_count; i += 3) {
+        const uint32_t ia = visible->indices[i], ib = visible->indices[i + 1], ic = visible->indices[i + 2];
+        if (ia >= visible->vertex_count || ib >= visible->vertex_count || ic >= visible->vertex_count) continue;
+        const double vtri[3][2] = {
+            {visible->tangents_xy[2 * ia], visible->tangents_xy[2 * ia + 1]},
+            {visible->tangents_xy[2 * ib], visible->tangents_xy[2 * ib + 1]},
+            {visible->tangents_xy[2 * ic], visible->tangents_xy[2 * ic + 1]},
+        };
+        if (mask_tris_overlap_interior(htri, vtri)) return true;
+    }
+    return false;
+}
+
 static const VrLensMesh *lens_mesh(unsigned hidden, unsigned eye, bool about_axis, const XrMaskArea *area,
-                                   const float fov_tangents[4]) {
+                                   const XrMaskArea *visible_area, const float fov_tangents[4]) {
     VrLensMesh *newest = &lens_meshes[hidden][eye][about_axis][lens_newest[hidden][eye][about_axis]];
-    bool same = newest->area == area;
+    bool same = newest->area == area && (!hidden || newest->visible_area == visible_area);
     for (unsigned i = 0; i < 4 && same; ++i) same = fabsf(newest->fov_tangents[i] - fov_tangents[i]) < 1e-5f;
     if (same) return newest;
-    if (area->vertex_count == 0 || area->index_count == 0 || area->vertex_count > 65535) return NULL;
+    if (area->vertex_count == 0 || area->index_count < 3 || area->vertex_count > 65535) return NULL;
     // (the oldest slot: its arrays are reused once the slot comes round again)
     const unsigned slot = (lens_newest[hidden][eye][about_axis] + 1) % VR_LENS_MESHES;
     VrLensMesh *mesh = &lens_meshes[hidden][eye][about_axis][slot];
@@ -54,19 +121,36 @@ static const VrLensMesh *lens_mesh(unsigned hidden, unsigned eye, bool about_axi
         vertices[i] = (about_axis ? vr_lens_vertex_about_axis : vr_lens_vertex)(area->tangents_xy[2 * i],
                                                                                area->tangents_xy[2 * i + 1], fov_tangents);
     // Each triangle counter-clockwise with y up, as Labo's polygon is: the game's passes that cull back faces drop the
-    // other winding (the runtime's mesh need not be wound that way).
+    // other winding (the runtime's mesh need not be wound that way). For the hidden depth mask, also drop degenerate
+    // triangles and any triangle whose interior overlaps the visible area.
+    uint32_t out_indices = 0;
+    uint32_t dropped_overlap = 0, dropped_degenerate = 0;
     for (uint32_t i = 0; i + 2 < area->index_count; i += 3) {
         const uint32_t a = area->indices[i], b = area->indices[i + 1], c = area->indices[i + 2];
+        if (a >= area->vertex_count || b >= area->vertex_count || c >= area->vertex_count) continue;
         const float *pa = &area->tangents_xy[2 * a], *pb = &area->tangents_xy[2 * b], *pc = &area->tangents_xy[2 * c];
-        const bool clockwise = (pb[0] - pa[0]) * (pc[1] - pa[1]) - (pb[1] - pa[1]) * (pc[0] - pa[0]) < 0;
-        indices[i] = (uint16_t)a;
-        indices[i + 1] = (uint16_t)(clockwise ? c : b);
-        indices[i + 2] = (uint16_t)(clockwise ? b : c);
+        const double htri[3][2] = {{pa[0], pa[1]}, {pb[0], pb[1]}, {pc[0], pc[1]}};
+        const double cross = mask_cross2(htri[0], htri[1], htri[2]);
+        if (hidden) {
+            if (fabs(cross) <= 1e-9) {
+                ++dropped_degenerate;
+                continue;
+            }
+            if (hidden_tri_overlaps_visible(htri, visible_area)) {
+                ++dropped_overlap;
+                continue;
+            }
+        }
+        const bool clockwise = cross < 0;
+        indices[out_indices++] = (uint16_t)a;
+        indices[out_indices++] = (uint16_t)(clockwise ? c : b);
+        indices[out_indices++] = (uint16_t)(clockwise ? b : c);
     }
     mesh->area = area;
+    mesh->visible_area = hidden ? visible_area : NULL;
     for (unsigned i = 0; i < 4; ++i) mesh->fov_tangents[i] = fov_tangents[i];
     mesh->vertex_count = area->vertex_count;
-    mesh->index_count = area->index_count;
+    mesh->index_count = out_indices;
     mesh->version = ++lens_version;
     lens_newest[hidden][eye][about_axis] = slot;
     // The area's own points, once per eye and kind, so a capture can be compared with where the mesh should fall.
@@ -100,6 +184,9 @@ static const VrLensMesh *lens_mesh(unsigned hidden, unsigned eye, bool about_axi
         }
         LOG("[pc-vr-lens] eye=%u %s area winding: %u counter-clockwise, %u clockwise (y up)\n", eye,
             hidden ? "hidden" : "visible", counter_clockwise, clockwise);
+        if (hidden && (dropped_overlap || dropped_degenerate))
+            LOG("[pc-vr-lens] eye=%u hidden area trimmed: kept %u of %u triangles (%u overlapped visible, %u degenerate)\n",
+                eye, out_indices / 3, area->index_count / 3, dropped_overlap, dropped_degenerate);
     }
     static unsigned logged;
     if (logged++ < 16)
@@ -160,6 +247,7 @@ bool vr_lens_draw(uint32_t layer_draw, uint64_t index_address, uint64_t index_co
     }
     ++lens_draws[hidden];
     const VrLensMesh *mesh = NULL;
+    bool usable = false;
     const VrLensVertex *axis_rectangle = NULL;
     uint32_t draw_version = 1;  // static fallback geometry version
     about_axis = about_axis && !hidden;
@@ -167,10 +255,11 @@ bool vr_lens_draw(uint32_t layer_draw, uint64_t index_address, uint64_t index_co
     if (stereo) {
         const unsigned eye = vr_eye_tag_eye(eye_tag);
         const float *fov_tangents = stereo->eyes[eye].fov_tangents;
-        // (SAVAGEWIND_PC_VR_NO_HEADSET_MASK=1: neither takes the headset's shape, for an A/B run against the mask)
         const XrMaskArea *area = xr_runtime_mask_area(eye, hidden);
-        if (area) mesh = lens_mesh(hidden, eye, about_axis, area, fov_tangents);
-        if (!mesh && about_axis) {  // (the fallback rectangle's corners, rebuilt only when this eye's FOV changes)
+        const XrMaskArea *visible_area = hidden ? xr_runtime_mask_area(eye, false) : NULL;
+        if (area) mesh = lens_mesh(hidden, eye, about_axis, area, visible_area, fov_tangents);
+        usable = mesh && mesh->index_count >= 3;
+        if (!usable && about_axis) {  // (the fallback rectangle's corners, rebuilt only when this eye's FOV changes)
             axis_rectangle = lens_axis_rectangle[eye];
             if (!lens_axis_valid[eye] || memcmp(lens_axis_fov[eye], fov_tangents, sizeof lens_axis_fov[eye]) != 0) {
                 lens_axis_rectangle[eye][0] = vr_lens_vertex_about_axis(fov_tangents[0], fov_tangents[2], fov_tangents);
@@ -186,12 +275,12 @@ bool vr_lens_draw(uint32_t layer_draw, uint64_t index_address, uint64_t index_co
     }
     if (about_axis) {
         ++lens_axis_draws;
-        lens_axis_masked += mesh != NULL;
+        lens_axis_masked += usable;
         if (lens_axis_draws == 1 || (lens_axis_draws >= 65536 && !(lens_axis_draws & (lens_axis_draws - 1))))
             LOG("[pc-vr-lens] screen quad draws about the view axis %llu: headset mask %llu\n",
                 (unsigned long long)lens_axis_draws, (unsigned long long)lens_axis_masked);
     }
-    if (mesh) {
+    if (usable) {
         ++lens_masked[hidden];
         *out = (VrLensDraw){mesh->indices, mesh->index_count, (uint64_t)(uintptr_t)mesh->vertices,
                             mesh->vertex_count * sizeof *mesh->vertices, mesh->version};
