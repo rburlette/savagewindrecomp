@@ -238,7 +238,7 @@ static PFN_vkCreateDevice forwarded_create_device;
 static PFN_vkCreateInstance forwarded_create_instance;
 static uint32_t requested_vulkan_api;
 static unsigned successful_instance_creates;
-static unsigned create_attempts, create_rejections, driver_creates;
+static unsigned create_attempts, create_normalizations, create_rejections, driver_creates;
 static bool exit_cleanup_registered;
 // The PC VR play configuration offers eye images (pc_vr_config.h); without it every offer is refused.
 static bool eye_images_enabled;
@@ -544,17 +544,50 @@ bool xr_runtime_select_vulkan_device(VkInstance instance, VkPhysicalDevice *phys
         xr_ok(xr.GetVulkanGraphicsDevice2KHR(xr.instance, &info, physical), "runtime-selected Vulkan GPU") && *physical;
 }
 
+static void log_runtime_feature_chain(const char *tag, unsigned attempt, const VkDeviceCreateInfo *info) {
+    char chain[256] = "";
+    size_t pos = 0;
+    const VkBaseInStructure *seen[16];
+    unsigned count = 0;
+    bool truncated = false;
+    if (info) {
+        for (const VkBaseInStructure *cur = info->pNext; cur; cur = cur->pNext) {
+            bool cycle = false;
+            for (unsigned j = 0; j < count; ++j) if (seen[j] == cur) { cycle = true; break; }
+            if (cycle) {
+                pos += (size_t)snprintf(chain + pos, sizeof chain - pos, "%scycle", pos ? "," : "");
+                break;
+            }
+            if (count == 16) { truncated = true; break; }
+            seen[count++] = cur;
+            if (pos + 16 < sizeof chain)
+                pos += (size_t)snprintf(chain + pos, sizeof chain - pos, "%s%d", pos ? "," : "", (int)cur->sType);
+        }
+    }
+    if (truncated && pos + 4 < sizeof chain) snprintf(chain + pos, sizeof chain - pos, ",...");
+    XRLOG("Vulkan device attempt=%u %s (exts=%u pEnabledFeatures=%d pNext=[%s])\n", attempt, tag,
+          info ? info->enabledExtensionCount : 0u, info && info->pEnabledFeatures != NULL, chain);
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL guarded_create_device(VkPhysicalDevice physical,
         const VkDeviceCreateInfo *info, const VkAllocationCallbacks *allocator, VkDevice *device) {
     ++create_attempts;
-    if (!xr_vulkan_feature_chain_valid(info)) {
+    XrVulkanDeviceChain normalized;
+    if (!xr_vulkan_feature_chain_normalize(info, &normalized)) {
         ++create_rejections;
-        XRLOG("Vulkan device attempt=%u rejected invalid runtime feature chain before driver\n", create_attempts);
+        log_runtime_feature_chain("rejected invalid runtime feature chain before driver", create_attempts, info);
         if (device) *device = VK_NULL_HANDLE;
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (normalized.normalized) {
+        ++create_normalizations;
+        log_runtime_feature_chain("normalized runtime feature chain", create_attempts, info);
+        XRLOG("Vulkan device attempt=%u chain normalization: dropped_timeline=%d merged_features=%d dropped_dups=%u\n",
+              create_attempts, normalized.dropped_timeline, normalized.merged_enabled_features,
+              normalized.dropped_prefix_dups);
+    }
     if (!forwarded_create_device) return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult result = forwarded_create_device(physical, info, allocator, device);
+    VkResult result = forwarded_create_device(physical, &normalized.info, allocator, device);
     if (result == VK_SUCCESS) ++driver_creates;
     XRLOG("Vulkan device attempt=%u driver result=%d\n", create_attempts, result);
     return result;
@@ -572,14 +605,14 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL guarded_get_proc(VkInstance inst
 VkResult xr_runtime_create_vulkan_device(VkPhysicalDevice physical, const VkDeviceCreateInfo *info, VkDevice *device) {
     if (!xr.instance || !xr.CreateVulkanDeviceKHR) return VK_ERROR_INITIALIZATION_FAILED;
     if (!xr_vulkan_feature_chain_valid(info)) return VK_ERROR_INITIALIZATION_FAILED;
-    create_attempts = create_rejections = driver_creates = 0;
+    create_attempts = create_normalizations = create_rejections = driver_creates = 0;
     XrVulkanDeviceCreateInfoKHR create = {.type = XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR,
         .systemId = xr.system, .pfnGetInstanceProcAddr = guarded_get_proc,
         .vulkanPhysicalDevice = physical, .vulkanCreateInfo = info};
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     XrResult xr_result = XR_CALL("xrCreateVulkanDeviceKHR", xr.CreateVulkanDeviceKHR(xr.instance, &create, device, &result));
-    XRLOG("shared-device admission xr=%d vk=%d attempts=%u rejected=%u driver-success=%u\n",
-          xr_result, result, create_attempts, create_rejections, driver_creates);
+    XRLOG("shared-device admission xr=%d vk=%d attempts=%u normalized=%u rejected=%u driver-success=%u\n",
+          xr_result, result, create_attempts, create_normalizations, create_rejections, driver_creates);
     if (XR_FAILED(xr_result) || !driver_creates) return VK_ERROR_INITIALIZATION_FAILED;
     return result;
 }

@@ -588,14 +588,32 @@ static void test_calibration(void) {
     CHECK(!memcmp(position, kept_position, sizeof position));
 }
 
-static XrResult XRAPI_CALL mock_runtime_create_device(XrInstance instance,
+static XrResult XRAPI_CALL mock_runtime_create_device_vdxr(XrInstance instance,
         const XrVulkanDeviceCreateInfoKHR *info, VkDevice *device, VkResult *result) {
     (void)instance;
+    // Non-retrying runtime (e.g. VirtualDesktopXR 1.1.0): prepends redundant timeline + pEnabledFeatures in one shot.
+    PFN_vkCreateDevice create = (PFN_vkCreateDevice)info->pfnGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateDevice");
+    VkDeviceCreateInfo wrapped = *info->vulkanCreateInfo;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+        .pNext = (void *)wrapped.pNext, .timelineSemaphore = VK_TRUE};
+    VkPhysicalDeviceFeatures rt_base = {.samplerAnisotropy = VK_TRUE};
+    wrapped.pNext = &timeline;
+    wrapped.pEnabledFeatures = &rt_base;
+    *result = create(info->vulkanPhysicalDevice, &wrapped, NULL, device);
+    return XR_SUCCESS;
+}
+
+static XrResult XRAPI_CALL mock_runtime_create_device_retry(XrInstance instance,
+        const XrVulkanDeviceCreateInfoKHR *info, VkDevice *device, VkResult *result) {
+    (void)instance;
+    // Unmergeable duplicate extension struct: still rejected before driver, then retry with valid chain succeeds.
     PFN_vkCreateDevice create = (PFN_vkCreateDevice)info->pfnGetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateDevice");
     VkDeviceCreateInfo invalid = *info->vulkanCreateInfo;
-    VkPhysicalDeviceTimelineSemaphoreFeatures timeline = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
-        .pNext = (void *)invalid.pNext, .timelineSemaphore = VK_TRUE};
-    invalid.pNext = &timeline;
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv1 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+        .pNext = (void *)invalid.pNext, .provokingVertexLast = VK_TRUE};
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT,
+        .pNext = &pv1, .provokingVertexLast = VK_TRUE};
+    invalid.pNext = &pv2;
     CHECK(create(info->vulkanPhysicalDevice, &invalid, NULL, device) == VK_ERROR_INITIALIZATION_FAILED);
     *result = create(info->vulkanPhysicalDevice, info->vulkanCreateInfo, NULL, device);
     return XR_SUCCESS;
@@ -604,28 +622,50 @@ static XrResult XRAPI_CALL mock_runtime_create_device(XrInstance instance,
 static void test_guard(void) {
     VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .timelineSemaphore = VK_TRUE};
-    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12};
+    VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12,
+        .features = {.shaderStorageImageMultisample = VK_TRUE}};
     VkDeviceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2};
     CHECK(xr_vulkan_feature_chain_valid(&info));
-    VkPhysicalDeviceFeatures base = {0};
+    VkPhysicalDeviceFeatures base = {.samplerAnisotropy = VK_TRUE};
     info.pEnabledFeatures = &base;
     CHECK(!xr_vulkan_feature_chain_valid(&info));
+    XrVulkanDeviceChain norm = {0};
+    CHECK(xr_vulkan_feature_chain_normalize(&info, &norm));
+    CHECK(norm.normalized && norm.merged_enabled_features && norm.info.pEnabledFeatures == NULL);
+    CHECK(norm.f2.features.shaderStorageImageMultisample == VK_TRUE && norm.f2.features.samplerAnisotropy == VK_TRUE);
+    CHECK(info.pEnabledFeatures == &base && f2.features.samplerAnisotropy == VK_FALSE);  // caller untouched
     info.pEnabledFeatures = NULL;
+    // Uncovered timeline request (v12.timelineSemaphore == VK_FALSE) must NOT be silently dropped.
+    v12.timelineSemaphore = VK_FALSE;
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl_req = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, .pNext = &f2, .timelineSemaphore = VK_TRUE};
+    info.pNext = &tl_req;
+    CHECK(!xr_vulkan_feature_chain_normalize(&info, &norm));
+    v12.timelineSemaphore = VK_TRUE;
+    CHECK(xr_vulkan_feature_chain_normalize(&info, &norm));
+    CHECK(norm.normalized && norm.dropped_timeline && norm.info.pNext == &f2);
+    info.pNext = &f2;
     VkPhysicalDeviceVulkan12Features duplicate = v12;
     v12.pNext = &duplicate;
     CHECK(!xr_vulkan_feature_chain_valid(&info));
     v12.pNext = &f2;
     CHECK(!xr_vulkan_feature_chain_valid(&info)); // cycle terminates before driver
+    CHECK(!xr_vulkan_feature_chain_normalize(&info, &norm));
     v12.pNext = NULL;
     info.enabledExtensionCount = 257;
     CHECK(!xr_vulkan_feature_chain_valid(&info));
     info.enabledExtensionCount = 0;
     CHECK(!xr_vulkan_feature_chain_valid(NULL));
     prepare();
-    xr.CreateVulkanDeviceKHR = mock_runtime_create_device;
+    xr.CreateVulkanDeviceKHR = mock_runtime_create_device_vdxr;
     VkDevice device = VK_NULL_HANDLE;
     CHECK(xr_runtime_create_vulkan_device((VkPhysicalDevice)(uintptr_t)1, &info, &device) == VK_SUCCESS);
-    CHECK(device != VK_NULL_HANDLE && create_attempts == 2 && create_rejections == 1 && driver_creates == 1);
+    CHECK(device != VK_NULL_HANDLE && create_attempts == 1 && create_normalizations == 1 && create_rejections == 0 && driver_creates == 1);
+    CHECK(info.pNext == &f2 && f2.pNext == &v12 && v12.pNext == NULL && v12.timelineSemaphore == VK_TRUE);
+    xr.CreateVulkanDeviceKHR = mock_runtime_create_device_retry;
+    device = VK_NULL_HANDLE;
+    CHECK(xr_runtime_create_vulkan_device((VkPhysicalDevice)(uintptr_t)1, &info, &device) == VK_SUCCESS);
+    CHECK(device != VK_NULL_HANDLE && create_attempts == 2 && create_normalizations == 0 && create_rejections == 1 && driver_creates == 1);
     CHECK(info.pNext == &f2 && f2.pNext == &v12 && v12.pNext == NULL && v12.timelineSemaphore == VK_TRUE);
     requested_vulkan_api = VK_API_VERSION_1_3;
     successful_instance_creates = 0;
