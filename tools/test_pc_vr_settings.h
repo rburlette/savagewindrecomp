@@ -1,6 +1,6 @@
 // For the fixtures: PC VR's configuration (runtime/pc_vr_config.c, compiled in here) from the fixture's own settings
 // instead of savagewind.ini and the environment. Settings are name and value pairs ending with NULL, savagewind.ini's
-// keys ("vr", "vr_eye_scale") and launch options ("SAVAGEWIND_PC_VR_SHOT") alike; a NULL value is an unset name.
+// keys ("vr", "vr_resolution_scale") and launch options ("SAVAGEWIND_PC_VR_SHOT") alike; a NULL value is an unset name.
 #pragma once
 #include <pthread.h>
 #include <string.h>

@@ -48,13 +48,10 @@ static inline void pc_vr_eye_shot_key_poll(void) {}
 static inline unsigned pc_vr_eye_shot_requests(void) { return 0; }
 #endif
 
-// The exact raster size for both eye rendering and submission, PC VR only: the eye scale's pixels in the OpenXR
-// runtime's view shape once discovery has run (pc_vr_eye_size.h). False: the eye targets keep Labo's shape (EyeScale alone, or none). Poses/FOV remain runtime-derived.
+// The exact raster size for both eye rendering and submission, PC VR only: the OpenXR runtime's recommended per-eye
+// size times vr_resolution_scale once discovery has run (pc_vr_eye_size.h). False before discovery or when PC VR is
+// off. Poses/FOV remain runtime-derived.
 bool pc_vr_eye_size(unsigned *width, unsigned *height);
-// While playing, an eye scale in place of the configuration's for pc_vr_eye_size (runtime/nvn/vulkan/vr_dlaa.c: its
-// DLSS mode's), from the next frame: the renderer's scaled targets and the headset's images follow the size; 0 or 1: the
-// configuration's again.
-void pc_vr_eye_scale_override(double scale);
 // When PC VR is enabled, populates `out` with the exact eye-backed or unreshaped 16:9 scale and returns true.
 bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale *out);
 
@@ -113,7 +110,6 @@ static inline bool pc_vr_eye_size(unsigned *width, unsigned *height) {
     if (height) *height = 0;
     return false;
 }
-static inline void pc_vr_eye_scale_override(double scale) { (void)scale; }
 static inline bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale *out) {
     (void)drawable_width; (void)drawable_height; (void)out;
     return false;

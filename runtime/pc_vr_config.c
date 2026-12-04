@@ -66,8 +66,8 @@ void pc_vr_config_parse(PcVrConfigLookup lookup, const void *context, PcVrConfig
     out->shader_variants = out->enabled || exactly_one(lookup(context, "SAVAGEWIND_PC_VR_SHADERS"));
 
     // The settings.
-    out->settings.eye_scale = number_setting(lookup, context, PC_VR_SETTING_EYE_SCALE, PC_VR_EYE_SCALE_DEFAULT,
-        PC_VR_EYE_SCALE_MIN, false, PC_VR_EYE_SCALE_MAX, out);
+    out->settings.resolution_scale = number_setting(lookup, context, PC_VR_SETTING_RESOLUTION_SCALE,
+        PC_VR_RESOLUTION_SCALE_DEFAULT, PC_VR_RESOLUTION_SCALE_MIN, false, PC_VR_RESOLUTION_SCALE_MAX, out);
     out->settings.native_view_units_per_meter = number_setting(lookup, context, PC_VR_SETTING_GAME_UNITS_PER_METER,
         PC_VR_GAME_UNITS_PER_METER_DEFAULT, 0, true, INFINITY, out);
     out->settings.menu_distance = number_setting(lookup, context, PC_VR_SETTING_MENU_DISTANCE,
@@ -104,8 +104,6 @@ void pc_vr_config_parse(PcVrConfigLookup lookup, const void *context, PcVrConfig
     }
     out->settings.dlss_ratio = number_setting(lookup, context, PC_VR_SETTING_DLSS_RATIO, PC_VR_DLSS_RATIO_DEFAULT, 1,
         true, PC_VR_DLSS_RATIO_MAX, out);
-    out->settings.dlss_eye_scale = number_setting(lookup, context, PC_VR_SETTING_DLSS_EYE_SCALE,
-        PC_VR_DLSS_EYE_SCALE_DEFAULT, 1, true, PC_VR_DLSS_EYE_SCALE_MAX, out);
     out->settings.sound_hrtf = switch_setting(lookup, context, PC_VR_SETTING_SOUND_HRTF, true);
 
     out->display_rate_tracking = out->settings.headset_pace ||
@@ -174,7 +172,7 @@ static void describe_presents(DescribeLine *line, const char *name, const uint64
 static void setting_value(const PcVrConfig *config, unsigned setting, char *text, size_t size) {
     switch (setting) {
     case PC_VR_SETTING_VR: snprintf(text, size, "%d", config->enabled); break;
-    case PC_VR_SETTING_EYE_SCALE: snprintf(text, size, "%.9g", config->settings.eye_scale); break;
+    case PC_VR_SETTING_RESOLUTION_SCALE: snprintf(text, size, "%.9g", config->settings.resolution_scale); break;
     case PC_VR_SETTING_GAME_UNITS_PER_METER:
         snprintf(text, size, "%.9g", config->settings.native_view_units_per_meter);
         break;
@@ -191,7 +189,6 @@ static void setting_value(const PcVrConfig *config, unsigned setting, char *text
         snprintf(text, size, "%s", pc_vr_antialiasing_names[config->settings.antialiasing]);
         break;
     case PC_VR_SETTING_DLSS_RATIO: snprintf(text, size, "%.9g", config->settings.dlss_ratio); break;
-    case PC_VR_SETTING_DLSS_EYE_SCALE: snprintf(text, size, "%.9g", config->settings.dlss_eye_scale); break;
     case PC_VR_SETTING_SOUND_HRTF: snprintf(text, size, "%d", config->settings.sound_hrtf); break;
     default: snprintf(text, size, "?"); break;
     }

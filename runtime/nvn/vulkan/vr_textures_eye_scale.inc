@@ -40,12 +40,10 @@ VkImageView vk_black_view(void) {
     return view;
 }
 
-// PC VR eye scale (vr_eye_scale, PC VR only; 1 = off, up to 5: 4000x4500). The eye chain's shape (0.87..0.91, the
-// 800x900 Labo eye targets and their fractions) is otherwise never scaled. In PC VR the scale's pixels take the
-// OpenXR runtime's view shape (pc_vr.c pc_vr_eye_size: 2452x2644 at 3.0 on Link), one factor per axis, so each eye
-// renders in the shape the headset shows it in; uniform (Labo's 8:9) only without a discovered runtime.
-// The eye targets' scale from the eye size now (pc_vr_eye_size, which follows PC VR's DLAA modes) and the render
-// ratio (vr_dlaa.h: with DLSS the eyes render that many times smaller, brought up to the eye size at their placement).
+// PC VR eye resolution (vr_resolution_scale, PC VR only; 1.0 = exact 1:1 with the OpenXR runtime's recommended
+// per-eye view size, range [0.5, 2.0]). The eye chain's shape (0.87..0.91, the 800x900 Labo eye targets and their
+// fractions) is otherwise never scaled. One factor per axis aligns each eye's raster to the headset view shape; with
+// DLSS (vr_dlaa.h) the eye targets render vr_dlaa_render_ratio times smaller and DLSS upscales to the eye output size.
 // Render axes are rounded to multiples of 4 (pc_vr_eye_render_size) so full/half/quarter targets stay exact 2x ratios.
 // A changed scale makes the scaled eye targets again at their next use (rs_stale). false: no eye size.
 static bool eye_scale_from_size(void) {
@@ -57,8 +55,9 @@ static bool eye_scale_from_size(void) {
     if (scale_x == vr_eye_rs[0] && scale_y == vr_eye_rs[1]) return true;
     vr_eye_rs[0] = scale_x;
     vr_eye_rs[1] = scale_y;
-    LOG("[pc-vr-eye-size] exact eye renders %ux%u (the eye scale's pixels in the runtime's view shape); final halves "
-        "match, poses/FOV unchanged\n", width, height);
+    const double scale = pc_vr_config()->settings.resolution_scale;
+    LOG("[pc-vr-eye-size] exact eye output %ux%u (runtime recommended x %.4g); final halves match, poses/FOV "
+        "unchanged\n", width, height, scale);
     if (ratio > 1)
         LOG("[pc-vr-eye-size] eyes rendered %.4g times smaller (%ux%u), DLSS bringing them up to %ux%u\n", ratio,
             render_width, render_height, width, height);
@@ -70,25 +69,12 @@ static int eye_scale_state = -1;
 static bool eye_scale_on(void) {
     if (eye_scale_state >= 0) return eye_scale_state;
     eye_scale_state = 0;
+    const PcVrConfig *config = pc_vr_config();
+    if (config->enabled && (config->settings_ignored >> PC_VR_SETTING_RESOLUTION_SCALE & 1))
+        LOG("[pc-vr-eye-size] ignored vr_resolution_scale (needs a number from 0.5 to 2)\n");
     if (eye_scale_from_size()) {
         eye_scale_state = 1;
         return eye_scale_state;
-    }
-    // (vr_eye_scale, PC VR's only: the configuration takes a number within [1, 5], 1 not scaled, and keeps its default
-    // otherwise; a desktop run of the game's own Labo mode keeps its eye targets as the game makes them)
-    const PcVrConfig *config = pc_vr_config();
-    const double scale = config->enabled ? config->settings.eye_scale : 1.0;
-    if (config->settings_ignored >> PC_VR_SETTING_EYE_SCALE & 1)
-        LOG("[pc-vr-eye-scale] ignored vr_eye_scale (needs a number from 1 to 5)\n");
-    if (scale > 1.0) {
-        const double clamped = fmin(scale, 4096.0 / 900.0);
-        const unsigned render_width = pc_vr_eye_round_multiple_of_4(800.0 * clamped);
-        const unsigned render_height = pc_vr_eye_round_multiple_of_4(900.0 * clamped);
-        vr_eye_rs[0] = (float)render_width / 800.0f;
-        vr_eye_rs[1] = (float)render_height / 900.0f;
-        eye_scale_state = 1;
-        LOG("[pc-vr-eye-scale] Labo eye targets scaled %.3fx (800x900 -> %ux%u)\n", clamped,
-            render_width, render_height);
     }
     return eye_scale_state;
 }

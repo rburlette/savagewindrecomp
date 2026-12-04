@@ -465,8 +465,8 @@ bool xr_runtime_discover(void) {
     XrViewConfigurationView view_info[2] = {{.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}, {.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}};
     if (!xr_ok(xr.EnumerateViewConfigurationViews(xr.instance, xr.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
                                                 2, &views, view_info), "stereo view sizes")) goto fail;  // (two)
-    // Eye images are the game's final-image halves (exec.c vr_capture_eyes), not this size; its shape sets the eye
-    // render's (pc_vr.c pc_vr_eye_size), read before the Vulkan device and any eye target exist.
+    // Recommended per-eye swapchain size, read before the Vulkan device and any eye target exist; pc_vr.c
+    // pc_vr_eye_size scales it by vr_resolution_scale so the game's final-image halves and eye swapchains match.
     atomic_store_explicit(&recommended_eye_width,
         view_info[0].recommendedImageRectWidth < view_info[1].recommendedImageRectWidth ?
         view_info[0].recommendedImageRectWidth : view_info[1].recommendedImageRectWidth, memory_order_relaxed);

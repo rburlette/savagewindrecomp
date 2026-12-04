@@ -19,18 +19,22 @@ static inline unsigned pc_vr_eye_round_multiple_of_4(double value) {
     return aligned < 128.0 ? 128u : aligned > 4096.0 ? 4096u : (unsigned)aligned;
 }
 
-// The eye render size for an eye scale, in the OpenXR runtime's recommended view shape (view_width x view_height):
-// the pixel count of Labo's 800x900 eye targets at that scale, each axis rounded to a multiple of 4 within 128..4096
-// (EyeScale 3.0 on Link's 1824x1968: 2452x2644 for 2400x2700). The headset shows each eye image over its view's FOV,
-// and the runtime recommends a size of that FOV's shape, so in this shape the pixels are square there (Labo's 8:9
-// against the Quest 3's 0.927 left them 4% narrower than tall). False when the view size or the scale is unusable.
+// The eye output size for a resolution scale multiplier on the OpenXR runtime's recommended view size
+// (view_width x view_height), proportionally capped at 4096 and rounded per axis to multiples of 4 within [128, 4096]
+// so BOTW's full/half/quarter RS_EYE targets keep exact 2x ratios. At scale = 1.0 (default), submits 1:1 with the
+// runtime's recommended view size (e.g. 2112x2304 on VD Medium, 2496x2592 on VD High, 1648x1824 on Link default).
 static inline bool pc_vr_eye_size_for_view(double scale, unsigned view_width, unsigned view_height,
                                            unsigned *width, unsigned *height) {
     *width = *height = 0;
-    if (!(scale > 1.0 && scale <= 5.0) || !view_width || !view_height) return false;
-    const double aspect = (double)view_width / (double)view_height;
-    const double pixels = 800.0 * scale * 900.0 * scale;
-    const double exact_height = sqrt(pixels / aspect), exact_width = exact_height * aspect;
+    if (!(scale >= 0.5 && scale <= 2.0) || !view_width || !view_height) return false;
+    double exact_width = (double)view_width * scale;
+    double exact_height = (double)view_height * scale;
+    const double max_axis = fmax(exact_width, exact_height);
+    if (max_axis > 4096.0) {
+        const double cap = 4096.0 / max_axis;
+        exact_width *= cap;
+        exact_height *= cap;
+    }
     *width = pc_vr_eye_round_multiple_of_4(exact_width);
     *height = pc_vr_eye_round_multiple_of_4(exact_height);
     return true;

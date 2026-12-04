@@ -75,9 +75,8 @@ bool vr_dlaa_enabled(void) { return vr_dlaa_mode != VR_DLAA_MODE_NONE; }
 
 bool vr_dlaa_object_vectors(void) { return atomic_load(&vr_dlaa_shown) > VR_DLAA_MODE_NONE; }
 
-// The DLSS mode's render ratio and eye scale (vr_dlss_ratio, vr_dlss_eye_scale: 1.5, NVIDIA's Quality, and 3.0)
+// The DLSS mode's render ratio (vr_dlss_ratio: 1.5, NVIDIA's Quality).
 static double vr_dlss_ratio(void) { return pc_vr_config()->settings.dlss_ratio; }
-static double vr_dlss_eye_scale(void) { return pc_vr_config()->settings.dlss_eye_scale; }
 
 double vr_dlaa_render_ratio(void) { return vr_dlaa_mode == VR_DLAA_MODE_DLSS ? vr_dlss_ratio() : 1; }
 
@@ -97,8 +96,7 @@ void vr_dlaa_present(void) {
     const int mode = config->settings.antialiasing == PC_VR_ANTIALIASING_DLSS ? VR_DLAA_MODE_DLSS : VR_DLAA_MODE_DLAA;
     vr_dlaa_mode = mode;
     atomic_store(&vr_dlaa_shown, mode);
-    // (the sizes: the headset's images follow the eye size from this frame, the eye targets the render ratio)
-    pc_vr_eye_scale_override(mode == VR_DLAA_MODE_DLSS ? vr_dlss_eye_scale() : 0);
+    // (the sizes: the eye targets follow the render ratio from this frame while eye output stays at the runtime size)
     vk_eye_scale_refresh();
     vr_dlaa_reset();
     vr_dlaa.first_logged[0] = vr_dlaa.first_logged[1] = 0;
@@ -283,7 +281,6 @@ static TexBackend *vr_dlaa_run(VkCommandBuffer cb, unsigned eye, TexBackend *col
             atomic_store(&vr_dlaa_shown, VR_DLAA_MODE_NONE);
             vr_dlaa_bias = 0;
             pc_vr_stereo_set_jitter(0, 0, 0);
-            pc_vr_eye_scale_override(0);
             vk_eye_scale_refresh();
         }
         return vr_dlaa_skip(eye, VR_DLAA_SKIP_DLSS);

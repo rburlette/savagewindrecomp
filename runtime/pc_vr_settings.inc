@@ -5,16 +5,16 @@
 #include "pc_vr_config.h"
 
 const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT] = {
-    "vr", "vr_eye_scale", "vr_game_units_per_meter", "vr_menu_distance", "vr_hud_depth", "vr_model_distance",
+    "vr", "vr_resolution_scale", "vr_game_units_per_meter", "vr_menu_distance", "vr_hud_depth", "vr_model_distance",
     "vr_headset_pace", "vr_pace_offset_ms", "vr_pose_wait_ms", "vr_desktop_picture", "vr_antialiasing",
-    "vr_dlss_ratio", "vr_dlss_eye_scale", "vr_sound_hrtf",
+    "vr_dlss_ratio", "vr_sound_hrtf",
 };
 const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT] = {"off", "dlaa", "dlss"};
 
 // Each key's default as written (vr_antialiasing's: an index in pc_vr_antialiasing_names)
 static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_VR] = 0,
-    [PC_VR_SETTING_EYE_SCALE] = PC_VR_EYE_SCALE_DEFAULT,
+    [PC_VR_SETTING_RESOLUTION_SCALE] = PC_VR_RESOLUTION_SCALE_DEFAULT,
     [PC_VR_SETTING_GAME_UNITS_PER_METER] = PC_VR_GAME_UNITS_PER_METER_DEFAULT,
     [PC_VR_SETTING_MENU_DISTANCE] = PC_VR_MENU_DISTANCE_DEFAULT,
     [PC_VR_SETTING_HUD_DEPTH] = PC_VR_HUD_DEPTH_DEFAULT,
@@ -25,7 +25,6 @@ static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_DESKTOP_PICTURE] = 0,
     [PC_VR_SETTING_ANTIALIASING] = PC_VR_ANTIALIASING_DEFAULT,
     [PC_VR_SETTING_DLSS_RATIO] = PC_VR_DLSS_RATIO_DEFAULT,
-    [PC_VR_SETTING_DLSS_EYE_SCALE] = PC_VR_DLSS_EYE_SCALE_DEFAULT,
     [PC_VR_SETTING_SOUND_HRTF] = 1,
 };
 

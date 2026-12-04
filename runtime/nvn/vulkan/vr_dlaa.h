@@ -1,5 +1,5 @@
-// PC VR renderer: NVIDIA DLAA or DLSS on each eye image (vr_antialiasing, vr_dlss_ratio and
-// vr_dlss_eye_scale in savagewind.ini, pc_vr_config.h; DLSS is the play default since D132).
+// PC VR renderer: NVIDIA DLAA or DLSS on each eye image (vr_antialiasing and vr_dlss_ratio in savagewind.ini,
+// pc_vr_config.h; DLSS is the play default since D132).
 //
 // Responsible for: each eye's temporal anti-aliasing, with an NGX feature and a history per eye (dlss.h
 // VK_DLSS_SLOT_LEFT_EYE, _RIGHT_EYE), at the eye's placement into the final image (exec.c scene_post, after the eye's
@@ -46,8 +46,9 @@
 #include "../../hle/pc_vr_stereo.h"
 
 // The configured per-eye anti-aliasing mode (vr_antialiasing in savagewind.ini): none (the eye images as the game makes
-// them, its FXAA on), DLAA at the configured eye scale, or DLSS from vr_dlss_ratio times smaller (1.5) up to
-// vr_dlss_eye_scale (3.0). Chosen once at the first present when NGX/DLSS is available.
+// them, its FXAA on), DLAA at the eye output size, or DLSS from vr_dlss_ratio times smaller (1.5) up to the eye output
+// size (OpenXR runtime recommended size times vr_resolution_scale). Chosen once at the first present when NGX/DLSS is
+// available.
 typedef enum { VR_DLAA_MODE_NONE, VR_DLAA_MODE_DLAA, VR_DLAA_MODE_DLSS, VR_DLAA_MODES } VrDlaaMode;
 
 // A mode other than none is on (DLSS on the eye images, the game's FXAA off): exec.c scene_post calls vr_dlaa_eye.

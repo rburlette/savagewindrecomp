@@ -132,13 +132,13 @@ static void test_defaults(void) {
     PcVrConfig config, off;
     test_pc_vr_parse((const char *const[]){"vr", "1", NULL}, &config);
     CHECK(config.enabled);
-    CHECK(config.settings.eye_scale == 2.5 && config.settings.native_view_units_per_meter == 14.53);
+    CHECK(config.settings.resolution_scale == 1.0 && config.settings.native_view_units_per_meter == 14.53);
     CHECK(config.settings.menu_distance == 0.77 && config.settings.hud_depth == 0.9);
     CHECK(config.settings.model_distance == 0.8);
     CHECK(config.settings.headset_pace == 2 && config.settings.headset_pace_offset_ns == -2500000);
     CHECK(config.settings.pose_wait_budget_ns == 7500000 && !config.settings.desktop_picture);
     CHECK(config.settings.antialiasing == PC_VR_ANTIALIASING_DLSS);
-    CHECK(config.settings.dlss_ratio == 1.5 && config.settings.dlss_eye_scale == 3.0);
+    CHECK(config.settings.dlss_ratio == 1.5);
     CHECK(config.display_rate_tracking && config.target_refresh);
     CHECK(!config.diagnostics.perf && !config.diagnostics.shot_count);
     CHECK(!config.diagnostics.bench_head_requested && !config.diagnostics.log_panes && !config.diagnostics.log_screens);
@@ -151,8 +151,9 @@ static void test_defaults(void) {
 // savagewind.ini's lines (runtime/pc_vr_settings.inc): PC VR takes its own keys only, writes every key back (as read,
 // or its default), and what it writes parses to what it read.
 static void test_ini_lines(void) {
-    CHECK(!pc_vr_settings_value("vr") && !pc_vr_settings_value("vr_eye_scale"));
+    CHECK(!pc_vr_settings_value("vr") && !pc_vr_settings_value("vr_resolution_scale"));
     CHECK(!pc_vr_settings_take("anisotropy", "16x") && !pc_vr_settings_take("vr_unknown", "1"));
+    CHECK(!pc_vr_settings_take("vr_eye_scale", "2.5") && !pc_vr_settings_take("vr_dlss_eye_scale", "3"));
     CHECK(!pc_vr_settings_take("VR", "1") && !pc_vr_settings_value("VR"));
     CHECK(pc_vr_settings_take("vr", "1") && !strcmp(pc_vr_settings_value("vr"), "1"));
     CHECK(pc_vr_settings_take("vr_menu_distance", "30"));  // (written back as read, ignored at the parse)
@@ -166,10 +167,10 @@ static void test_ini_lines(void) {
     written[length] = 0;
     fclose(file);
     remove("test_pc_vr_config.ini");
-    const char *expected = "vr = 1\nvr_eye_scale = 2.5\nvr_game_units_per_meter = 14.53\nvr_menu_distance = 30\n"
+    const char *expected = "vr = 1\nvr_resolution_scale = 1\nvr_game_units_per_meter = 14.53\nvr_menu_distance = 30\n"
         "vr_hud_depth = 0.9\nvr_model_distance = 0.8\nvr_headset_pace = 2\nvr_pace_offset_ms = -2.5\n"
         "vr_pose_wait_ms = 7.5\nvr_desktop_picture = 0\nvr_antialiasing = dlss\nvr_dlss_ratio = 1.5\n"
-        "vr_dlss_eye_scale = 3\nvr_sound_hrtf = 1\n";
+        "vr_sound_hrtf = 1\n";
     CHECK(!strcmp(written, expected));
     // (each line back through the settings file's own reading: the parse of every default is the play configuration)
     const char *lines[2 * PC_VR_SETTING_COUNT + 1];
@@ -188,6 +189,8 @@ static void test_ini_lines(void) {
     CHECK(same_values(&reread, &plain) && !reread.settings_ignored);
     // CLI validation rejects out-of-range or unknown values for PC VR keys and lets non-PC-VR keys pass through.
     CHECK(pc_vr_setting_valid("vr", "1") && pc_vr_setting_valid("vr", "0") && !pc_vr_setting_valid("vr", "yes"));
+    CHECK(pc_vr_setting_valid("vr_resolution_scale", "1.2") && !pc_vr_setting_valid("vr_resolution_scale", "2.5") &&
+          !pc_vr_setting_valid("vr_resolution_scale", "0.4"));
     CHECK(pc_vr_setting_valid("vr_menu_distance", "0.77") && !pc_vr_setting_valid("vr_menu_distance", "30"));
     CHECK(pc_vr_setting_valid("vr_antialiasing", "dlss") && !pc_vr_setting_valid("vr_antialiasing", "fxaa"));
     CHECK(pc_vr_setting_valid("vr_sound_hrtf", "0") && !pc_vr_setting_valid("vr_sound_hrtf", "yes"));
@@ -226,13 +229,12 @@ static void check_numbers(const char *key, unsigned setting, const NumberCase *c
 
 static double menu_of(const PcVrConfig *config) { return config->settings.menu_distance; }
 static double hud_of(const PcVrConfig *config) { return config->settings.hud_depth; }
-static double eye_scale_of(const PcVrConfig *config) { return config->settings.eye_scale; }
+static double resolution_scale_of(const PcVrConfig *config) { return config->settings.resolution_scale; }
 static double model_of(const PcVrConfig *config) { return config->settings.model_distance; }
 static double pace_of(const PcVrConfig *config) { return config->settings.headset_pace; }
 static double offset_of(const PcVrConfig *config) { return (double)config->settings.headset_pace_offset_ns; }
 static double wait_of(const PcVrConfig *config) { return (double)config->settings.pose_wait_budget_ns; }
 static double ratio_of(const PcVrConfig *config) { return config->settings.dlss_ratio; }
-static double dlss_scale_of(const PcVrConfig *config) { return config->settings.dlss_eye_scale; }
 
 #define CASES(list) list, sizeof list / sizeof list[0]
 
@@ -245,12 +247,12 @@ static void test_settings(void) {
     const NumberCase hud[] = {{"1.5", 1.5, false}, {"4", 4, false}, {"0.1", 0.1, false}, {"5", 0.9, true},
                               {"", 0.9, true}};
     check_numbers("vr_hud_depth", PC_VR_SETTING_HUD_DEPTH, CASES(hud), hud_of);
-    // (within [1, 5]; 1 is not scaled)
+    // (multiplier on OpenXR recommended per-eye size, within [0.5, 2]; 1 is exact 1:1)
     const NumberCase scales[] = {
-        {"3", 3, false}, {"2.4", 2.4, false}, {"5", 5, false}, {"1.001", 1.001, false}, {"1", 1, false},
-        {"3e0", 3, false}, {"5.1", 2.5, true}, {"0.5", 2.5, true}, {"3x", 2.5, true}, {" 3", 2.5, true},
-        {"-3", 2.5, true}, {"", 2.5, true}, {".", 2.5, true}};
-    check_numbers("vr_eye_scale", PC_VR_SETTING_EYE_SCALE, CASES(scales), eye_scale_of);
+        {"1", 1, false}, {"0.5", 0.5, false}, {"2", 2, false}, {"1.25", 1.25, false}, {"1.5e0", 1.5, false},
+        {"0.49", 1, true}, {"2.01", 1, true}, {"0", 1, true}, {"-1", 1, true}, {"1x", 1, true},
+        {" 1", 1, true}, {"", 1, true}, {".", 1, true}};
+    check_numbers("vr_resolution_scale", PC_VR_SETTING_RESOLUTION_SCALE, CASES(scales), resolution_scale_of);
     // (a model's distance for its level of detail: a factor in [0.25, 2], or 0 for the game's own measure)
     const NumberCase model[] = {
         {"0.8", 0.8, false}, {"1", 1, false}, {"0.25", 0.25, false}, {"2", 2, false}, {"0", 0, false},
@@ -269,14 +271,11 @@ static void test_settings(void) {
     const NumberCase waits[] = {{"8.5", 8500000, false}, {"0", 0, false}, {"20", 20000000, false},
         {"20.5", 7500000, true}, {"-1", 7500000, true}, {"abc", 7500000, true}};
     check_numbers("vr_pose_wait_ms", PC_VR_SETTING_POSE_WAIT_MS, CASES(waits), wait_of);
-    // (DLSS's render ratio, above 1 to 3, and its eye scale, above 1 to 5)
+    // (DLSS's render ratio, above 1 to 3)
     const NumberCase ratios[] = {{"1.5", 1.5, false}, {"3", 3, false}, {"2", 2, false}, {"1", 1.5, true},
         {"0.5", 1.5, true}, {"3.01", 1.5, true}, {"-2", 1.5, true}, {"abc", 1.5, true}, {"", 1.5, true},
         {"1.5x", 1.5, true}};
     check_numbers("vr_dlss_ratio", PC_VR_SETTING_DLSS_RATIO, CASES(ratios), ratio_of);
-    const NumberCase dlss_scales[] = {{"3.0", 3, false}, {"5", 5, false}, {"2.5", 2.5, false}, {"1", 3, true},
-        {"5.5", 3, true}, {"0", 3, true}, {"abc", 3, true}, {"", 3, true}};
-    check_numbers("vr_dlss_eye_scale", PC_VR_SETTING_DLSS_EYE_SCALE, CASES(dlss_scales), dlss_scale_of);
     // vr_antialiasing: its three words, anything else ignored
     const struct { const char *value; PcVrAntialiasing mode; bool ignored; } modes[] = {
         {"off", PC_VR_ANTIALIASING_OFF, false}, {"dlaa", PC_VR_ANTIALIASING_DLAA, false},
@@ -298,8 +297,8 @@ static void test_settings(void) {
     CHECK(!with_setting("vr_sound_hrtf", "yes").settings.sound_hrtf);
     // (parsed without PC VR as well, for savagewind.ini; the renderer scales the eye targets only in PC VR)
     PcVrConfig desktop;
-    test_pc_vr_parse((const char *const[]){"vr_eye_scale", "2", NULL}, &desktop);
-    CHECK(!desktop.enabled && desktop.settings.eye_scale == 2);
+    test_pc_vr_parse((const char *const[]){"vr_resolution_scale", "1.5", NULL}, &desktop);
+    CHECK(!desktop.enabled && desktop.settings.resolution_scale == 1.5);
     // The head pose every display frame: with the pace, or without it by its launch option (exactly 1)
     CHECK(with_setting("vr_headset_pace", "1").display_rate_tracking);
     CHECK(!with_setting("vr_headset_pace", "0").display_rate_tracking);
@@ -364,9 +363,9 @@ static void test_describe(void) {
     PcVrConfig config;
     test_pc_vr_parse((const char *const[]){"vr", "1", NULL}, &config);
     char text[1024];
-    const char *play = "vr_eye_scale=2.5 vr_game_units_per_meter=14.53 vr_menu_distance=0.77 vr_hud_depth=0.9 "
+    const char *play = "vr_resolution_scale=1 vr_game_units_per_meter=14.53 vr_menu_distance=0.77 vr_hud_depth=0.9 "
         "vr_model_distance=0.8 vr_headset_pace=2 vr_pace_offset_ms=-2.5 vr_pose_wait_ms=7.5 vr_desktop_picture=0 "
-        "vr_antialiasing=dlss vr_dlss_ratio=1.5 vr_dlss_eye_scale=3 vr_sound_hrtf=1; head pose every display frame, "
+        "vr_antialiasing=dlss vr_dlss_ratio=1.5 vr_sound_hrtf=1; head pose every display frame, "
         "alternate refreshes targeted; diagnostics: none; ignored: none";
     CHECK(pc_vr_config_describe(&config, text, sizeof text) == strlen(play) && !strcmp(text, play));
     printf("[pc-vr] configuration: %s\n", text);
@@ -395,31 +394,36 @@ static void test_describe(void) {
 static void test_eye_size(void) {
     set_env("SAVAGEWIND_SCALE", "2");  // (upstream's final-image scale, read once by output_scale.c: the exact size wins)
     set_env("SAVAGEWIND_WIDE_TEST", "");
-    mock_view_width = 1824, mock_view_height = 1968;
-    const struct { const char *name; const char *const *settings; bool enabled, exact; } modes[] = {
-        {"eye-scale", (const char *const[]){"vr", "1", "vr_eye_scale", "3", NULL}, true, true},
-        {"eye-scale-1", (const char *const[]){"vr", "1", "vr_eye_scale", "1", NULL}, true, false},
-        {"eye-scale-off", (const char *const[]){"vr", "0", "vr_eye_scale", "3", NULL}, false, false},
+    const struct {
+        const char *name; const char *const *settings; unsigned view_w, view_h, expect_w, expect_h; bool enabled, exact;
+    } modes[] = {
+        {"default-1x", (const char *const[]){"vr", "1", NULL}, 2112, 2304, 2112, 2304, true, true},
+        {"supersample", (const char *const[]){"vr", "1", "vr_resolution_scale", "1.25", NULL}, 2112, 2304, 2640, 2880,
+         true, true},
+        {"pre-discovery", (const char *const[]){"vr", "1", NULL}, 0, 0, 0, 0, true, false},
+        {"vr-off", (const char *const[]){"vr", "0", "vr_resolution_scale", "1.25", NULL}, 2112, 2304, 0, 0, false, false},
     };
     for (unsigned mode = 0; mode < sizeof modes / sizeof modes[0]; ++mode) {
+        mock_view_width = modes[mode].view_w;
+        mock_view_height = modes[mode].view_h;
         test_pc_vr_configure(modes[mode].settings);
         const bool exact = modes[mode].exact, enabled = modes[mode].enabled;
         unsigned width = 42, height = 42;
         CHECK(pc_vr_eye_size(&width, &height) == exact);
-        CHECK(width == (exact ? 2452u : 0u) && height == (exact ? 2644u : 0u));
+        CHECK(width == modes[mode].expect_w && height == modes[mode].expect_h);
         OutScale out;
         output_scale(3840, 2400, true, &out);
         // (desktop: upstream widens or narrows the views to the window's shape, here 16:10; PC VR keeps 16:9)
-        CHECK(lround(1920 * out.sx) == (exact ? 4904 : enabled ? 3840 : 3456));
-        CHECK(lround(1080 * out.sy) == (exact ? 2644 : 2160));
+        CHECK(lround(1920 * out.sx) == (exact ? (long)(2 * width) : enabled ? 3840 : 3456));
+        CHECK(lround(1080 * out.sy) == (exact ? (long)height : 2160));
         if (exact) {
             // Production texture allocation uses float scales and lroundf. The 800x900 eye targets and the
             // 960x1080 halves of the final image must land on identical pixels: the eye's finished scene is placed
             // in its half 1:1. (Only at full size: their fractions are unrelated targets.)
             CHECK(lroundf(800.0f * ((float)width / 800)) == lroundf(960.0f * (float)out.sx));
             CHECK(lroundf(900.0f * ((float)height / 900)) == lroundf(1080.0f * (float)out.sy));
-            CHECK(lround(1600 * out.scene_sx) == 4904 && lround(900 * out.scene_sy) == 2644);
-            CHECK(fabs(out.vw / out.vh - 4904.0 / 2644.0) < 1e-12);
+            CHECK(lround(1600 * out.scene_sx) == (long)(2 * width) && lround(900 * out.scene_sy) == (long)height);
+            CHECK(fabs(out.vw / out.vh - (2.0 * width) / height) < 1e-12);
             CHECK(out.shape == 1 && g_view_shape == 1 && g_fov == 1); // raster size cannot widen native camera FOV
             CHECK(out.crop[0] == 0 && out.crop[1] == 0 && out.crop[2] == 1 && out.crop[3] == 1);
             CHECK(!output_ui_needs_centering((float)out.sx, (float)out.sy, pc_vr_enabled()));
@@ -430,25 +434,39 @@ static void test_eye_size(void) {
     mock_view_width = mock_view_height = 0;
 }
 
-// The eye size from an eye scale in the OpenXR runtime's view shape: the scale's pixels of 800x900, whole pixels.
+// The eye output size from OpenXR runtime recommended dimensions x vr_resolution_scale, proportionally capped at 4096
+// and rounded per axis to multiples of 4 within [128, 4096].
 static void test_eye_size_from_view(void) {
     unsigned width = 42, height = 42;
-    // Link's recommended 1824x1968 (0.927): EyeScale 3.0's 6,480,000 pixels, rounded to multiples of 4 for exact 2x half/quarter RS_EYE targets.
-    CHECK(pc_vr_eye_size_for_view(3.0, 1824, 1968, &width, &height) && width == 2452 && height == 2644);
+    // Exact 1:1 with runtime recommended sizes across Virtual Desktop, Meta Link, and XR Simulator.
+    CHECK(pc_vr_eye_size_for_view(1.0, 2112, 2304, &width, &height) && width == 2112 && height == 2304);
+    CHECK(pc_vr_eye_size_for_view(1.0, 2496, 2592, &width, &height) && width == 2496 && height == 2592);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1648, 1824, &width, &height) && width == 1648 && height == 1824);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1824, 1968, &width, &height) && width == 1824 && height == 1968);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1680, 1760, &width, &height) && width == 1680 && height == 1760);
+    CHECK(pc_vr_eye_size_for_view(0.5, 2112, 2304, &width, &height) && width == 1056 && height == 1152);
+    // Rounding non-multiple-of-4 runtime values and lower bound.
+    CHECK(pc_vr_eye_size_for_view(1.0, 1825, 1969, &width, &height) && width == 1824 && height == 1968);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1826, 1970, &width, &height) && width == 1828 && height == 1972);
+    CHECK(pc_vr_eye_size_for_view(0.5, 100, 200, &width, &height) && width == 128 && height == 128);
+    // Proportional 4096 cap preserves the runtime's aspect ratio.
+    CHECK(pc_vr_eye_size_for_view(2.0, 2496, 2592, &width, &height) && width == 3944 && height == 4096);
     CHECK(width % 4 == 0 && height % 4 == 0);
-    CHECK(fabs((double)width * height / 6480000.0 - 1.0) < 0.002);
-    CHECK(fabs((double)width / height - 1824.0 / 1968.0) < 0.002);
-    CHECK(pc_vr_eye_size_for_view(2.4, 1824, 1968, &width, &height) && width == 1960 && height == 2116);
-    CHECK(pc_vr_eye_size_for_view(3.0, 800, 900, &width, &height) && width == 2400 && height == 2700);
-    CHECK(pc_vr_eye_size_for_view(5.0, 100, 4000, &width, &height) && width == 672 && height == 4096);
-    CHECK(!pc_vr_eye_size_for_view(1.0, 1824, 1968, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(3.0, 0, 1968, &width, &height) && !width && !height);
+    CHECK(fabs((double)width / height - 2496.0 / 2592.0) < 0.002);
+    CHECK(pc_vr_eye_size_for_view(2.0, 100, 3000, &width, &height) && width == 136 && height == 4096);
+    // Out-of-range scales and zero runtime views are rejected.
+    CHECK(!pc_vr_eye_size_for_view(0.49, 2112, 2304, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(2.01, 2112, 2304, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(0.0, 2112, 2304, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(NAN, 2112, 2304, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(1.0, 0, 2304, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(1.0, 2112, 0, &width, &height) && !width && !height);
     // Internal render size (DLAA/off and DLSS) stays a multiple of 4 so float-scaled 800x900, 400x450 and 200x225
     // targets keep exact 2x ratios under textures.c's lroundf().
     const double ratios[] = {1.0, 1.3, 1.5, 1.7, 2.0};
     for (unsigned index = 0; index < sizeof ratios / sizeof ratios[0]; ++index) {
         unsigned render_width = 0, render_height = 0;
-        CHECK(pc_vr_eye_render_size(2452, 2644, ratios[index], &render_width, &render_height) &&
+        CHECK(pc_vr_eye_render_size(2112, 2304, ratios[index], &render_width, &render_height) &&
               render_width % 4 == 0 && render_height % 4 == 0);
         const float scale_x = (float)render_width / 800.0f, scale_y = (float)render_height / 900.0f;
         CHECK(lroundf(800.0f * scale_x) == (long)render_width &&
@@ -459,26 +477,22 @@ static void test_eye_size_from_view(void) {
               lroundf(225.0f * scale_y) * 4 == (long)render_height);
     }
     unsigned dlss_width = 0, dlss_height = 0;
-    CHECK(pc_vr_eye_render_size(2452, 2644, 1.5, &dlss_width, &dlss_height) && dlss_width == 1636 && dlss_height == 1764);
-    CHECK(pc_vr_eye_render_size(2488, 2604, 1.5, &dlss_width, &dlss_height) && dlss_width == 1660 && dlss_height == 1736);
-    CHECK(!pc_vr_eye_render_size(0, 2644, 1.5, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
-    CHECK(!pc_vr_eye_render_size(2452, 2644, 0.0, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
+    CHECK(pc_vr_eye_render_size(2112, 2304, 1.5, &dlss_width, &dlss_height) && dlss_width == 1408 && dlss_height == 1536);
+    CHECK(pc_vr_eye_render_size(2496, 2592, 1.5, &dlss_width, &dlss_height) && dlss_width == 1664 && dlss_height == 1728);
+    CHECK(pc_vr_eye_render_size(1648, 1824, 1.5, &dlss_width, &dlss_height) && dlss_width == 1100 && dlss_height == 1216);
+    CHECK(!pc_vr_eye_render_size(0, 2304, 1.5, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
+    CHECK(!pc_vr_eye_render_size(2112, 2304, 0.0, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
     // Through pc_vr.c: only in PC VR, only once the runtime is discovered.
-    const char *const scaled[] = {"vr", "1", "vr_eye_scale", "3", NULL};
-    test_pc_vr_configure(scaled);
+    test_pc_vr_configure((const char *const[]){"vr", "1", "vr_resolution_scale", "1.25", NULL});
     mock_view_width = mock_view_height = 0;
     CHECK(!pc_vr_eye_size(&width, &height));
-    mock_view_width = 1824, mock_view_height = 1968;
-    CHECK(pc_vr_eye_size(&width, &height) && width == 2452 && height == 2644);
-    test_pc_vr_configure((const char *const[]){"vr", "0", "vr_eye_scale", "3", NULL});
+    mock_view_width = 2112, mock_view_height = 2304;
+    CHECK(pc_vr_eye_size(&width, &height) && width == 2640 && height == 2880);
+    test_pc_vr_configure((const char *const[]){"vr", "0", "vr_resolution_scale", "1.25", NULL});
     CHECK(!pc_vr_eye_size(&width, &height));
-    test_pc_vr_configure((const char *const[]){"vr", "1", "vr_eye_scale", "1", NULL});
-    CHECK(!pc_vr_eye_size(&width, &height));
-    // (vr = 1 alone: the play settings' 2.5 in the view's shape)
+    // (vr = 1 alone: exact 1:1 with the runtime's recommended size)
     test_pc_vr_configure((const char *const[]){"vr", "1", NULL});
-    unsigned play_width = 0, play_height = 0;
-    CHECK(pc_vr_eye_size_for_view(2.5, 1824, 1968, &play_width, &play_height));
-    CHECK(pc_vr_eye_size(&width, &height) && width == play_width && height == play_height);
+    CHECK(pc_vr_eye_size(&width, &height) && width == 2112 && height == 2304);
     mock_view_width = mock_view_height = 0;
 }
 
@@ -513,14 +527,14 @@ static void test_panels_off(void) {
 // a launch option's in the settings file are not read.
 static int environment_test(void) {
     CHECK(pc_vr_settings_take("vr", "1") && pc_vr_settings_take("vr_game_units_per_meter", "20"));
-    set_env("vr_eye_scale", "3");  // (not a launch option)
+    set_env("vr_resolution_scale", "1.5");  // (not a launch option)
     set_env("SAVAGEWIND_LOG_SCREENS", "1");
     set_env("SAVAGEWIND_LOG_PANES", "1");
     CHECK(!pc_vr_settings_take("SAVAGEWIND_PC_VR_PERF", "1"));  // (not a setting)
     const PcVrConfig *config = pc_vr_config();  // (logs its "[pc-vr] configuration:" line)
     CHECK(config->enabled && pc_vr_enabled() && config->diagnostics.log_screens && !config->diagnostics.perf);
     CHECK(config->settings.native_view_units_per_meter == 20 && config->diagnostics.log_panes);
-    CHECK(config->settings.eye_scale == 2.5);
+    CHECK(config->settings.resolution_scale == 1.0);
     CHECK(pc_vr_settings_take("vr", "0") && pc_vr_settings_take("vr_game_units_per_meter", "30"));
     set_env("SAVAGEWIND_LOG_SCREENS", "0");
     CHECK(pc_vr_config() == config && pc_vr_enabled() && config->diagnostics.log_screens);

@@ -33,29 +33,21 @@ bool pc_vr_shader_variants(void) { return pc_vr_config()->shader_variants; }
 
 bool pc_vr_controller_without_focus(void) { return pc_vr_enabled(); }
 
-// The eye scale a DLAA mode sets in place of the configuration's (pc_vr_eye_scale_override); 0: the configuration's.
-static _Atomic double eye_scale_override;
-void pc_vr_eye_scale_override(double scale) {
-    atomic_store_explicit(&eye_scale_override, scale > 1 ? scale : 0, memory_order_relaxed);
-}
-
-// In PC VR, the eye scale's (a DLAA mode's in place of the configuration's while one is set) pixels in the OpenXR runtime's view shape (pc_vr_eye_size_for_view), known from discovery on,
-// which comes before the Vulkan device and any render target.
+// In PC VR, the OpenXR runtime's recommended per-eye size times vr_resolution_scale (pc_vr_eye_size_for_view), known
+// from discovery on, which comes before the Vulkan device and any render target.
 bool pc_vr_eye_size(unsigned *width, unsigned *height) {
     if (width) *width = 0;
     if (height) *height = 0;
     if (!width || !height) return false;
     const PcVrConfig *config = pc_vr_config();
-    const double override = atomic_load_explicit(&eye_scale_override, memory_order_relaxed);
     unsigned view_width, view_height;
     return config->enabled && xr_runtime_recommended_eye_size(&view_width, &view_height) &&
-           pc_vr_eye_size_for_view(override > 1 ? override : config->settings.eye_scale, view_width, view_height, width,
-                                   height);
+           pc_vr_eye_size_for_view(config->settings.resolution_scale, view_width, view_height, width, height);
 }
 
-// Output scale for PC VR (nvn/output_scale.c): never reshapes the 16:9 layout or widens FOV; when the OpenXR runtime
-// has reported its recommended view size and eye scale > 1, sizes the 1920x1080 final-image halves and the 3D scene to
-// match the exact per-eye raster dimensions (D112).
+// Output scale for PC VR (nvn/output_scale.c): never reshapes the 16:9 layout or widens FOV; once the OpenXR runtime
+// has reported its recommended view size, sizes the 1920x1080 final-image halves and the 3D scene to match the exact
+// per-eye raster dimensions (D112).
 bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale *out) {
     if (!pc_vr_enabled()) return false;
     const double max_tex = 16384.0;

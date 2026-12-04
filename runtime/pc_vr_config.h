@@ -4,7 +4,7 @@
 // The settings are savagewind.ini keys, as upstream's own are (runtime/settings.c hands PC VR the vr* lines it reads
 // and asks it to write them back): `vr = 1` is PC VR, in its play configuration, and each other key's default is the
 // play value (D130, D132), so a settings file with `vr = 1` alone plays as the play runs do. `savagewind settings set
-// vr_eye_scale 2.7` changes one. A value outside its range is not taken: the default stays and the configuration line
+// vr_resolution_scale 1.2` changes one. A value outside its range is not taken: the default stays and the configuration line
 // names it under "ignored".
 //
 // The diagnostics are launch options (runtime/launch_flags.h), environment flags all off by default: traces, shots,
@@ -27,10 +27,10 @@ extern "C" {
 #define PC_VR_HUD_DEPTH_DEFAULT 0.9       // times the camera target's distance (D057: where the user set it by hand)
 #define PC_VR_HUD_DEPTH_MIN 0.1
 #define PC_VR_HUD_DEPTH_MAX 4.0
-// (D130: 2044x2204 at 72 Hz in the headset's view shape; 1: not scaled)
-#define PC_VR_EYE_SCALE_DEFAULT 2.5
-#define PC_VR_EYE_SCALE_MIN 1.0
-#define PC_VR_EYE_SCALE_MAX 5.0
+// Multiplier on the OpenXR runtime's recommended per-eye resolution (1.0 = exact 1:1 with runtime target).
+#define PC_VR_RESOLUTION_SCALE_DEFAULT 1.0
+#define PC_VR_RESOLUTION_SCALE_MIN 0.5
+#define PC_VR_RESOLUTION_SCALE_MAX 2.0
 // (the user's session on Link of 2026-11-18 and two places on the simulator: at 0.8 as many models are detailed as by
 // the game's own measure, the depth along the view, and none is coarser within 30 degrees of the view's centre; the
 // user's look in the headset decides)
@@ -46,11 +46,9 @@ extern "C" {
 #define PC_VR_PACE_OFFSET_MS_LIMIT 50.0  // either way
 #define PC_VR_POSE_WAIT_MS_DEFAULT 7.5
 #define PC_VR_POSE_WAIT_MS_MAX 20.0
-// DLSS on each eye (D132): rendered 1.5 times smaller each way and brought up to eye scale 3.0
+// DLSS on each eye (D132): rendered vr_dlss_ratio times smaller each way and brought up to the eye output size.
 #define PC_VR_DLSS_RATIO_DEFAULT 1.5
 #define PC_VR_DLSS_RATIO_MAX 3.0
-#define PC_VR_DLSS_EYE_SCALE_DEFAULT 3.0
-#define PC_VR_DLSS_EYE_SCALE_MAX 5.0
 #define PC_VR_SHOT_PRESENTS 8
 
 // vr_antialiasing: off (the eye images as the game makes them, its FXAA), or NVIDIA's DLAA or DLSS on each eye as the
@@ -63,12 +61,12 @@ typedef enum {
 // The savagewind.ini keys, in the order they are written; a bit each in PcVrConfig's settings_ignored when a value
 // was given and not taken.
 enum {
-    PC_VR_SETTING_VR, PC_VR_SETTING_EYE_SCALE, PC_VR_SETTING_GAME_UNITS_PER_METER, PC_VR_SETTING_MENU_DISTANCE,
+    PC_VR_SETTING_VR, PC_VR_SETTING_RESOLUTION_SCALE, PC_VR_SETTING_GAME_UNITS_PER_METER, PC_VR_SETTING_MENU_DISTANCE,
     PC_VR_SETTING_HUD_DEPTH, PC_VR_SETTING_MODEL_DISTANCE, PC_VR_SETTING_HEADSET_PACE, PC_VR_SETTING_PACE_OFFSET_MS,
     PC_VR_SETTING_POSE_WAIT_MS, PC_VR_SETTING_DESKTOP_PICTURE, PC_VR_SETTING_ANTIALIASING, PC_VR_SETTING_DLSS_RATIO,
-    PC_VR_SETTING_DLSS_EYE_SCALE, PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_COUNT
+    PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_COUNT
 };
-// (runtime/pc_vr_settings.inc) The keys ("vr", "vr_eye_scale", ...) and vr_antialiasing's words, in PcVrAntialiasing
+// (runtime/pc_vr_settings.inc) The keys ("vr", "vr_resolution_scale", ...) and vr_antialiasing's words, in PcVrAntialiasing
 // order ("off", "dlaa", "dlss")
 extern const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT];
 extern const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT];
@@ -79,7 +77,7 @@ typedef struct {
                            // SAVAGEWIND_PC_VR_SHADERS=1 (the shader precompilation and the pipeline seed's export)
     // The settings, savagewind.ini's vr_<name>.
     struct {
-        double eye_scale;         // vr_eye_scale: the Labo eye targets' scale, within [1, 5]; 1: not scaled
+        double resolution_scale;  // vr_resolution_scale: multiplier on OpenXR recommended per-eye size, within [0.5, 2]
         double native_view_units_per_meter;  // vr_game_units_per_meter: the world scale
         double menu_distance;     // vr_menu_distance: the menus' quad, metres ahead
         double hud_depth;         // vr_hud_depth: the HUD's quad, times the camera target's distance
@@ -98,8 +96,6 @@ typedef struct {
         PcVrAntialiasing antialiasing;  // vr_antialiasing: off, dlaa or dlss
         double dlss_ratio;        // vr_dlss_ratio, above 1 to 3: the DLSS mode's eyes rendered this many times smaller
                                   // per axis
-        double dlss_eye_scale;    // vr_dlss_eye_scale, above 1 to 5: the DLSS mode's eye scale (the size the headset
-                                  // is given)
         bool sound_hrtf;          // vr_sound_hrtf, on by default: each positional sound rendered binaurally at its
                                   // own position (runtime/hle/pc_vr_sound_hrtf.c; with audio_output = headphones_3d);
                                   // 0: the game's panning only
@@ -122,7 +118,7 @@ typedef struct {
     unsigned settings_ignored;  // a bit per setting whose value was not taken
 } PcVrConfig;
 
-// The configuration from a name lookup: lookup(context, name) is the value of a savagewind.ini key ("vr_eye_scale")
+// The configuration from a name lookup: lookup(context, name) is the value of a savagewind.ini key ("vr_resolution_scale")
 // or of a launch option ("SAVAGEWIND_PC_VR_SHOT"), or NULL when it is not set. A pure function of what the lookup
 // answers; the process's lookup is savagewind.ini's lines and the environment (pc_vr_config).
 typedef const char *(*PcVrConfigLookup)(const void *context, const char *name);
