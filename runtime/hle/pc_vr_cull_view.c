@@ -62,6 +62,10 @@ void pc_vr_cull_view_publish(uint64_t base_camera, const PcVrCamera eyes[2],
     pthread_mutex_unlock(&cull_lock);
 }
 
+void pc_vr_cull_view_clear(void) {
+    atomic_store_explicit(&cull_ready, false, memory_order_release);
+}
+
 bool pc_vr_cull_view_latest(float matrix_out[12], float *fovy_out, float *aspect_out) {
     if (!atomic_load_explicit(&cull_ready, memory_order_acquire)) return false;
     bool ready = false;

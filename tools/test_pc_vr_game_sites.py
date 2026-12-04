@@ -80,16 +80,6 @@ def main():
     code = patches.PATCHES['pcvr_pause_hide_world'](g, BASE + 8)
     check(f'if (!rt_pc_vr_keep_paused_world(LD32(c->x[21] + 0x234))) {{ extern void f_{BASE + 0x20:x}(Cpu *); '
           f'c->x[30] = {BASE + 12:#x}ull; f_{BASE + 0x20:x}(c); }}' in code, f'pause hide world bl: {code}')
-    pause_tail_words = [0x52800020, 0x2a1f03e1, 0xa8c27bfd, b_tail(BASE + 12, BASE + 0x20)]
-    g = SimpleNamespace(base=BASE, nso=SimpleNamespace(image=struct.pack('<4I', *pause_tail_words)))
-    code = patches.PATCHES['pcvr_pause_menu_hide_world'](g, BASE + 12)
-    check(f'if (!rt_pc_vr_keep_paused_world(1u)) {{ extern void f_{BASE + 0x20:x}(Cpu *); f_{BASE + 0x20:x}(c); }} '
-          'return;' in code, f'pause menu hide world tail: {code}')
-    apphome_tail_words = [0x52800020, 0x2a1f03e1, b_tail(BASE + 8, BASE + 0x20)]
-    g = SimpleNamespace(base=BASE, nso=SimpleNamespace(image=struct.pack('<3I', *apphome_tail_words)))
-    code = patches.PATCHES['pcvr_apphome_hide_world'](g, BASE + 8)
-    check(f'if (!rt_pc_vr_keep_paused_world(5u)) {{ extern void f_{BASE + 0x20:x}(Cpu *); f_{BASE + 0x20:x}(c); }} '
-          'return;' in code, f'apphome hide world tail: {code}')
     res_words = [0xb9428408, 0x7200005f]
     g = SimpleNamespace(base=BASE, nso=SimpleNamespace(image=struct.pack('<2I', *res_words)))
     code = patches.PATCHES['pcvr_menu_res_scale'](g, BASE)
@@ -100,6 +90,11 @@ def main():
     code = patches.PATCHES['pcvr_menu_letterbox'](g, BASE + 4)
     check('ST32(c->x[19] + 0x2d0, pc_vr_enabled() ? 0u : (uint32_t)c->v[0]);' in code,
           f'menu letterbox: {code}')
+    menu_mask_words = [0x394b3288, 0x394c0a89, 0x2a090108, 0x7100011f, 0x1a9f17e8]
+    g = SimpleNamespace(base=BASE, nso=SimpleNamespace(image=struct.pack('<5I', *menu_mask_words)))
+    code = patches.PATCHES['pcvr_menu_lens_mask'](g, BASE + 8)
+    check('c->x[8] = pc_vr_enabled() ? 0u : ((uint32_t)c->x[8] | (uint32_t)c->x[9]);' in code,
+          f'menu lens mask: {code}')
     labo_hud_words = [0xf941c100, 0xa8c17bfd, b_tail(BASE + 8, BASE + 0x40)]
     g = SimpleNamespace(base=BASE, nso=SimpleNamespace(image=struct.pack('<3I', *labo_hud_words)))
     code = patches.PATCHES['pcvr_labo_pro_hud'](g, BASE + 8)
@@ -107,14 +102,12 @@ def main():
           f'f_{BASE + 0x40:x}(c); return;' in code, f'labo pro hud: {code}')
     for site_name, words, at in (
         ('pcvr_pause_hide_world', pause_bl_words, 8),
-        ('pcvr_pause_menu_hide_world', pause_tail_words, 12),
         ('pcvr_menu_res_scale', res_words, 0),
         ('pcvr_menu_letterbox', menu_box_words, 4),
+        ('pcvr_menu_lens_mask', menu_mask_words, 8),
         ('pcvr_labo_pro_hud', labo_hud_words, 8),
     ):
         for bad_index in range(len(words)):
-            if site_name == 'pcvr_pause_menu_hide_world' and bad_index == 2:
-                continue
             bad = list(words)
             bad[bad_index] = NOP
             g.nso.image = struct.pack(f'<{len(bad)}I', *bad)

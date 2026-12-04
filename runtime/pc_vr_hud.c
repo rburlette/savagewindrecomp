@@ -310,6 +310,7 @@ const char *pc_vr_screen_name(uint32_t tag) {
 // Called on the renderer's thread only. A screen's id is its type, so a kind once read stays right and is cached. A
 // screen that is gone by the time its draw executes (a closed popup) reads as flat, which is what it was.
 static uint8_t screen_kind_by_tag[257];  // the kind + 1; 0: not read yet
+static uint8_t screen_keeps_capture_by_tag[257];  // 0 unread, 1 no, 2 yes
 PcVrScreenKind pc_vr_screen_kind(uint32_t tag) {
     if (tag == PC_VR_SCREEN_UI_EFFECT) return PC_VR_SCREEN_FLAT;
     if (!tag || tag > 256) return PC_VR_SCREEN_NONE;
@@ -324,6 +325,16 @@ PcVrScreenKind pc_vr_screen_kind(uint32_t tag) {
         kind == PC_VR_SCREEN_WORLD ? "tied to the world: left out without a marker link" :
         "flat but for what its panes' markers anchor");
     return kind;
+}
+
+bool pc_vr_screen_keeps_capture(uint32_t tag) {
+    if (!tag || tag > 256) return false;
+    if (screen_keeps_capture_by_tag[tag]) return screen_keeps_capture_by_tag[tag] == 2;
+    char name[SCREEN_NAME_MAX];
+    if (!screen_name_for_tag(tag, name)) return false;
+    const bool keep = !strcmp(name, "PauseMenuBG_00") || !strcmp(name, "SeekPadMenuBG_00");
+    screen_keeps_capture_by_tag[tag] = keep ? 2 : 1;
+    return keep;
 }
 
 // ------------------------------------------------------------------------------------------- the UI pane being drawn
@@ -396,48 +407,50 @@ uint32_t rt_ui_parallax(uint32_t amount_bits) {
 }
 
 bool rt_pc_vr_keep_paused_world(uint32_t pause_mode) {
-    (void)pause_mode;
-    return pc_vr_enabled();
+    return pc_vr_enabled() && pause_mode == 3u;
 }
 
-// Compensates Labo VR's non-uniform 2:1 root UI scale (labo_scale_x = s, labo_scale_y = 0.5*s, where s is the
-// layer's authoritative Labo UI scale at layer_view + 0x408, e.g. ~0.913) in nn::ui2d::Material::SetupProjectionTexGen
-// (1.9.0 0x700002e02c, tools/pc_vr_patches.py _ui_proj_texgen). On the non-inverted path (OrthoProjection and
-// PaneBasedProjection with AdjustProjectionSrt == false), nn::ui2d builds projection rows (v2, v1) from unscaled
-// layout/texture dimensions and multiplies directly by DrawInfo::ModelView, leaking Labo's root scale into UVs.
+// Compensates Labo VR's non-uniform 2:1 root UI scale (labo_scale_x = s, labo_scale_y = 0.5*s, e.g. 0.92 x 0.46) in
+// nn::ui2d::Material::SetupProjectionTexGen (1.9.0 0x700002e02c, tools/pc_vr_patches.py _ui_proj_texgen). On the
+// non-inverted path (OrthoProjection and PaneBasedProjection with AdjustProjectionSrt == false), nn::ui2d builds
+// projection rows (v2, v1) from unscaled layout/texture dimensions and multiplies directly by DrawInfo::ModelView,
+// leaking Labo's root scale into UVs. SetupProjectionTexGen runs during Screen::calc when draw_info + 0xf8 (ui_ctx) is
+// NULL, so we extract the exact left-multiplied 2:1 Labo root scale directly from layout->root_pane's m_GlbMtx.
 void rt_ui_proj_texgen(Cpu *cpu) {
     if (!cpu || !pc_vr_enabled()) return;
     const uint64_t material = cpu->x[19];
     const uint64_t draw_info = cpu->x[20];
     const int32_t slot = (int32_t)(uint32_t)cpu->x[21];
     const uint64_t pane_matrix = cpu->x[22];
-    if (slot < 0 || slot > 8 || !guest(material, 0x20) || !guest(draw_info, 0x100)) return;
+    if (slot < 0 || slot > 8 || !guest(material, 0x20) || !guest(draw_info, 0xc8)) return;
 
-    uint64_t layout = 0, ui_ctx = 0;
+    uint64_t layout = 0;
     memcpy(&layout, (const void *)(uintptr_t)(draw_info + 0xc0), sizeof layout);
-    memcpy(&ui_ctx, (const void *)(uintptr_t)(draw_info + 0xf8), sizeof ui_ctx);
-    if (!mapped(layout, 0x20) || !mapped(ui_ctx, 0x30)) return;
-    uint64_t root_pane = 0, ui_layer = 0;
+    if (!mapped(layout, 0x20)) return;
+    uint64_t root_pane = 0;
     memcpy(&root_pane, (const void *)(uintptr_t)(layout + 0x18), sizeof root_pane);
-    memcpy(&ui_layer, (const void *)(uintptr_t)(ui_ctx + 0x28), sizeof ui_layer);
-    if (!mapped(root_pane, PANE_SIZE) || !mapped(ui_layer, 0x218)) return;
+    if (!mapped(root_pane, PANE_SIZE)) return;
 
-    // Authoritative Labo stereo UI check (1.9.0 0x7000eefe98 / 0x7001260244 / 0x70013fc734):
-    //   render_mgr = *(ui_layer + 0x28): (*(render_mgr + 0x1ca) & 1) is the stereo-UI-active flag;
-    //   layer_view = *(ui_layer + 0x210): *(float *)(layer_view + 0x408) is the exact Labo UI scale s
-    //   (applied as X = s, Y = 0.5*s on RootPane in the half-width side-by-side stereo layout).
-    uint64_t render_mgr = 0, layer_view = 0;
-    memcpy(&render_mgr, (const void *)(uintptr_t)(ui_layer + 0x28), sizeof render_mgr);
-    memcpy(&layer_view, (const void *)(uintptr_t)(ui_layer + 0x210), sizeof layer_view);
-    if (!mapped(render_mgr, 0x1cb) || !mapped(layer_view, 0x40c)) return;
-    uint8_t stereo_flags = 0;
-    memcpy(&stereo_flags, (const void *)(uintptr_t)(render_mgr + 0x1ca), sizeof stereo_flags);
-    if (!(stereo_flags & 1u)) return;
-    float ui_scale = 0.0f;
-    memcpy(&ui_scale, (const void *)(uintptr_t)(layer_view + 0x408), sizeof ui_scale);
-    if (!isfinite(ui_scale) || ui_scale <= 0.05f || ui_scale > 2.0f) return;
-    const float labo_scale_x = ui_scale;
-    const float labo_scale_y = 0.5f * ui_scale;
+    float root_scale_x = 0.0f, root_scale_y = 0.0f;
+    float matrix_xx = 0.0f, matrix_xy = 0.0f, matrix_yx = 0.0f, matrix_yy = 0.0f;
+    memcpy(&root_scale_x, (const void *)(uintptr_t)(root_pane + 0x48), sizeof root_scale_x);
+    memcpy(&root_scale_y, (const void *)(uintptr_t)(root_pane + 0x4c), sizeof root_scale_y);
+    memcpy(&matrix_xx, (const void *)(uintptr_t)(root_pane + 0x70), sizeof matrix_xx);
+    memcpy(&matrix_xy, (const void *)(uintptr_t)(root_pane + 0x74), sizeof matrix_xy);
+    memcpy(&matrix_yx, (const void *)(uintptr_t)(root_pane + 0x80), sizeof matrix_yx);
+    memcpy(&matrix_yy, (const void *)(uintptr_t)(root_pane + 0x84), sizeof matrix_yy);
+
+    float labo_scale_x = hypotf(matrix_xx, matrix_xy);
+    float labo_scale_y = hypotf(matrix_yx, matrix_yy);
+    const float abs_rx = fabsf(root_scale_x);
+    const float abs_ry = fabsf(root_scale_y);
+    if (abs_rx > 0.01f && fabsf(abs_rx - abs_ry) < 0.001f * abs_rx) {
+        labo_scale_x /= abs_rx;
+        labo_scale_y /= abs_ry;
+    }
+    if (!isfinite(labo_scale_x) || !isfinite(labo_scale_y) || labo_scale_x <= 0.05f || labo_scale_y <= 0.05f ||
+        labo_scale_x > 2.0f || fabsf(labo_scale_x - 2.0f * labo_scale_y) >= 0.02f * labo_scale_x)
+        return;
 
     // Only compensate panes whose model-view inherits RootPane's Labo matrix: CaptureOn / DynamicCaptureOn subtrees
     // (such as Pa_Ganbari_00's stamina ring captures) render into local offscreen textures without RootPane's scale,
@@ -886,6 +899,7 @@ void pc_vr_pane_log_kind(uint32_t id, unsigned kind, const char *kind_name) {
 
 static void hud_tables_reset(void) {
     memset(screen_kind_by_tag, 0, sizeof screen_kind_by_tag);
+    memset(screen_keeps_capture_by_tag, 0, sizeof screen_keeps_capture_by_tag);
     memset(logged_state, 0, sizeof logged_state);
     memset(logged_name, 0, sizeof logged_name);
     for (unsigned i = 0; i < 257; ++i) atomic_store(&pane_tree_dumped[i], 0);

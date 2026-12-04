@@ -20,8 +20,8 @@ VrEyes vr_eyes;
 // PC VR, D057: flat HUD draws render directly into the active VrEyeSlot::image[2] (VK_FORMAT_R8G8B8A8_SRGB, cropped
 // to the 16:9 HUD quad rect capped at 1920x1080) with premultiplied coverage in alpha (vr_hud_blend). Right-half flat
 // HUD duplicates are skipped before begin_pass.
-// Backdrop snapshot (PauseMenuBG_00 + 3D Link overlay, R8G8B8A8_SRGB) and R8 keep-mask for edge-mask panes that run
-// after a 3D overlay (PauseMenu_00/P_CaptureMask_00), allocated lazily at vr_eyes.hud_width x vr_eyes.hud_height.
+// Backdrop snapshot (prior HUD dialogs like ShopInfo_00/DoCommand_00, R8G8B8A8_SRGB) and R8 keep-mask for edge-mask
+// panes (MainShortCut_00/ShopBtnList20_00 P_CaptureMask_*), allocated lazily at vr_eyes.hud_width x vr_eyes.hud_height.
 typedef struct {
     int state;  // 0 not allocated, 1 ready, -1 off (allocation failed)
     VkImage image;

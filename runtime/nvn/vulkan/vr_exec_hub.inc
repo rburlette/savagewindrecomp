@@ -200,19 +200,16 @@ static bool vr_is_hud_draw(void) {
     return vr_draw_screen != 0;
 }
 
-// Non-eye 3D overlay layers placed over the live world (PauseMenu's 3D Link preview layer 0xa, Divine Beast 3D map
-// layer 8): their finishing draw records the tonemapped color and D32 depth targets; their placement draw is replaced
-// with a depth-masked graphics fragment pass directly into the active slot's R8G8B8A8_SRGB HUD image (opaque on
-// geometry pixels with 0 < depth < 1, leaving any prior UI backdrop like PauseMenuBG_00 untouched elsewhere), followed
-// by a cropped snapshot into vr_hud_backdrop so later edge-mask panes (PauseMenu_00/P_CaptureMask_00) restore the
-// backdrop and 3D overlay via a 2-draw linear-blended fragment pass rather than erasing them.
+// HUD backdrop mask restore for live 6DoF quick menus (MainShortCut_00) and shops (ShopBtnList20_00): before a new
+// capture epoch draws, vr_hud_backdrop snapshots slot->image[2]; edge-mask panes (P_CaptureMask_00/_01) then render
+// into R8 vr_hud_mask and apply a 2-draw linear-blended fragment pass so scrolling items fade cleanly back into prior
+// dialogs (ShopInfo_00, DoCommand_00, P_Grad_00) instead of punching transparent holes.
 static struct {
-    TexBackend *color, *depth;
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout pipe_layout;
-    VkPipeline composite_pipe, restore_mul_pipe, restore_add_pipe;
+    VkPipeline mul_pipe, add_pipe;
     bool failed;
-} vr_overlay;
+} vr_hud_restore;
 
 static bool vr_hud_mask_apply_pending;
 static uint32_t vr_hud_backdrop_epoch;
@@ -290,22 +287,9 @@ static void vr_hud_backdrop_snapshot(VrEyeSlot *slot, uint64_t present) {
     vr_hud_backdrop.drawn = present;
 }
 
-static bool vr_overlay_pipelines_ready(void) {
-    if (vr_overlay.failed) return false;
-    if (vr_overlay.composite_pipe && vr_overlay.restore_mul_pipe && vr_overlay.restore_add_pipe) return true;
-    static const char *const composite_glsl =
-        "#version 450\n"
-        "layout(binding = 0) uniform sampler2D u_color;\n"
-        "layout(binding = 1) uniform sampler2D u_depth;\n"
-        "layout(push_constant) uniform PC { vec4 inv_rect; } pc;\n"
-        "layout(location = 0) out vec4 out_color;\n"
-        "void main() {\n"
-        "    vec2 uv = (gl_FragCoord.xy - pc.inv_rect.xy) * pc.inv_rect.zw;\n"
-        "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;\n"
-        "    float d = texture(u_depth, uv).r;\n"
-        "    if (!(d > 0.0 && d < 1.0)) discard;\n"
-        "    out_color = vec4(texture(u_color, uv).rgb, 1.0);\n"
-        "}\n";
+static bool vr_hud_restore_pipelines_ready(void) {
+    if (vr_hud_restore.failed) return false;
+    if (vr_hud_restore.mul_pipe && vr_hud_restore.add_pipe) return true;
     static const char *const restore_mul_glsl =
         "#version 450\n"
         "layout(binding = 1) uniform sampler2D u_mask;\n"
@@ -333,31 +317,23 @@ static bool vr_overlay_pipelines_ready(void) {
     };
     VkDescriptorSetLayoutCreateInfo set_info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = 2, .pBindings = bindings};
-    VkPushConstantRange push_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
     VkPipelineLayoutCreateInfo layout_info = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1, .pSetLayouts = &vr_overlay.set_layout,
-        .pushConstantRangeCount = 1, .pPushConstantRanges = &push_range};
-    if (vkCreateDescriptorSetLayout(g_vk.dev, &set_info, NULL, &vr_overlay.set_layout) != VK_SUCCESS ||
-        vkCreatePipelineLayout(g_vk.dev, &layout_info, NULL, &vr_overlay.pipe_layout) != VK_SUCCESS) {
-        vr_overlay.failed = true;
+        .setLayoutCount = 1, .pSetLayouts = &vr_hud_restore.set_layout};
+    if (vkCreateDescriptorSetLayout(g_vk.dev, &set_info, NULL, &vr_hud_restore.set_layout) != VK_SUCCESS ||
+        vkCreatePipelineLayout(g_vk.dev, &layout_info, NULL, &vr_hud_restore.pipe_layout) != VK_SUCCESS) {
+        vr_hud_restore.failed = true;
         return false;
     }
     VkShaderModule vert_mod = vk_builtin_shader("post.vert");
-    VkShaderModule composite_mod = vk_compile_glsl(composite_glsl, STAGE_FRAGMENT, "vr_overlay_composite.frag");
     VkShaderModule mul_mod = vk_compile_glsl(restore_mul_glsl, STAGE_FRAGMENT, "vr_hud_mask_mul.frag");
     VkShaderModule add_mod = vk_compile_glsl(restore_add_glsl, STAGE_FRAGMENT, "vr_hud_mask_add.frag");
-    if (!vert_mod || !composite_mod || !mul_mod || !add_mod) {
-        if (composite_mod) vkDestroyShaderModule(g_vk.dev, composite_mod, NULL);
+    if (!vert_mod || !mul_mod || !add_mod) {
         if (mul_mod) vkDestroyShaderModule(g_vk.dev, mul_mod, NULL);
         if (add_mod) vkDestroyShaderModule(g_vk.dev, add_mod, NULL);
-        vr_overlay.failed = true;
+        vr_hud_restore.failed = true;
         return false;
     }
-    VkPipelineShaderStageCreateInfo stages[3][2] = {
-        {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
-          .module = vert_mod, .pName = "main"},
-         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-          .module = composite_mod, .pName = "main"}},
+    VkPipelineShaderStageCreateInfo stages[2][2] = {
         {{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
           .module = vert_mod, .pName = "main"},
          {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -389,8 +365,7 @@ static bool vr_overlay_pipelines_ready(void) {
     VkPipelineRenderingCreateInfo rendering_info = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
         .colorAttachmentCount = 1, .pColorAttachmentFormats = &hud_format};
-    VkPipelineColorBlendAttachmentState blends[3] = {
-        {.blendEnable = VK_FALSE, .colorWriteMask = 0xF},
+    VkPipelineColorBlendAttachmentState blends[2] = {
         {.blendEnable = VK_TRUE,
          .srcColorBlendFactor = VK_BLEND_FACTOR_ZERO, .dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA,
          .colorBlendOp = VK_BLEND_OP_ADD,
@@ -402,9 +377,9 @@ static bool vr_overlay_pipelines_ready(void) {
          .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE,
          .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xF},
     };
-    VkPipelineColorBlendStateCreateInfo color_blends[3];
-    VkGraphicsPipelineCreateInfo pipe_infos[3];
-    for (unsigned i = 0; i < 3; ++i) {
+    VkPipelineColorBlendStateCreateInfo color_blends[2];
+    VkGraphicsPipelineCreateInfo pipe_infos[2];
+    for (unsigned i = 0; i < 2; ++i) {
         color_blends[i] = (VkPipelineColorBlendStateCreateInfo){
             .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
             .attachmentCount = 1, .pAttachments = &blends[i]};
@@ -414,28 +389,26 @@ static bool vr_overlay_pipelines_ready(void) {
             .pInputAssemblyState = &input_assembly, .pViewportState = &viewport_state,
             .pRasterizationState = &raster, .pMultisampleState = &multisample,
             .pDepthStencilState = &depth_stencil, .pColorBlendState = &color_blends[i],
-            .pDynamicState = &dynamic_info, .layout = vr_overlay.pipe_layout};
+            .pDynamicState = &dynamic_info, .layout = vr_hud_restore.pipe_layout};
     }
-    VkPipeline pipes[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const VkResult res = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 3, pipe_infos, NULL, pipes);
-    vkDestroyShaderModule(g_vk.dev, composite_mod, NULL);
+    VkPipeline pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const VkResult res = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 2, pipe_infos, NULL, pipes);
     vkDestroyShaderModule(g_vk.dev, mul_mod, NULL);
     vkDestroyShaderModule(g_vk.dev, add_mod, NULL);
     if (res != VK_SUCCESS) {
-        vr_overlay.failed = true;
+        vr_hud_restore.failed = true;
         return false;
     }
-    vr_overlay.composite_pipe = pipes[0];
-    vr_overlay.restore_mul_pipe = pipes[1];
-    vr_overlay.restore_add_pipe = pipes[2];
+    vr_hud_restore.mul_pipe = pipes[0];
+    vr_hud_restore.add_pipe = pipes[1];
     return true;
 }
 
-static VkDescriptorSet vr_overlay_descriptor_set(VkImageView src0, bool linear0, VkImageView src1) {
-    VkDescriptorSet set = vk_alloc_set(vr_overlay.set_layout);
+static VkDescriptorSet vr_hud_restore_descriptor_set(VkImageView backdrop, VkImageView mask) {
+    VkDescriptorSet set = vk_alloc_set(vr_hud_restore.set_layout);
     VkDescriptorImageInfo infos[2] = {
-        {vk_default_sampler(linear0), src0, VK_IMAGE_LAYOUT_GENERAL},
-        {vk_default_sampler(false), src1, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(false), backdrop, VK_IMAGE_LAYOUT_GENERAL},
+        {vk_default_sampler(false), mask, VK_IMAGE_LAYOUT_GENERAL},
     };
     VkWriteDescriptorSet writes[2] = {
         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0,
@@ -445,86 +418,6 @@ static VkDescriptorSet vr_overlay_descriptor_set(VkImageView src0, bool linear0,
     };
     rec_UpdateDescriptorSets(2, writes);
     return set;
-}
-
-static bool vr_handle_overlay_placement(void) {
-    if (vr_eyes.state <= 0 || !vr_eyes.frame.placement_seen ||
-        !pc_vr_panel_depth(PC_VR_PANEL_HUD) || vr_draw_screen != 0 || st.rt.ncolor != 1 ||
-        !vr_is_final_image(st.rt.color[0]) ||
-        (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) != PC_VR_LAYER_DRAW_PLACEMENT ||
-        (vr_draw_layer_draw & PC_VR_LAYER_DRAW_EYE))
-        return false;
-    // Right half is unused by the flat HUD panel; left half composites depth-masked geometry directly into slot->image[2].
-    if (st.viewport[0][0] != 0 || !vr_overlay.color || !vr_overlay.depth) return true;
-    TexBackend *final_backend = st.rt.color[0]->backend;
-    if (!final_backend || !vr_overlay_pipelines_ready()) return true;
-    vk_end_pass();
-    VkCommandBuffer cb = vk_cmd();
-    VrEyeSlot *slot = vr_eyes_claim_hud(final_backend, cb);
-    if (!slot) return true;
-    float hud_sx, hud_sy, hud_ox, hud_oy;
-    vr_eyes_hud_transform(vr_eyes.hud_width, vr_eyes.hud_height, vr_eyes.hud_centred,
-                          &hud_sx, &hud_sy, &hud_ox, &hud_oy);
-    const float dst_x0 = st.viewport[0][0] * hud_sx + hud_ox;
-    const float dst_y0 = st.viewport[0][1] * hud_sy + hud_oy;
-    const float dst_w = st.viewport[0][2] * hud_sx;
-    const float dst_h = st.viewport[0][3] * hud_sy;
-    if (dst_w > 0 && dst_h > 0) {
-        static const VkComponentMapping identity_swizzle = {
-            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
-            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-        VkImageView color_view = vk_image_view(vr_overlay.color, VK_IMAGE_VIEW_TYPE_2D, vr_overlay.color->format,
-                                               0, 1, 0, 1, identity_swizzle, VK_IMAGE_ASPECT_COLOR_BIT);
-        VkImageView depth_view = vk_image_view(vr_overlay.depth, VK_IMAGE_VIEW_TYPE_2D, vr_overlay.depth->format,
-                                               0, 1, 0, 1, identity_swizzle, VK_IMAGE_ASPECT_DEPTH_BIT);
-        if (color_view && depth_view) {
-            vr_memory_barrier(cb,
-                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                              VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-                              VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                              VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-                              VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                              VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                              VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-                              VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                              VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
-            VkRenderingAttachmentInfo attachment = {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-                .imageView = slot->view[2],
-                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                .loadOp = slot->hud ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR,
-                .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-            };
-            slot->hud = true;
-            VkRenderingInfo rendering = {
-                .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                .renderArea = {{0, 0}, {vr_eyes.hud_width, vr_eyes.hud_height}},
-                .layerCount = 1,
-                .colorAttachmentCount = 1,
-                .pColorAttachments = &attachment,
-            };
-            rec_CmdBeginRendering(cb, &rendering);
-            VkDescriptorSet set = vr_overlay_descriptor_set(color_view, true, depth_view);
-            VkViewport viewport = {0, 0, (float)vr_eyes.hud_width, (float)vr_eyes.hud_height, 0, 1};
-            VkRect2D scissor = {{0, 0}, {vr_eyes.hud_width, vr_eyes.hud_height}};
-            const float push[4] = {dst_x0, dst_y0, 1.0f / dst_w, 1.0f / dst_h};
-            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_overlay.composite_pipe);
-            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_overlay.pipe_layout, 0, 1, &set, 0, NULL);
-            rec_CmdSetViewport(cb, 0, 1, &viewport);
-            rec_CmdSetScissor(cb, 0, 1, &scissor);
-            rec_CmdPushConstants(cb, vr_overlay.pipe_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
-            rec_CmdDraw(cb, 3, 1, 0, 0);
-            rec_CmdEndRendering(cb);
-            pass_barrier_note_image(slot->image[2], VK_IMAGE_ASPECT_COLOR_BIT);
-            vk_dyn_forget();
-            vr_hud_backdrop_snapshot(slot, renderer_present_count() + 1);
-        }
-    }
-    vr_overlay.color = vr_overlay.depth = NULL;
-    return true;
 }
 
 static bool vr_hud_mask_apply_due(void) {
@@ -538,7 +431,7 @@ static void vr_hud_mask_apply(void) {
     if (!slot || !slot->hud || !slot->view[2] || vr_hud_backdrop.state <= 0 || vr_hud_mask.state <= 0 ||
         vr_hud_backdrop.width != vr_eyes.hud_width || vr_hud_backdrop.height != vr_eyes.hud_height ||
         vr_hud_mask.width != vr_eyes.hud_width || vr_hud_mask.height != vr_eyes.hud_height ||
-        !vr_overlay_pipelines_ready())
+        !vr_hud_restore_pipelines_ready())
         return;
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
@@ -563,15 +456,15 @@ static void vr_hud_mask_apply(void) {
         .pColorAttachments = &attachment,
     };
     rec_CmdBeginRendering(cb, &rendering);
-    VkDescriptorSet set = vr_overlay_descriptor_set(vr_hud_backdrop.view, false, vr_hud_mask.view);
+    VkDescriptorSet set = vr_hud_restore_descriptor_set(vr_hud_backdrop.view, vr_hud_mask.view);
     VkViewport viewport = {0, 0, (float)vr_eyes.hud_width, (float)vr_eyes.hud_height, 0, 1};
     VkRect2D scissor = {{0, 0}, {vr_eyes.hud_width, vr_eyes.hud_height}};
-    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_overlay.pipe_layout, 0, 1, &set, 0, NULL);
+    rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_hud_restore.pipe_layout, 0, 1, &set, 0, NULL);
     rec_CmdSetViewport(cb, 0, 1, &viewport);
     rec_CmdSetScissor(cb, 0, 1, &scissor);
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_overlay.restore_mul_pipe);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_hud_restore.mul_pipe);
     rec_CmdDraw(cb, 3, 1, 0, 0);
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_overlay.restore_add_pipe);
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, vr_hud_restore.add_pipe);
     rec_CmdDraw(cb, 3, 1, 0, 0);
     rec_CmdEndRendering(cb);
     vk_dyn_forget();
@@ -684,6 +577,7 @@ static bool vr_offscreen_box_over_black(Prog *program) {
         vr_is_final_image(st.rt.color[0]) || !vr_draw_screen)
         return false;
     if (!vr_eyes.frame.placement_seen || !pc_vr_panel_depth(PC_VR_PANEL_HUD)) return false;
+    if (pc_vr_screen_keeps_capture(vr_draw_screen)) return false;
     if (vr_draw_role == PC_VR_PANE_BOX && vr_hud_backdrop_fate(program) == VR_BACKDROP_BLACK) return true;
     if (!vr_eyes.final_backend) return false;
     for (int i = 0; i < program->fi->ntex; ++i) {
@@ -824,15 +718,6 @@ static void vr_after_draw(Prog *program, const CmdRec *command) {
     // eye's finished image. Its eye and pose come from its VrStereoFrame.
     const uint32_t layer_draw = nvn_layer_draw(command);
     if (!(layer_draw & PC_VR_LAYER_DRAW_EYE)) vr_screen_capture_note_draw(program, target);
-    if ((layer_draw & PC_VR_LAYER_DRAW_KIND) == PC_VR_LAYER_DRAW_FINAL && !(layer_draw & PC_VR_LAYER_DRAW_EYE)) {
-        TexBackend *target_backend = target->backend;
-        TexBackend *depth_backend = st.rt.depth ? st.rt.depth->backend : NULL;
-        if (target_backend && depth_backend && target_backend->width == depth_backend->width &&
-            target_backend->height == depth_backend->height) {
-            vr_overlay.color = target_backend;
-            vr_overlay.depth = depth_backend;
-        }
-    }
     const bool eye_final = vr_eye_layer_draw(layer_draw, PC_VR_LAYER_DRAW_FINAL);
     const bool eye_placement = vr_eye_layer_draw(layer_draw, PC_VR_LAYER_DRAW_PLACEMENT);
     static uint64_t eye_finals, eye_placements;  // (the totals, logged now and then)
@@ -1194,7 +1079,6 @@ void vk_vr_present(uint64_t game_present_id) {
     vr_fade_hud_pending = vr_fade_hud_pass = false;
     vr_hud_mask_apply_pending = false;
     vr_hud_backdrop_epoch = 0;
-    vr_overlay.color = vr_overlay.depth = NULL;
     if (game_present_id) vr_unlinked_world_present(game_present_id);
     vr_scene_depth_reset(&vr_scene_depth);
     vr_world_hud.frame_draws = 0;
@@ -1343,7 +1227,13 @@ static bool vr_draw_route_begin(Prog *program) {
     vr_backdrop_pictures_black = vr_backdrop_erase = vr_offscreen_capture_clear = false;
     vr_draw_to_hud_mask = false;
     vr_draw_to_eye = -1;
-    if (vr_handle_overlay_placement()) return false;
+    // Skip non-eye 3D overlay placements (PauseMenu 3D Link layer 0xa) on live-world frames (e.g. the 1-frame
+    // closing transition when layer 1 resumes before layer 0xa hides) so they never stamp flat into combined.
+    if (vr_eyes.state > 0 && vr_eyes.frame.placement_seen && !vr_draw_screen && st.rt.ncolor == 1 &&
+        vr_is_final_image(st.rt.color[0]) &&
+        (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) == PC_VR_LAYER_DRAW_PLACEMENT &&
+        !(vr_draw_layer_draw & PC_VR_LAYER_DRAW_EYE))
+        return false;
     const bool depth_or_stencil_tested = st.rt.depth && (st.ds[0] || st.ds[3]);
     const uint64_t present = renderer_present_count() + 1;
     // Direct-to-slot eye placement: render each eye straight into VrEyeSlot::image[eye] (R8G8B8A8_SRGB) instead of the
@@ -1448,7 +1338,6 @@ static void vr_exec_reset(void) {
     vr_draw_to_hud_image = vr_pass_to_hud_image = false;
     vr_draw_to_hud_mask = vr_pass_to_hud_mask = false;
     vr_draw_to_eye = vr_pass_to_eye = -1;
-    vr_overlay.color = vr_overlay.depth = NULL;
     vr_hud_backdrop.drawn = 0;
     vr_hud_mask.drawn = 0;
     vr_hud_mask_apply_pending = false;

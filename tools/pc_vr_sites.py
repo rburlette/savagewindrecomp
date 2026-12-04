@@ -90,16 +90,15 @@ def register(Site, SITES, OPTIONAL_GROUPS, OPTIONAL, KNOWN):
         # PC VR's cutscene letterbox removal (tools/pc_vr_patches.py _cutscene_letterbox)
         Site('pcvr_cutscene_letterbox', 'code', '34000015/ff00001f 1e212841 bd02d661 1e202020 1e204001 5400000c/ff00001f '
              '14000000/fc000000 1e202048', 0),
-        # PC VR's live paused-world rendering (tools/pc_vr_patches.py _pause_hide_world, _menu_res_scale)
+        # PC VR's live paused-world rendering for quick menus and shops
+        # (tools/pc_vr_patches.py _pause_hide_world, _menu_res_scale, _menu_letterbox, _menu_lens_mask)
         Site('pcvr_pause_hide_world', 'code', '94000000/fc000000 f94122a8 b27e0108 f90122a8 14000000/fc000000 2a1f03f4 '
              '14000000/fc000000 b9423aa8', 0),
-        Site('pcvr_pause_menu_hide_world', 'code', 'a9414ff4 52800020 2a1f03e1 a8c27bfd 14000000/fc000000', 4),
-        Site('pcvr_apphome_hide_world', 'code', '34000008/ff00001f 52800020 2a1f03e1 14000000/fc000000 d65f03c0', 3),
-        Site('pcvr_camera_confirm_hide_world', 'code', '94000000/fc000000 f9409668 f9400bf3 f9401d08 b9403909 321f0129 '
-             'b9003909 a8c27bfd', 0),
         Site('pcvr_menu_res_scale', 'code', 'b9428408 7200005f 12810009 1282000a 1a891149 5281000a 5282000b 1a8a116a', 0),
         Site('pcvr_menu_letterbox', 'code', '394b3268 2f00e401 394c0a69 2a090108 a95757f6 f940b3fc a9557bfd 7100011f '
              '1e211c00 bd02d260', 9),
+        Site('pcvr_menu_lens_mask', 'code', '394b3288 394c0a89 2a090108 7100011f 1a9f17e8 14000000/fc000000 2a1f03e0 '
+             'd65f03c0', 2),
         # PC VR's world-tied HUD (tools/pc_vr_patches.py _hud_point; runtime/pc_vr_hud.c)
         Site('pcvr_hud_point', 'code', 'f941c100 94000000/fc000000 fd4013e8 a9454ff4 a94457f6 a9437bfd 910183ff d65f03c0', 1),
         # PC VR's eye masks from the headset (tools/pc_vr_patches.py _lens_draw; runtime/nvn/vulkan/vr_lens_mask.h)
@@ -256,8 +255,7 @@ def register(Site, SITES, OPTIONAL_GROUPS, OPTIONAL, KNOWN):
          'pcvr_pane_dyncap_vtable', 'pcvr_pane_cap_use_picture_vtable', 'pcvr_pane_dyncap_use_picture_vtable',
          'pcvr_pane_cap_use_window_vtable', 'pcvr_pane_dyncap_use_window_vtable'),
         ('pcvr_cutscene_letterbox',),
-        ('pcvr_pause_hide_world', 'pcvr_pause_menu_hide_world', 'pcvr_apphome_hide_world',
-         'pcvr_camera_confirm_hide_world', 'pcvr_menu_res_scale', 'pcvr_menu_letterbox'),
+        ('pcvr_pause_hide_world', 'pcvr_menu_res_scale', 'pcvr_menu_letterbox', 'pcvr_menu_lens_mask'),
         ('pcvr_hud_point',),
         ('pcvr_lens_draw', 'pcvr_lens_depth_draw'),
         ('pcvr_screen_draw', 'pcvr_pane_draw', 'pcvr_pane_child_draw'),
@@ -331,11 +329,9 @@ def register(Site, SITES, OPTIONAL_GROUPS, OPTIONAL, KNOWN):
         'pcvr_pane_dyncap_use_window_vtable': 0x7001d0dc58,
         'pcvr_cutscene_letterbox': 0x700125f138,
         'pcvr_pause_hide_world': 0x7000e6840c,
-        'pcvr_pause_menu_hide_world': 0x7000e664d8,
-        'pcvr_apphome_hide_world': 0x7000ded48c,
-        'pcvr_camera_confirm_hide_world': 0x7000dda648,
         'pcvr_menu_res_scale': 0x700126be24,
         'pcvr_menu_letterbox': 0x700125f198,
+        'pcvr_menu_lens_mask': 0x70012607b0,
         'pcvr_hud_point': 0x7000e1dec0,
         'pcvr_lens_draw': 0x700125a8d0,
         'pcvr_lens_depth_draw': 0x7001261298,

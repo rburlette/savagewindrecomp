@@ -75,6 +75,7 @@ static SplitTrackSlot *find_split_slot_locked(uint64_t depth_shadow) {
 }
 
 static bool resolve_cascade_midpoint(uint64_t cascade, float midpoint_out[3]) {
+    if (!pc_vr_stereo_latest_midpoint(NULL, NULL)) return false;
     pthread_mutex_lock(&shadow_lock);
     bool matched = false;
     if (active_sun_valid) {
@@ -102,7 +103,12 @@ void rt_pc_vr_shadow_prepare(uint64_t depth_shadow, uint64_t view_matrix) {
     const bool has_midpoint = stereo_primary
                                   ? pc_vr_stereo_latest_midpoint(midpoint, NULL)
                                   : pc_vr_stereo_view_midpoint((const float *)(uintptr_t)view_matrix, midpoint);
-    if (!has_midpoint) return;
+    if (!has_midpoint) {
+        pthread_mutex_lock(&shadow_lock);
+        active_sun_valid = false;
+        pthread_mutex_unlock(&shadow_lock);
+        return;
+    }
 
     const uint64_t splits_address = LD64(depth_shadow + DEPTH_SHADOW_SPLITS_PTR);
     const uint64_t cascades_address = LD64(depth_shadow + DEPTH_SHADOW_CASCADES_PTR);

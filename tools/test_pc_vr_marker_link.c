@@ -297,12 +297,12 @@ int main(int argc, char **argv) {
         const uint64_t mgr_slot = HEAP_BASE + 0x20000;
         const uint64_t mgr_obj = HEAP_BASE + 0x20100;
         const uint64_t screen_table = HEAP_BASE + 0x20200;
-        const char *const screen_list[8] = {
+        const char *const screen_list[10] = {
             "MessageDialog", "SystemWindow_00", "MessageSp_00", "Fade", "FadeDemo_00", "GameOver_00", "MessageGet_00",
-            "AppMap_00",
+            "AppMap_00", "PauseMenuBG_00", "SeekPadMenuBG_00",
         };
         put_pointer(mgr_slot, mgr_obj);
-        const uint32_t screen_total = 8;
+        const uint32_t screen_total = 10;
         memcpy((void *)(uintptr_t)(mgr_obj + SCREEN_MGR_COUNT), &screen_total, sizeof screen_total);
         put_pointer(mgr_obj + SCREEN_MGR_SCREENS, screen_table);
         for (unsigned i = 0; i < screen_total; ++i) {
@@ -501,8 +501,9 @@ int main(int argc, char **argv) {
         rt_ui_effect_draw_end(prev_scr);
         CHECK(pc_vr_screen_drawing() == 0);
 
-        // 5e. rt_ui_proj_texgen reads authoritative stereo flag + Labo UI scale s (applied as s, 0.5*s) even on
-        // rotated RootPane, skips non-stereo layers, and skips panes inside CaptureOn subtrees.
+        // 5e. rt_ui_proj_texgen reads Labo's 2:1 (s, 0.5*s) scale from RootPane's m_GlbMtx even during Screen::calc
+        // when draw_info + 0xf8 (ui_ctx) is NULL, handles both diagonal and Z-rotated RootPanes plus PaneBasedProjection
+        // translation compensation, skips 1:1 non-stereo layouts, and skips CaptureOn / Flag_UserMatrix subtrees.
         {
             const uint64_t tg_base = HEAP_BASE + 0x2c000;
             const uint64_t material = tg_base + 0x0000;
@@ -510,53 +511,106 @@ int main(int argc, char **argv) {
             const uint64_t draw_info = tg_base + 0x0200;
             const uint64_t layout = tg_base + 0x0400;
             const uint64_t root_pane = tg_base + 0x0600;
-            const uint64_t child_pane = tg_base + 0x0800;
-            const uint64_t ui_ctx = tg_base + 0x0a00;
-            const uint64_t ui_layer = tg_base + 0x0c00;
-            const uint64_t render_mgr = tg_base + 0x1000;
-            const uint64_t layer_view = tg_base + 0x1400;
-            memset((void *)(uintptr_t)tg_base, 0, 0x2000);
+            const uint64_t cap_pane = tg_base + 0x0800;
+            const uint64_t child_pane = tg_base + 0x0a00;
+            memset((void *)(uintptr_t)tg_base, 0, 0x1000);
             *(uint32_t *)(uintptr_t)(material + 0x10) = 0;
             put_pointer(material + 0x18, mem_cap);
-            *(uint8_t *)(uintptr_t)(mem_cap + 1) = 3;  // OrthoProjection
+            *(uint8_t *)(uintptr_t)(mem_cap + 1) = 4;  // PaneBasedProjection
             put_pointer(draw_info + 0xc0, layout);
-            put_pointer(draw_info + 0xf8, ui_ctx);
+            // draw_info + 0xf8 stays NULL, matching Screen::calc where SetupProjectionTexGen runs.
             put_pointer(layout + 0x18, root_pane);
-            put_pointer(ui_ctx + 0x28, ui_layer);
-            put_pointer(ui_layer + 0x28, render_mgr);
-            put_pointer(ui_layer + 0x210, layer_view);
-            *(uint8_t *)(uintptr_t)(render_mgr + 0x1ca) = 1;  // stereo active
-            const float ui_scale = 0.913f;
-            memcpy((void *)(uintptr_t)(layer_view + 0x408), &ui_scale, sizeof ui_scale);
-            // Non-zero off-diagonal rotation on RootPane would have broken the old diagonal heuristic.
-            const float rot = 0.25f;
-            memcpy((void *)(uintptr_t)(root_pane + 0x74), &rot, sizeof rot);
+            const float one = 1.0f, sx = 0.92f, sy = 0.46f;
+            // BOTW writes Labo's (s, 0.5*s) directly into RootPane->m_Scale (+0x48/+0x4c), propagating into m_GlbMtx.
+            memcpy((void *)(uintptr_t)(root_pane + 0x48), &sx, sizeof sx);
+            memcpy((void *)(uintptr_t)(root_pane + 0x4c), &sy, sizeof sy);
+            memcpy((void *)(uintptr_t)(root_pane + 0x70), &sx, sizeof sx);
+            memcpy((void *)(uintptr_t)(root_pane + 0x84), &sy, sizeof sy);
             put_pointer(child_pane + PANE_PARENT, root_pane);
+            const float tx = 301.8f, ty = -138.9f;
+            memcpy((void *)(uintptr_t)(child_pane + 0x7c), &tx, sizeof tx);
+            memcpy((void *)(uintptr_t)(child_pane + 0x8c), &ty, sizeof ty);
 
             Cpu cpu = {0};
             cpu.x[19] = material;
             cpu.x[20] = draw_info;
             cpu.x[21] = 0;
             cpu.x[22] = child_pane + 0x70;
-            const float row0_init[4] = {0.913f, 0, 0, 0};
-            const float row1_init[4] = {0.0f, 0.4565f, 0, 0};
+            const float row0_init[4] = {0.03125f, 0, 0, 0.5f - tx * 0.03125f};
+            const float row1_init[4] = {0, -0.03125f, 0, 0.5f - ty * -0.03125f};
             memcpy(&cpu.v[2], row0_init, sizeof row0_init);
             memcpy(&cpu.v[1], row1_init, sizeof row1_init);
             rt_ui_proj_texgen(&cpu);
             float row0_out[4], row1_out[4];
             memcpy(row0_out, &cpu.v[2], sizeof row0_out);
             memcpy(row1_out, &cpu.v[1], sizeof row1_out);
-            CHECK(fabsf(row0_out[0] - 1.0f) < 1e-5f && fabsf(row1_out[1] - 1.0f) < 1e-5f);
+            CHECK(fabsf(row0_out[0] - 0.03125f / sx) < 1e-6f);
+            CHECK(fabsf(row1_out[1] - -0.03125f / sy) < 1e-6f);
+            // Center of pane (tx, ty) still maps to UV (0.5, 0.5).
+            CHECK(fabsf(row0_out[0] * tx + row0_out[3] - 0.5f) < 1e-5f);
+            CHECK(fabsf(row1_out[1] * ty + row1_out[3] - 0.5f) < 1e-5f);
 
-            // Stereo off -> no compensation.
-            *(uint8_t *)(uintptr_t)(render_mgr + 0x1ca) = 0;
+            // Uniform RootPane->m_Scale (1.0, 1.0) + Z-rotated Labo diag(0.92, 0.46) * R_z(cos=0.8, sin=0.6).
+            *(uint8_t *)(uintptr_t)(mem_cap + 1) = 3;  // OrthoProjection
+            memcpy((void *)(uintptr_t)(root_pane + 0x48), &one, sizeof one);
+            memcpy((void *)(uintptr_t)(root_pane + 0x4c), &one, sizeof one);
+            const float r00 = sx * 0.8f, r01 = -sx * 0.6f, r10 = sy * 0.6f, r11 = sy * 0.8f;
+            memcpy((void *)(uintptr_t)(root_pane + 0x70), &r00, sizeof r00);
+            memcpy((void *)(uintptr_t)(root_pane + 0x74), &r01, sizeof r01);
+            memcpy((void *)(uintptr_t)(root_pane + 0x80), &r10, sizeof r10);
+            memcpy((void *)(uintptr_t)(root_pane + 0x84), &r11, sizeof r11);
             memcpy(&cpu.v[2], row0_init, sizeof row0_init);
             memcpy(&cpu.v[1], row1_init, sizeof row1_init);
             rt_ui_proj_texgen(&cpu);
             memcpy(row0_out, &cpu.v[2], sizeof row0_out);
             memcpy(row1_out, &cpu.v[1], sizeof row1_out);
-            CHECK(fabsf(row0_out[0] - 0.913f) < 1e-5f && fabsf(row1_out[1] - 0.4565f) < 1e-5f);
+            CHECK(fabsf(row0_out[0] - 0.03125f / sx) < 1e-6f);
+            CHECK(fabsf(row1_out[1] - -0.03125f / sy) < 1e-6f);
+
+            // CaptureOn ancestor (e.g. Pa_Ganbari_00 stamina ring) -> no compensation.
+            put_pointer(cap_pane, g_site.pcvr_pane_capture_vtable);
+            put_pointer(cap_pane + PANE_PARENT, root_pane);
+            put_pointer(child_pane + PANE_PARENT, cap_pane);
+            memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+            memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+            rt_ui_proj_texgen(&cpu);
+            memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+            memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+            CHECK(fabsf(row0_out[0] - row0_init[0]) < 1e-6f && fabsf(row1_out[1] - row1_init[1]) < 1e-6f);
+
+            // Non-stereo 1:1 RootPane -> no compensation.
+            put_pointer(child_pane + PANE_PARENT, root_pane);
+            const float zero = 0.0f;
+            memcpy((void *)(uintptr_t)(root_pane + 0x70), &one, sizeof one);
+            memcpy((void *)(uintptr_t)(root_pane + 0x74), &zero, sizeof zero);
+            memcpy((void *)(uintptr_t)(root_pane + 0x80), &zero, sizeof zero);
+            memcpy((void *)(uintptr_t)(root_pane + 0x84), &one, sizeof one);
+            memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+            memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+            rt_ui_proj_texgen(&cpu);
+            memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+            memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+            CHECK(fabsf(row0_out[0] - row0_init[0]) < 1e-6f && fabsf(row1_out[1] - row1_init[1]) < 1e-6f);
         }
+
+        // 5f. rt_pc_vr_keep_paused_world keeps live 6DoF only for quick menus (mode 3); PauseMenu (1), Map/Slate (2),
+        // AppHome (5), and Camera confirm (6) use D056 menu-panel, and all modes return false when VR is off.
+        CHECK(!rt_pc_vr_keep_paused_world(0));
+        CHECK(!rt_pc_vr_keep_paused_world(1));
+        CHECK(!rt_pc_vr_keep_paused_world(2));
+        CHECK(rt_pc_vr_keep_paused_world(3));
+        CHECK(!rt_pc_vr_keep_paused_world(5));
+        CHECK(!rt_pc_vr_keep_paused_world(6));
+        fixture_pc_vr = false;
+        CHECK(!rt_pc_vr_keep_paused_world(3));
+        fixture_pc_vr = true;
+        // 5g. pc_vr_screen_keeps_capture preserves live combined capture only for full-screen menu-panel backdrops.
+        CHECK(!pc_vr_screen_keeps_capture(0));
+        CHECK(!pc_vr_screen_keeps_capture(1));  // MessageDialog
+        CHECK(!pc_vr_screen_keeps_capture(8));  // AppMap_00
+        CHECK(pc_vr_screen_keeps_capture(9));   // PauseMenuBG_00
+        CHECK(pc_vr_screen_keeps_capture(10));  // SeekPadMenuBG_00
+        CHECK(!pc_vr_screen_keeps_capture(PC_VR_SCREEN_UI_EFFECT));
 
         // 6. All 6 full-screen fade panes across Fade (id 3), FadeDemo_00 (id 4), GameOver_00 (id 5) -> PC_VR_PANE_FADE
         const struct { uint32_t id; const char *pane_name; PcVrPaneRole want; } fade_cases[] = {

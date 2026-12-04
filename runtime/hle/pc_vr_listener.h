@@ -12,4 +12,7 @@ void pc_vr_listener_init(void);
 // it built from it: the head's offset from that camera, for the listener until the next one.
 void pc_vr_listener_publish(uint64_t base_camera, const PcVrCamera *base, const PcVrCamera eyes[2]);
 
+// Clears the active head offset while in flat-viewfinder mode (Camera Rune / Scope) so sound follows the game camera.
+void pc_vr_listener_clear(void);
+
 #endif

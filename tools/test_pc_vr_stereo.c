@@ -54,13 +54,14 @@ bool pc_vr_main_compatible(void) { return pc_vr_main_layout(gamelib_tables(), lo
 bool pc_vr_enabled(void) { return pc_vr_config()->enabled; }
 void rt_fatal_trace(void) { abort(); }
 
-static unsigned cull_publishes, listener_publishes, listener_inits, hrtf_inits, camera_update_inits;
+static unsigned cull_publishes, cull_clears, listener_publishes, listener_clears, listener_inits, hrtf_inits, camera_update_inits;
 static uint64_t last_cull_base, last_listener_base;
 void pc_vr_cull_view_publish(uint64_t base_camera, const PcVrCamera eyes[2], const float fov[2][4]) {
     (void)eyes; (void)fov;
     last_cull_base = base_camera;
     ++cull_publishes;
 }
+void pc_vr_cull_view_clear(void) { ++cull_clears; }
 void pc_vr_camera_update_init(void) { ++camera_update_inits; }
 void pc_vr_listener_init(void) { ++listener_inits; }
 void pc_vr_listener_publish(uint64_t base_camera, const PcVrCamera *base, const PcVrCamera eyes[2]) {
@@ -68,6 +69,7 @@ void pc_vr_listener_publish(uint64_t base_camera, const PcVrCamera *base, const 
     last_listener_base = base_camera;
     ++listener_publishes;
 }
+void pc_vr_listener_clear(void) { ++listener_clears; }
 void pc_vr_sound_hrtf_init(void) { ++hrtf_inits; }
 bool pc_vr_pace_pose_wait_on(void) { return false; }
 void pc_vr_pace_pose_wait(void) {}
@@ -461,6 +463,29 @@ int main(void) {
     CHECK(pc_vr_stereo_frame(start_serial, 0) == NULL);
     CHECK(pc_vr_stereo_frame(start_serial + VR_STEREO_RING, 0) != NULL);
     CHECK(pc_vr_stereo_frame(start_serial + VR_STEREO_RING, 1) != NULL);
+
+    // 10b. Labo flat 16:9 viewfinder mode (layer + 0x400 == 1: Camera Rune / Scope): skips eye overrides, clears
+    //      cull/listener, suppresses EYE layer tags and midpoint lookups, and resumes stereo cleanly when cleared.
+    const unsigned clears_before = cull_clears, listener_clears_before = listener_clears;
+    guest_mem[OFF_LAYER_LEFT + LAYER_FLAT_VIEW] = 1;
+    guest_mem[OFF_LAYER_RIGHT + LAYER_FLAT_VIEW] = 1;
+    run_full_stereo_frame();
+    CHECK(cull_clears > clears_before && listener_clears > listener_clears_before);
+    CHECK(!pc_vr_stereo_latest_midpoint(NULL, NULL));
+    call_render_begin(guest_addr(OFF_LAYER_LEFT), OFF_RINFO_LEFT);
+    CHECK(pc_vr_stereo_record_tag(0x111100) == 0);
+    const uint32_t flat_prev = rt_layer_draw_begin(PC_VR_LAYER_DRAW_FINAL);
+    CHECK(pc_vr_layer_draw_recording() == PC_VR_LAYER_DRAW_FINAL);
+    rt_layer_draw_end(flat_prev);
+    call_render_end(guest_addr(OFF_LAYER_LEFT));
+    guest_mem[OFF_LAYER_LEFT + LAYER_FLAT_VIEW] = 0;
+    guest_mem[OFF_LAYER_RIGHT + LAYER_FLAT_VIEW] = 0;
+    setup_valid_pose(50, 2);
+    run_full_stereo_frame();
+    CHECK(pc_vr_stereo_latest_midpoint(NULL, NULL));
+    call_render_begin(guest_addr(OFF_LAYER_LEFT), OFF_RINFO_LEFT);
+    CHECK(pc_vr_stereo_record_tag(0x111100) != 0);
+    call_render_end(guest_addr(OFF_LAYER_LEFT));
 
     // 11. Stale eye-layer recovery (commit 8166f6b): destroying old world eye layers without reboot lets
     //     display_pair learn a new pair on the next load.

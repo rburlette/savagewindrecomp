@@ -101,6 +101,9 @@ PcVrScreenKind pc_vr_screen_kind(uint32_t tag);
 
 // The tagged screen's layout name, or NULL (for logs).
 const char *pc_vr_screen_name(uint32_t tag);
+// True for full-screen menu-panel backdrop screens (PauseMenuBG_00, SeekPadMenuBG_00) whose one-shot blurred world
+// capture runs on the opening transition frame before layer 1 hides and must keep the live world rather than black.
+bool pc_vr_screen_keeps_capture(uint32_t tag);
 
 // SAVAGEWIND_LOG_SCREENS: logs each screen's state by name as it changes. Called once per presented frame.
 void pc_vr_screens_log(void);
@@ -114,9 +117,10 @@ uint32_t rt_ui_parallax(uint32_t amount_bits);
 // the centre of each eye's half of the final image, not about Labo's lens centre.
 bool pc_vr_ui_centred(void);
 
-// Live paused-world rendering (tools/game_sites.py pcvr_*_hide_world, tools/patches.py _pause_hide_world): UIManager
-// pause mode (1 PauseMenu, 2 Map/Slate, 3 Quick menu, 5 AppHome, 6 Camera photo confirm). Returns true to skip hiding
-// 3D world layer 1 so stereo head tracking stays live behind the separate VR HUD panel.
+// Live paused-world rendering (tools/pc_vr_sites.py pcvr_pause_hide_world, tools/pc_vr_patches.py _pause_hide_world):
+// UIManager pause mode (1 PauseMenu, 2 Map/Slate, 3 Quick menu, 5 AppHome). Returns true only for quick menus so
+// stereo head tracking stays live behind the VR HUD panel, while PauseMenu, Map/Slate, and AppHome hide 3D world
+// layer 1 and render on the D056 black-void menu panel.
 bool rt_pc_vr_keep_paused_world(uint32_t pause_mode);
 
 // Labo UI projection texcoord fix (tools/pc_vr_sites.py pcvr_ui_proj_texgen, tools/pc_vr_patches.py _ui_proj_texgen):

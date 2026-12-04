@@ -67,6 +67,7 @@
 #define LAYER_EYE_CAMERA      0x228
 #define LAYER_EYE_LOOK_AT     (LAYER_EYE_CAMERA + CAMERA_LOOK_AT)  // 0x260
 #define LAYER_PROJECTION      0x288
+#define LAYER_FLAT_VIEW       0x400   // uint8: 1 when Labo switches layer 1 to flat 16:9 viewfinder (Camera Rune / Scope)
 #define LAYER_END             0x448
 #define RENDER_SCOPE_CAP      16u
 
@@ -159,6 +160,7 @@ static _Atomic uint64_t published_eye_layers[2];
 static _Atomic VrEyeTag published_eye_tags[2];
 static _Atomic bool published_eye_bound[2];
 static _Atomic uint64_t published_display_layers[2];
+static _Atomic bool stereo_flat_view;  // true while layer 1 is in Labo flat 16:9 viewfinder mode (Camera Rune / Scope)
 
 // World scale, camera focus distance (metres), and Halton jitter config (phases<<32 | width<<16 | height).
 static double world_scale;
@@ -351,11 +353,13 @@ static bool eye_before_original(uint64_t eye_camera, uint64_t output, uint64_t f
 
     uint64_t config = 0, sibling = 0, source_camera = 0;
     uint16_t flags = 0;
+    uint8_t flat_view = 0;
     const bool layer_readable = eye_layer_objects_valid(layer) &&
                                 guest_read(layer + LAYER_SIDE_FLAGS, &flags, sizeof flags) &&
                                 guest_read_u64(layer + LAYER_CONFIG, &config) &&
                                 guest_read_u64(layer + LAYER_SIBLING, &sibling) &&
-                                guest_read_u64(layer + LAYER_SOURCE_CAMERA, &source_camera);
+                                guest_read_u64(layer + LAYER_SOURCE_CAMERA, &source_camera) &&
+                                guest_read(layer + LAYER_FLAT_VIEW, &flat_view, sizeof flat_view);
     const unsigned side = !!(flags & LAYER_SIDE_SECOND_BIT);
 
     // Check outside the lock if previously recorded eye layers were destroyed/reallocated without
@@ -433,6 +437,22 @@ static bool eye_before_original(uint64_t eye_camera, uint64_t output, uint64_t f
     if (!layer_readable || !has_binding || source_camera != bound_base || eye_camera == bound_base)
         return false;
 
+    // Labo switches layer 1 to flat 16:9 viewfinder mode (layer + 0x400 != 0) for Camera Rune and Scope/Binoculars.
+    // Leave BOTW's native zoomed DefaultCamera view/FOV untouched so the viewfinder + HUD render on menu-panel.
+    if (flat_view != 0) {
+        pthread_mutex_lock(&vr_stereo_lock);
+        active_frame.open = false;
+        active_eyes[side].view_written = false;
+        active_eyes[side].view_built = false;
+        active_eyes[side].fov_written = false;
+        publish_eye_slot_locked(side, 0);
+        atomic_store_explicit(&stereo_flat_view, true, memory_order_release);
+        pthread_mutex_unlock(&vr_stereo_lock);
+        pc_vr_cull_view_clear();
+        pc_vr_listener_clear();
+        return false;
+    }
+
     // Wait for display-frame pose pacing outside the lock on the bound root eye call.
     if (is_root && pc_vr_pace_pose_wait_on()) pc_vr_pace_pose_wait();
 
@@ -471,6 +491,7 @@ static bool eye_before_original(uint64_t eye_camera, uint64_t output, uint64_t f
     }
 
     if (is_root) {
+        atomic_store_explicit(&stereo_flat_view, false, memory_order_release);
         active_frame.open = false;
         XrPoseSnapshot published = {0};
         const XrPoseSnapshot *pose = latch_frame_pose_locked(&published);
@@ -734,7 +755,9 @@ static void stereo_render_begin(Cpu *cpu) {
     if (matched_side >= 0 && cpu->x[30] == RENDER_BEGIN_CALLER) {
         uint64_t words[10] = {0};
         uint64_t command_buffer = 0;
-        if (guest_read(cpu->x[1], words, sizeof words) &&
+        uint8_t flat_view = 0;
+        if (guest_read(layer + LAYER_FLAT_VIEW, &flat_view, sizeof flat_view) && flat_view == 0 &&
+            guest_read(cpu->x[1], words, sizeof words) &&
             words[3] == layer &&
             words[5] == layer + LAYER_EYE_CAMERA &&
             words[6] == layer + LAYER_PROJECTION &&
@@ -871,7 +894,7 @@ static const MidpointPair *cached_midpoint_pairs(void) {
 }
 
 bool pc_vr_stereo_view_midpoint(const float view[12], float midpoint[3]) {
-    if (!view || !midpoint) return false;
+    if (!view || !midpoint || atomic_load_explicit(&stereo_flat_view, memory_order_acquire)) return false;
     const MidpointPair *cached_pairs = cached_midpoint_pairs();
     const MidpointPair *match = NULL;
     for (unsigned pair_index = 0; pair_index < 2; ++pair_index) {
@@ -890,6 +913,7 @@ bool pc_vr_stereo_view_midpoint(const float view[12], float midpoint[3]) {
 }
 
 bool pc_vr_stereo_latest_midpoint(float midpoint[3], float *base_fovy_rad) {
+    if (atomic_load_explicit(&stereo_flat_view, memory_order_acquire)) return false;
     const MidpointPair *latest_pair = &cached_midpoint_pairs()[0];
     if (!latest_pair->serial) return false;
     if (midpoint) memcpy(midpoint, latest_pair->midpoint, sizeof latest_pair->midpoint);
@@ -900,7 +924,8 @@ bool pc_vr_stereo_latest_midpoint(float midpoint[3], float *base_fovy_rad) {
 
 bool pc_vr_stereo_eye_projection_scale(uint64_t projection, float *fovy_scale_out) {
     if (!fovy_scale_out || !projection || projection < GUEST_LO + LAYER_PROJECTION ||
-        projection > GUEST_HI - 0xa4 || !atomic_load_explicit(&stereo_enabled, memory_order_acquire))
+        projection > GUEST_HI - 0xa4 || !atomic_load_explicit(&stereo_enabled, memory_order_acquire) ||
+        atomic_load_explicit(&stereo_flat_view, memory_order_acquire))
         return false;
     const uint64_t layer = projection - LAYER_PROJECTION;
     if (!is_known_eye_layer(layer)) return false;
@@ -932,6 +957,7 @@ static void clear_boot_state_locked(void) {
         publish_eye_slot_locked(side, 0);
         atomic_store_explicit(&published_display_layers[side], 0, memory_order_release);
     }
+    atomic_store_explicit(&stereo_flat_view, false, memory_order_release);
     atomic_fetch_add_explicit(&midpoint_revision, 1, memory_order_release);
     atomic_fetch_add_explicit(&render_epoch, 1, memory_order_release);
     first_binding_logged = false;

@@ -154,18 +154,13 @@ def _cutscene_letterbox(gen, address):
             f'  /* {address:#x}: cbz w21 (Labo cutscene letterbox ramp-up gate) */')
 
 
-def _pause_hide_world(mode_expr, tail, mov_offset, what):
+def _pause_hide_world(mode_expr, what):
     def patch(gen, address):
         word = _word(gen, address)
-        assert _word(gen, address - mov_offset) == 0x52800020, hex(_word(gen, address - mov_offset))  # mov w0, #1
-        assert _word(gen, address - mov_offset + 4) == 0x2a1f03e1, hex(_word(gen, address - mov_offset + 4))  # mov w1, wzr
-        assert word >> 26 == (0x05 if tail else 0x25), hex(word)  # b (tail) or bl
+        assert _word(gen, address - 8) == 0x52800020, hex(_word(gen, address - 8))  # mov w0, #1
+        assert _word(gen, address - 4) == 0x2a1f03e1, hex(_word(gen, address - 4))  # mov w1, wzr
+        assert word >> 26 == 0x25, hex(word)  # bl
         target = address + sext(word & 0x3ffffff, 26) * 4
-        if tail:
-            return (f'{{ extern _Bool rt_pc_vr_keep_paused_world(uint32_t); '
-                    f'if (!rt_pc_vr_keep_paused_world({mode_expr})) {{ '
-                    f'extern void f_{target:x}(Cpu *); f_{target:x}(c); }} return; }}'
-                    f'  /* {address:#x}: b {target:#x} ({what}) */')
         return (f'{{ extern _Bool rt_pc_vr_keep_paused_world(uint32_t); '
                 f'if (!rt_pc_vr_keep_paused_world({mode_expr})) {{ '
                 f'extern void f_{target:x}(Cpu *); c->x[30] = {address + 4:#x}ull; f_{target:x}(c); }} }}'
@@ -178,7 +173,7 @@ def _menu_res_scale(gen, address):
     assert _word(gen, address + 4) == 0x7200005f, hex(_word(gen, address + 4))  # tst w2, #1
     return ('{ extern _Bool pc_vr_enabled(void); if (pc_vr_enabled() && (c->x[1] & 1u)) return; '
             'c->x[8] = LD32(c->x[0] + 0x284); }'
-            f'  /* {address:#x}: ldr w8, [x0, #0x284] (skip ShopBG/PauseMenuBG dynamic resolution shrink in PC VR) */')
+            f'  /* {address:#x}: ldr w8, [x0, #0x284] (skip ShopBG dynamic resolution shrink in PC VR) */')
 
 
 def _menu_letterbox(gen, address):
@@ -187,6 +182,17 @@ def _menu_letterbox(gen, address):
     return ('{ extern _Bool pc_vr_enabled(void); '
             'ST32(c->x[19] + 0x2d0, pc_vr_enabled() ? 0u : (uint32_t)c->v[0]); }'
             f'  /* {address:#x}: str s0, [x19, #0x2d0] (skip Labo black 16:9 menu frame in PC VR) */')
+
+
+def _menu_lens_mask(gen, address):
+    assert _word(gen, address - 8) == 0x394b3288, hex(_word(gen, address - 8))  # ldrb w8, [x20, #0x2cc]
+    assert _word(gen, address - 4) == 0x394c0a89, hex(_word(gen, address - 4))  # ldrb w9, [x20, #0x302]
+    assert _word(gen, address) == 0x2a090108, hex(_word(gen, address))  # orr w8, w8, w9
+    assert _word(gen, address + 4) == 0x7100011f, hex(_word(gen, address + 4))  # cmp w8, #0
+    assert _word(gen, address + 8) == 0x1a9f17e8, hex(_word(gen, address + 8))  # cset w8, eq
+    return ('{ extern _Bool pc_vr_enabled(void); '
+            'c->x[8] = pc_vr_enabled() ? 0u : ((uint32_t)c->x[8] | (uint32_t)c->x[9]); }'
+            f'  /* {address:#x}: orr w8, w8, w9 (keep headset visibility mask active in live 6DoF shops/menus in PC VR) */')
 
 
 def _cull_matrix(camera, dest):
@@ -399,16 +405,11 @@ PATCHES = {
     'pcvr_rune_test': _rune_test,
     'pcvr_rune_test_draw': _rune_test_draw,
     'pcvr_cutscene_letterbox': _cutscene_letterbox,
-    'pcvr_pause_hide_world': _pause_hide_world('LD32(c->x[21] + 0x234)', False, 8,
-                                               'UIManager pause: keep 3D world layer 1 visible in PC VR'),
-    'pcvr_pause_menu_hide_world': _pause_hide_world('1u', True, 12,
-                                                    'UIManager PauseMenu: keep 3D world layer 1 visible in PC VR'),
-    'pcvr_apphome_hide_world': _pause_hide_world('5u', True, 8,
-                                                 'AppHome_00: keep 3D world layer 1 visible in PC VR'),
-    'pcvr_camera_confirm_hide_world': _pause_hide_world('6u', False, 8,
-                                                        'Camera photo confirm: keep 3D world layer 1 visible in PC VR'),
+    'pcvr_pause_hide_world': _pause_hide_world('LD32(c->x[21] + 0x234)',
+                                               'UIManager pause: keep 3D world layer 1 visible for quick menus in PC VR'),
     'pcvr_menu_res_scale': _menu_res_scale,
     'pcvr_menu_letterbox': _menu_letterbox,
+    'pcvr_menu_lens_mask': _menu_lens_mask,
     'pcvr_lod_cull_matrix': _cull_matrix(0, 20),
     'pcvr_lod_cull_fov': _cull_fov(21),
     'pcvr_vis_cull_fov': _cull_fov(20),

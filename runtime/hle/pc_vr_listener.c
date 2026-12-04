@@ -44,6 +44,12 @@ void pc_vr_listener_publish(uint64_t base_camera, const PcVrCamera *base, const 
     pthread_mutex_unlock(&listener_lock);
 }
 
+void pc_vr_listener_clear(void) {
+    pthread_mutex_lock(&listener_lock);
+    offset_base_camera = 0;
+    pthread_mutex_unlock(&listener_lock);
+}
+
 // One of the poser's output views, as the calc just wrote it, turned with the head in place.
 static void turn_view(const PcVrListenerOffset *offset, uint64_t address) {
     float view[12];

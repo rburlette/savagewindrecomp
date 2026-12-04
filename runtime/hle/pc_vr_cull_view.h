@@ -10,6 +10,10 @@
 void pc_vr_cull_view_publish(uint64_t base_camera, const PcVrCamera eyes[2],
                              const float fov_left_right_up_down[2][4]);
 
+// Suspends the head culling view (e.g. Labo flat 16:9 Camera Rune / Scope viewfinder) so visibility,
+// actor LOD, and grass follow the game's native zoomed camera until stereo resumes.
+void pc_vr_cull_view_clear(void);
+
 // Copies the latest published symmetric head culling view (3x4 view matrix, vertical FOV in radians,
 // width/height aspect). Returns false until a head view has been published.
 bool pc_vr_cull_view_latest(float matrix_out[12], float *fovy_out, float *aspect_out);
