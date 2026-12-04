@@ -616,6 +616,7 @@ void vk_dlss_shutdown(void) {
     if (!g_initialized) return;
     vk_dlssg_release();
     release_feature();
+    { extern void vr_dlss_eye_shutdown(void); vr_dlss_eye_shutdown(); }
     unsigned left = 0;
     if (g_ngx_up && N.shutdown) N.shutdown(g_vk.dev, &left);
     g_ngx_up = g_fg_available = g_available = false;
@@ -1110,3 +1111,4 @@ bool vk_dlssg_dispatch(VkCommandBuffer cb, const DlssgFrame *f) {
 }
 
 #endif
+#include "vr_dlss_eye.inc"
