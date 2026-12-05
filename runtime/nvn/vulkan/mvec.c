@@ -634,8 +634,9 @@ static int32_t prev_match_loose(MvecRec *r) {
     while (lo < hi) { int m = (lo + hi) / 2; if (pkeys2[m] < r->key2) lo = m + 1; else hi = m; }
     int best = -1;
     float bd = 0.01f;
-    for (int i = lo, n = 0; i < npk && pkeys2[i] == r->key2 && n < 64 && bd > 0; i++, n++) {
+    for (int i = lo, n = 0; i < npk && pkeys2[i] == r->key2 && n < 64 && bd > 0; i++) {
         if (rtaken[pidx2[i]]) continue;
+        n++;
         float d = fingerprint_distance(r, &slots[w_prev].rec[pidx2[i]]);
         if (d < bd) bd = d, best = i;
     }

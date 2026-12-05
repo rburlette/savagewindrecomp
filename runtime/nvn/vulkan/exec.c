@@ -10149,7 +10149,7 @@ static void draw_(CmdRec *r, bool indexed) {
 #define md (*mdp)  // (mvec.c's place for the draw being described: only what the head counts is handed on)
         md.h.iaddr = 0, md.h.first = 0, md.h.base_vertex = 0;
         md.h.ncb = 0, md.h.ninst = 0, md.h.skey = 0;
-        md.h.gen = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
+        md.h.gen = mvec_mix(__atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED), uub_serial);
         md.h.pkey = mvec_mix(st.program->stages[0].code_addr, st.program->stages[1].code_addr);
         vr_eye_motion_key(&md.h.pkey);  // (PC VR: each eye's draws matched to its own)
         md.h.vi = pr->vi;
