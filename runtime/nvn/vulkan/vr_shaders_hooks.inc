@@ -1,10 +1,11 @@
 // Part of shaders.c (D133): PC VR shader translation hooks (field-cloud yaw/range, radial
-// shadow/fog depth, and 3D world-space rain splashes). Included once in shaders.c so upstream
-// translation/cache code stays compact.
+// shadow/fog depth, 3D world-space rain splashes, and water G-buffer wave-normal transform).
+// Included once in shaders.c so upstream translation/cache code stays compact.
 #include "../../pc_vr.h"
 #include "vr_field_cloud_shader.h"
 #include "vr_radial_depth_shader.h"
 #include "vr_rain_splash_shader.h"
+#include "vr_water_normal_shader.h"
 
 #ifndef VR_FIELD_CLOUD_SHADER_ID
 #define VR_FIELD_CLOUD_SHADER_ID __DATE__ " " __TIME__
@@ -14,6 +15,9 @@
 #endif
 #ifndef VR_RAIN_SPLASH_SHADER_ID
 #define VR_RAIN_SPLASH_SHADER_ID __DATE__ " " __TIME__
+#endif
+#ifndef VR_WATER_NORMAL_SHADER_ID
+#define VR_WATER_NORMAL_SHADER_ID __DATE__ " " __TIME__
 #endif
 
 static VrFieldCloudShader field_cloud_variant(const uint8_t *code, size_t binary_size, int stage) {
@@ -30,6 +34,10 @@ static VrRainSplashShader rain_splash_variant(const uint8_t *code, size_t binary
     return pc_vr_shader_variants() ? vr_rain_splash_identify(code, binary_size, stage) : VR_RAIN_SPLASH_NONE;
 }
 
+static bool water_normal_variant(const uint8_t *code, size_t binary_size, int stage) {
+    return stage == STAGE_FRAGMENT && pc_vr_shader_variants() && vr_water_normal_identify(code, binary_size, stage);
+}
+
 static void vr_xlate_hash_extra(const uint8_t *code, size_t binary_size, int stage, uint64_t *hash_value) {
     if (field_cloud_variant(code, binary_size, stage) != VR_FIELD_CLOUD_NONE)
         *hash_value = hash64(*hash_value, VR_FIELD_CLOUD_SHADER_ID, sizeof(VR_FIELD_CLOUD_SHADER_ID) - 1);
@@ -40,6 +48,8 @@ static void vr_xlate_hash_extra(const uint8_t *code, size_t binary_size, int sta
     }
     if (rain_splash_variant(code, binary_size, stage) != VR_RAIN_SPLASH_NONE)
         *hash_value = hash64(*hash_value, VR_RAIN_SPLASH_SHADER_ID, sizeof(VR_RAIN_SPLASH_SHADER_ID) - 1);
+    if (water_normal_variant(code, binary_size, stage))
+        *hash_value = hash64(*hash_value, VR_WATER_NORMAL_SHADER_ID, sizeof(VR_WATER_NORMAL_SHADER_ID) - 1);
 }
 
 static ShaderInfo *translate_stage(const uint8_t *code, size_t max_size, int stage, const ShaderKey *key,
@@ -57,6 +67,8 @@ static ShaderInfo *translate_stage(const uint8_t *code, size_t max_size, int sta
         if (rain_splash != VR_RAIN_SPLASH_NONE && !vr_rain_splash_patch(info, rain_splash))
             LOG("[pc-vr-rain-splash] could not apply 3D world-space rain splash edit (stage=%d size=%zu)\n",
                 stage, binary_size);
+        if (water_normal_variant(code, binary_size, stage) && !vr_water_normal_patch(info))
+            LOG("[pc-vr-water-normal] could not apply water normal edit (size=%zu)\n", binary_size);
     }
     return info;
 }

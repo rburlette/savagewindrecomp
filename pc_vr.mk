@@ -19,8 +19,9 @@ CXXFLAGS += -DSAVAGEWIND_PC_VR=1
 VR_FIELD_CLOUD_ID := $(shell cat runtime/nvn/vulkan/vr_field_cloud_shader.h | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
 VR_RADIAL_DEPTH_ID := $(shell cat runtime/nvn/vulkan/vr_radial_depth_shader.h | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
 VR_RAIN_SPLASH_ID := $(shell cat runtime/nvn/vulkan/vr_rain_splash_shader.h | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
+VR_WATER_NORMAL_ID := $(shell cat runtime/nvn/vulkan/vr_water_normal_shader.h | (shasum -a 256 2>/dev/null || sha256sum) | cut -c1-16)
 VR_SHADER_IDS := $(B)/inc/vr_shader_ids.h
-$(shell mkdir -p $(B)/inc && printf '#define VR_FIELD_CLOUD_SHADER_ID "%s"\n#define VR_RADIAL_DEPTH_SHADER_ID "%s"\n#define VR_RAIN_SPLASH_SHADER_ID "%s"\n' '$(VR_FIELD_CLOUD_ID)' '$(VR_RADIAL_DEPTH_ID)' '$(VR_RAIN_SPLASH_ID)' > $(VR_SHADER_IDS).new && \
+$(shell mkdir -p $(B)/inc && printf '#define VR_FIELD_CLOUD_SHADER_ID "%s"\n#define VR_RADIAL_DEPTH_SHADER_ID "%s"\n#define VR_RAIN_SPLASH_SHADER_ID "%s"\n#define VR_WATER_NORMAL_SHADER_ID "%s"\n' '$(VR_FIELD_CLOUD_ID)' '$(VR_RADIAL_DEPTH_ID)' '$(VR_RAIN_SPLASH_ID)' '$(VR_WATER_NORMAL_ID)' > $(VR_SHADER_IDS).new && \
         if [ "$$(cat $(VR_SHADER_IDS) 2>/dev/null)" = "$$(cat $(VR_SHADER_IDS).new)" ]; then rm -f $(VR_SHADER_IDS).new; else mv -f $(VR_SHADER_IDS).new $(VR_SHADER_IDS); fi)
 $(B)/rt/nvn/vulkan/shaders.o: $(VR_SHADER_IDS)
 $(B)/rt/nvn/vulkan/shaders.o: RTFLAGS += -include $(VR_SHADER_IDS)
