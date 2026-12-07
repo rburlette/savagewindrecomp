@@ -131,9 +131,11 @@ size_t pc_vr_config_describe(const PcVrConfig *config, char *text, size_t size);
 // (runtime/pc_vr_settings.inc, a part of runtime/settings.c) A line of savagewind.ini that is PC VR's: kept for the
 // process's configuration. False for any other key.
 bool pc_vr_settings_take(const char *key, const char *value);
+// Logs a one-time deprecation warning when removed D149 keys (vr_eye_scale / vr_dlss_eye_scale) are seen.
+void pc_vr_warn_removed_setting(const char *key);
 // Clears previously loaded PC VR lines (settings_reload).
 void pc_vr_settings_reset(void);
-// Validates a CLI `settings set` value for a PC VR key (true for non-VR keys or valid VR values).
+// Validates a CLI `settings set` value for a PC VR key (true for non-VR keys or valid VR values; rejects unknown vr_*).
 bool pc_vr_setting_valid(const char *key, const char *value);
 // The value savagewind.ini gave a key, or NULL when the file does not have it
 const char *pc_vr_settings_value(const char *key);

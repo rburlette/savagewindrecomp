@@ -72,6 +72,7 @@ Cpu *kernel_current_cpu(void) { return &test_cpu; }
 bool labo_motion_active(void) { return sensor_active; }
 void pc_vr_motion_contract_timestamp_reset(void) { ++timestamp_reset_count; }
 bool xr_runtime_recommended_eye_size(unsigned *width, unsigned *height) { *width = *height = 0; return false; }
+bool xr_runtime_max_eye_size(unsigned *width, unsigned *height) { *width = *height = 0; return false; }
 bool control_place_line(char *line, size_t size) { (void)line; (void)size; abort(); }
 XrPoseReadResult xr_runtime_get_pose(XrPoseSnapshot *out) { (void)out; abort(); }
 uint64_t plat_now_ns(void) { return now_ns; }

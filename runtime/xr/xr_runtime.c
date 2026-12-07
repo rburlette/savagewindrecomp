@@ -250,8 +250,9 @@ uint64_t xr_runtime_pose_clock_ns(void) { return SDL_GetTicksNS(); }
 // The display clock (xr_runtime_display_clock): written by the frame owner after each xrWaitFrame, read by the game's
 // presenting thread. Store frame_start_ns before releasing a positive period_ns so readers never observe a zero start.
 static _Atomic uint64_t display_frame_start_ns, display_period_ns;
-// Discovered per-view recommendation: kept outside xr so shutdown memset never races with lock-free readers.
+// Discovered per-view recommendation and maximum: kept outside xr so shutdown memset never races with lock-free readers.
 static _Atomic uint32_t recommended_eye_width, recommended_eye_height;
+static _Atomic uint32_t max_eye_width, max_eye_height;
 
 bool xr_runtime_display_clock(uint64_t *frame_start_ns, uint64_t *period_ns) {
     const uint64_t period = atomic_load_explicit(&display_period_ns, memory_order_acquire);
@@ -477,6 +478,8 @@ bool xr_runtime_discover(void) {
         view_info[0].maxImageRectWidth : view_info[1].maxImageRectWidth;
     xr.max_eye_height = view_info[0].maxImageRectHeight < view_info[1].maxImageRectHeight ?
         view_info[0].maxImageRectHeight : view_info[1].maxImageRectHeight;
+    atomic_store_explicit(&max_eye_width, xr.max_eye_width, memory_order_relaxed);
+    atomic_store_explicit(&max_eye_height, xr.max_eye_height, memory_order_relaxed);
     XRLOG("view sizes recommended=%ux%u/%ux%u max=%ux%u\n",
           view_info[0].recommendedImageRectWidth, view_info[0].recommendedImageRectHeight,
           view_info[1].recommendedImageRectWidth, view_info[1].recommendedImageRectHeight,
@@ -1250,6 +1253,12 @@ bool xr_runtime_recommended_eye_size(unsigned *width, unsigned *height) {
     return *width && *height;
 }
 
+bool xr_runtime_max_eye_size(unsigned *width, unsigned *height) {
+    *width = atomic_load_explicit(&max_eye_width, memory_order_relaxed);
+    *height = atomic_load_explicit(&max_eye_height, memory_order_relaxed);
+    return *width && *height;
+}
+
 XrPoseReadResult xr_runtime_get_pose(XrPoseSnapshot *out) {
     if (!out) return XR_POSE_UNAVAILABLE;
     memset(out, 0, sizeof *out);
@@ -1422,6 +1431,10 @@ void xr_runtime_vulkan_idle_end(void) { pthread_mutex_unlock(&xr_vulkan_lock); }
 #include <stdio.h>
 void xr_runtime_notify_game_present(uint64_t id) { (void)id; }
 bool xr_runtime_recommended_eye_size(unsigned *width, unsigned *height) {
+    *width = *height = 0;
+    return false;
+}
+bool xr_runtime_max_eye_size(unsigned *width, unsigned *height) {
     *width = *height = 0;
     return false;
 }

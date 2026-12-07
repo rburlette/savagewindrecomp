@@ -2,6 +2,7 @@
 // settings_load reads them, for PC VR's configuration to parse at its one read (pc_vr_config.c), and written back as
 // read, a key the file does not have with its default. Included where it stands by settings.c, so the settings' own
 // tests, which include settings.c, have it as well; it needs nothing else.
+#include <stdatomic.h>
 #include "pc_vr_config.h"
 
 const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT] = {
@@ -38,6 +39,14 @@ void pc_vr_settings_reset(void) {
     memset(pc_vr_setting_lines, 0, sizeof pc_vr_setting_lines);
 }
 
+static _Atomic bool pc_vr_eye_scale_warned;
+
+void pc_vr_warn_removed_setting(const char *key) {
+    if (!key || (strcmp(key, "vr_eye_scale") && strcmp(key, "vr_dlss_eye_scale"))) return;
+    if (atomic_exchange(&pc_vr_eye_scale_warned, true)) return;
+    LOG("[pc-vr] %s: vr_eye_scale / vr_dlss_eye_scale were removed (D149); use vr_resolution_scale instead\n", key);
+}
+
 bool pc_vr_settings_take(const char *key, const char *value) {
     for (unsigned setting = 0; setting < PC_VR_SETTING_COUNT; ++setting) {
         if (strcmp(key, pc_vr_setting_keys[setting])) continue;
@@ -45,6 +54,7 @@ bool pc_vr_settings_take(const char *key, const char *value) {
         pc_vr_setting_lines[setting].given = true;
         return true;
     }
+    pc_vr_warn_removed_setting(key);
     return false;
 }
 

@@ -99,6 +99,9 @@ void xr_runtime_notify_game_present(uint64_t game_present_id);
 // The runtime's recommended size of one eye's image (the smaller of the two views on each axis), known from discovery
 // on (before the Vulkan device); false before it or in an OpenXR-disabled build.
 bool xr_runtime_recommended_eye_size(unsigned *width, unsigned *height);
+// The runtime's maximum supported size of one eye's image (maxImageRectWidth/Height, the smaller of the two views on
+// each axis), known from discovery on; false before discovery, when unknown (0), or in an OpenXR-disabled build.
+bool xr_runtime_max_eye_size(unsigned *width, unsigned *height);
 // XR_KHR_visibility_mask: one eye's visible area, or its hidden area (what the lenses do not show), as the runtime
 // gives it, a triangle list (x, y pairs: tangents of the view's angles, y up; indices into them). Published whole by
 // the XR owner and never changed or freed afterwards (a change publishes a new one), so a reader may keep the pointer.

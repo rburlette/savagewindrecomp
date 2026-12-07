@@ -49,12 +49,18 @@ void pc_vr_motion_contract_timestamp_reset(void) { abort(); }
 // (what an eye shot's request reads and marks, runtime/pc_vr.c: nothing here asks for one)
 bool control_place_line(char *line, size_t size) { (void)line; (void)size; abort(); }
 XrPoseReadResult xr_runtime_get_pose(XrPoseSnapshot *out) { (void)out; abort(); }
-// The OpenXR runtime's recommended eye size (0: discovery has not run), as xr_runtime.c reports it.
+// The OpenXR runtime's recommended and max eye sizes (0: discovery has not run / unknown), as xr_runtime.c reports them.
 static unsigned mock_view_width, mock_view_height;
+static unsigned mock_max_width, mock_max_height;
 bool xr_runtime_recommended_eye_size(unsigned *width, unsigned *height) {
     *width = mock_view_width;
     *height = mock_view_height;
     return mock_view_width && mock_view_height;
+}
+bool xr_runtime_max_eye_size(unsigned *width, unsigned *height) {
+    *width = mock_max_width;
+    *height = mock_max_height;
+    return mock_max_width && mock_max_height;
 }
 
 static unsigned checks;
@@ -153,7 +159,9 @@ static void test_defaults(void) {
 static void test_ini_lines(void) {
     CHECK(!pc_vr_settings_value("vr") && !pc_vr_settings_value("vr_resolution_scale"));
     CHECK(!pc_vr_settings_take("anisotropy", "16x") && !pc_vr_settings_take("vr_unknown", "1"));
+    CHECK(!atomic_load(&pc_vr_eye_scale_warned));
     CHECK(!pc_vr_settings_take("vr_eye_scale", "2.5") && !pc_vr_settings_take("vr_dlss_eye_scale", "3"));
+    CHECK(atomic_load(&pc_vr_eye_scale_warned));
     CHECK(!pc_vr_settings_take("VR", "1") && !pc_vr_settings_value("VR"));
     CHECK(pc_vr_settings_take("vr", "1") && !strcmp(pc_vr_settings_value("vr"), "1"));
     CHECK(pc_vr_settings_take("vr_menu_distance", "30"));  // (written back as read, ignored at the parse)
@@ -187,7 +195,8 @@ static void test_ini_lines(void) {
     test_pc_vr_parse(lines, &reread);
     test_pc_vr_parse((const char *const[]){"vr", "1", NULL}, &plain);
     CHECK(same_values(&reread, &plain) && !reread.settings_ignored);
-    // CLI validation rejects out-of-range or unknown values for PC VR keys and lets non-PC-VR keys pass through.
+    // CLI validation rejects out-of-range or unknown values for PC VR keys, rejects unknown/removed vr_* keys,
+    // emits the one-time D149 warning on removed keys, and lets non-PC-VR keys pass through.
     CHECK(pc_vr_setting_valid("vr", "1") && pc_vr_setting_valid("vr", "0") && !pc_vr_setting_valid("vr", "yes"));
     CHECK(pc_vr_setting_valid("vr_resolution_scale", "1.2") && !pc_vr_setting_valid("vr_resolution_scale", "2.5") &&
           !pc_vr_setting_valid("vr_resolution_scale", "0.4"));
@@ -195,6 +204,9 @@ static void test_ini_lines(void) {
     CHECK(pc_vr_setting_valid("vr_antialiasing", "dlss") && !pc_vr_setting_valid("vr_antialiasing", "fxaa"));
     CHECK(pc_vr_setting_valid("vr_sound_hrtf", "0") && !pc_vr_setting_valid("vr_sound_hrtf", "yes"));
     CHECK(pc_vr_setting_valid("vr_headset_pace", "2") && !pc_vr_setting_valid("vr_headset_pace", "2.5"));
+    atomic_store(&pc_vr_eye_scale_warned, false);
+    CHECK(!pc_vr_setting_valid("vr_eye_scale", "2.5") && atomic_load(&pc_vr_eye_scale_warned));
+    CHECK(!pc_vr_setting_valid("vr_dlss_eye_scale", "3") && !pc_vr_setting_valid("vr_unknown", "1"));
     CHECK(pc_vr_setting_valid("anisotropy", "16x"));
     // Reloading settings clears previously stored lines so removed keys fall back to defaults.
     pc_vr_settings_reset();
@@ -434,40 +446,57 @@ static void test_eye_size(void) {
     mock_view_width = mock_view_height = 0;
 }
 
-// The eye output size from OpenXR runtime recommended dimensions x vr_resolution_scale, proportionally capped at 4096
-// and rounded per axis to multiples of 4 within [128, 4096].
+// The eye output size from OpenXR runtime recommended dimensions x vr_resolution_scale, proportionally capped at
+// min(4096, maxImageRectWidth/Height) and rounded per axis to multiples of 4 without exceeding runtime max.
 static void test_eye_size_from_view(void) {
     unsigned width = 42, height = 42;
     // Exact 1:1 with runtime recommended sizes across Virtual Desktop, Meta Link, and XR Simulator.
-    CHECK(pc_vr_eye_size_for_view(1.0, 2112, 2304, &width, &height) && width == 2112 && height == 2304);
-    CHECK(pc_vr_eye_size_for_view(1.0, 2496, 2592, &width, &height) && width == 2496 && height == 2592);
-    CHECK(pc_vr_eye_size_for_view(1.0, 1648, 1824, &width, &height) && width == 1648 && height == 1824);
-    CHECK(pc_vr_eye_size_for_view(1.0, 1824, 1968, &width, &height) && width == 1824 && height == 1968);
-    CHECK(pc_vr_eye_size_for_view(1.0, 1680, 1760, &width, &height) && width == 1680 && height == 1760);
-    CHECK(pc_vr_eye_size_for_view(0.5, 2112, 2304, &width, &height) && width == 1056 && height == 1152);
-    // Rounding non-multiple-of-4 runtime values and lower bound.
-    CHECK(pc_vr_eye_size_for_view(1.0, 1825, 1969, &width, &height) && width == 1824 && height == 1968);
-    CHECK(pc_vr_eye_size_for_view(1.0, 1826, 1970, &width, &height) && width == 1828 && height == 1972);
-    CHECK(pc_vr_eye_size_for_view(0.5, 100, 200, &width, &height) && width == 128 && height == 128);
+    CHECK(pc_vr_eye_size_for_view(1.0, 2112, 2304, 0, 0, &width, &height) && width == 2112 && height == 2304);
+    CHECK(pc_vr_eye_size_for_view(1.0, 2496, 2592, 0, 0, &width, &height) && width == 2496 && height == 2592);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1648, 1824, 0, 0, &width, &height) && width == 1648 && height == 1824);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1824, 1968, 0, 0, &width, &height) && width == 1824 && height == 1968);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1680, 1760, 0, 0, &width, &height) && width == 1680 && height == 1760);
+    CHECK(pc_vr_eye_size_for_view(0.5, 2112, 2304, 0, 0, &width, &height) && width == 1056 && height == 1152);
+    // Rounding non-multiple-of-4 runtime values and lower bound (uncapped max).
+    CHECK(pc_vr_eye_size_for_view(1.0, 1825, 1969, 0, 0, &width, &height) && width == 1824 && height == 1968);
+    CHECK(pc_vr_eye_size_for_view(1.0, 1826, 1970, 0, 0, &width, &height) && width == 1828 && height == 1972);
+    CHECK(pc_vr_eye_size_for_view(0.5, 100, 200, 0, 0, &width, &height) && width == 128 && height == 128);
     // Proportional 4096 cap preserves the runtime's aspect ratio.
-    CHECK(pc_vr_eye_size_for_view(2.0, 2496, 2592, &width, &height) && width == 3944 && height == 4096);
+    CHECK(pc_vr_eye_size_for_view(2.0, 2496, 2592, 0, 0, &width, &height) && width == 3944 && height == 4096);
     CHECK(width % 4 == 0 && height % 4 == 0);
     CHECK(fabs((double)width / height - 2496.0 / 2592.0) < 0.002);
-    CHECK(pc_vr_eye_size_for_view(2.0, 100, 3000, &width, &height) && width == 136 && height == 4096);
+    CHECK(pc_vr_eye_size_for_view(2.0, 100, 3000, 0, 0, &width, &height) && width == 136 && height == 4096);
+    // Runtime maxImageRectWidth/Height < 4096 caps proportionally and rounds down so max is never exceeded (D116).
+    CHECK(pc_vr_eye_size_for_view(1.5, 2112, 2304, 2500, 2500, &width, &height) && width == 2288 && height == 2500);
+    CHECK(width <= 2500 && height <= 2500 && width % 4 == 0 && height % 4 == 0);
+    CHECK(fabs((double)width / height - 2112.0 / 2304.0) < 0.002);
+    // max == recommended where recommended is not a multiple of 4: must NOT round up to 1828x1972.
+    CHECK(pc_vr_eye_size_for_view(1.0, 1826, 1970, 1826, 1970, &width, &height) && width == 1824 && height == 1968);
+    CHECK(width <= 1826 && height <= 1970 && width % 4 == 0 && height % 4 == 0);
+    // scale 2.0 capped by a non-multiple-of-4 runtime max.
+    CHECK(pc_vr_eye_size_for_view(2.0, 2112, 2304, 3070, 3070, &width, &height) && width == 2812 && height == 3068);
+    CHECK(width <= 3070 && height <= 3070 && width % 4 == 0 && height % 4 == 0);
+    CHECK(fabs((double)width / height - 2112.0 / 2304.0) < 0.002);
+    // Tiny runtime max (< 128) still stays <= max; degenerate max (< 4) rejected.
+    CHECK(pc_vr_eye_size_for_view(1.0, 200, 200, 100, 100, &width, &height) && width == 100 && height == 100);
+    CHECK(!pc_vr_eye_size_for_view(1.0, 200, 200, 2, 200, &width, &height) && !width && !height);
     // Out-of-range scales and zero runtime views are rejected.
-    CHECK(!pc_vr_eye_size_for_view(0.49, 2112, 2304, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(2.01, 2112, 2304, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(0.0, 2112, 2304, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(NAN, 2112, 2304, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(1.0, 0, 2304, &width, &height) && !width && !height);
-    CHECK(!pc_vr_eye_size_for_view(1.0, 2112, 0, &width, &height) && !width && !height);
-    // Internal render size (DLAA/off and DLSS) stays a multiple of 4 so float-scaled 800x900, 400x450 and 200x225
-    // targets keep exact 2x ratios under textures.c's lroundf().
-    const double ratios[] = {1.0, 1.3, 1.5, 1.7, 2.0};
+    CHECK(!pc_vr_eye_size_for_view(0.49, 2112, 2304, 0, 0, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(2.01, 2112, 2304, 0, 0, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(0.0, 2112, 2304, 0, 0, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(NAN, 2112, 2304, 0, 0, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(1.0, 0, 2304, 0, 0, &width, &height) && !width && !height);
+    CHECK(!pc_vr_eye_size_for_view(1.0, 2112, 0, 0, 0, &width, &height) && !width && !height);
+    // Internal render size (DLAA/off and DLSS) rounds UP to multiples of 4 so float-scaled 800x900, 400x450 and
+    // 200x225 targets keep exact 2x ratios AND effective ratio output / render never exceeds vr_dlss_ratio.
+    const double ratios[] = {1.0, 1.3, 1.5, 1.7, 2.0, 3.0};
     for (unsigned index = 0; index < sizeof ratios / sizeof ratios[0]; ++index) {
         unsigned render_width = 0, render_height = 0;
         CHECK(pc_vr_eye_render_size(2112, 2304, ratios[index], &render_width, &render_height) &&
               render_width % 4 == 0 && render_height % 4 == 0);
+        CHECK(render_width <= 2112 && render_height <= 2304);
+        CHECK((double)2112 / (double)render_width <= ratios[index] + 1e-12);
+        CHECK((double)2304 / (double)render_height <= ratios[index] + 1e-12);
         const float scale_x = (float)render_width / 800.0f, scale_y = (float)render_height / 900.0f;
         CHECK(lroundf(800.0f * scale_x) == (long)render_width &&
               lroundf(400.0f * scale_x) * 2 == (long)render_width &&
@@ -480,20 +509,28 @@ static void test_eye_size_from_view(void) {
     CHECK(pc_vr_eye_render_size(2112, 2304, 1.5, &dlss_width, &dlss_height) && dlss_width == 1408 && dlss_height == 1536);
     CHECK(pc_vr_eye_render_size(2496, 2592, 1.5, &dlss_width, &dlss_height) && dlss_width == 1664 && dlss_height == 1728);
     CHECK(pc_vr_eye_render_size(1648, 1824, 1.5, &dlss_width, &dlss_height) && dlss_width == 1100 && dlss_height == 1216);
+    // Ceil rounding prevents exceeding 3.0x on non-multiple-of-12 outputs (1648 / 3 = 549.33 -> 552, ratio 2.986 <= 3.0).
+    CHECK(pc_vr_eye_render_size(1648, 1824, 3.0, &dlss_width, &dlss_height) && dlss_width == 552 && dlss_height == 608);
+    CHECK((double)1648 / (double)dlss_width <= 3.0 && (double)1824 / (double)dlss_height <= 3.0);
+    // Exact mathematical division does not overshoot by 4 from binary float representation of 1.4.
+    CHECK(pc_vr_eye_render_size(1344, 1344, 1.4, &dlss_width, &dlss_height) && dlss_width == 960 && dlss_height == 960);
     CHECK(!pc_vr_eye_render_size(0, 2304, 1.5, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
     CHECK(!pc_vr_eye_render_size(2112, 2304, 0.0, &dlss_width, &dlss_height) && !dlss_width && !dlss_height);
-    // Through pc_vr.c: only in PC VR, only once the runtime is discovered.
+    // Through pc_vr.c: only in PC VR, only once the runtime is discovered, and bounded by xr_runtime_max_eye_size.
     test_pc_vr_configure((const char *const[]){"vr", "1", "vr_resolution_scale", "1.25", NULL});
-    mock_view_width = mock_view_height = 0;
+    mock_view_width = mock_view_height = mock_max_width = mock_max_height = 0;
     CHECK(!pc_vr_eye_size(&width, &height));
     mock_view_width = 2112, mock_view_height = 2304;
     CHECK(pc_vr_eye_size(&width, &height) && width == 2640 && height == 2880);
+    mock_max_width = 2400, mock_max_height = 2400;
+    CHECK(pc_vr_eye_size(&width, &height) && width == 2200 && height == 2400);
+    mock_max_width = mock_max_height = 0;
     test_pc_vr_configure((const char *const[]){"vr", "0", "vr_resolution_scale", "1.25", NULL});
     CHECK(!pc_vr_eye_size(&width, &height));
     // (vr = 1 alone: exact 1:1 with the runtime's recommended size)
     test_pc_vr_configure((const char *const[]){"vr", "1", NULL});
     CHECK(pc_vr_eye_size(&width, &height) && width == 2112 && height == 2304);
-    mock_view_width = mock_view_height = 0;
+    mock_view_width = mock_view_height = mock_max_width = mock_max_height = 0;
 }
 
 // Quad depths (menus D056 in metres, HUD D057 as a multiple of the camera target's distance) from the process-latched

@@ -137,7 +137,10 @@ bool pc_vr_setting_valid(const char *key, const char *value) {
     if (!key || !value) return false;
     unsigned index = 0;
     while (index < PC_VR_SETTING_COUNT && strcmp(key, pc_vr_setting_keys[index])) ++index;
-    if (index == PC_VR_SETTING_COUNT) return true;  // (not a PC VR key)
+    if (index == PC_VR_SETTING_COUNT) {
+        pc_vr_warn_removed_setting(key);
+        return strncmp(key, "vr_", 3) != 0;  // reject unknown vr_* keys; non-PC-VR keys pass through
+    }
     if (index == PC_VR_SETTING_VR || index == PC_VR_SETTING_DESKTOP_PICTURE || index == PC_VR_SETTING_SOUND_HRTF)
         return !strcmp(value, "0") || !strcmp(value, "1");
     PcVrConfig parsed;

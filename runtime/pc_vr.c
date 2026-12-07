@@ -33,16 +33,20 @@ bool pc_vr_shader_variants(void) { return pc_vr_config()->shader_variants; }
 
 bool pc_vr_controller_without_focus(void) { return pc_vr_enabled(); }
 
-// In PC VR, the OpenXR runtime's recommended per-eye size times vr_resolution_scale (pc_vr_eye_size_for_view), known
-// from discovery on, which comes before the Vulkan device and any render target.
+// In PC VR, the OpenXR runtime's recommended per-eye size times vr_resolution_scale, bounded by the runtime's
+// maxImageRectWidth/Height (pc_vr_eye_size_for_view), known from discovery on, which comes before the Vulkan device
+// and any render target.
 bool pc_vr_eye_size(unsigned *width, unsigned *height) {
     if (width) *width = 0;
     if (height) *height = 0;
     if (!width || !height) return false;
     const PcVrConfig *config = pc_vr_config();
-    unsigned view_width, view_height;
-    return config->enabled && xr_runtime_recommended_eye_size(&view_width, &view_height) &&
-           pc_vr_eye_size_for_view(config->settings.resolution_scale, view_width, view_height, width, height);
+    unsigned view_width = 0, view_height = 0;
+    if (!config->enabled || !xr_runtime_recommended_eye_size(&view_width, &view_height)) return false;
+    unsigned max_width = 0, max_height = 0;
+    xr_runtime_max_eye_size(&max_width, &max_height);
+    return pc_vr_eye_size_for_view(config->settings.resolution_scale, view_width, view_height,
+                                   max_width, max_height, width, height);
 }
 
 // Output scale for PC VR (nvn/output_scale.c): never reshapes the 16:9 layout or widens FOV; once the OpenXR runtime
