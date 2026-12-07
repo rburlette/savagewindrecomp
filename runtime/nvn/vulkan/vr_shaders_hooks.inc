@@ -1,6 +1,7 @@
 // Part of shaders.c (D133): PC VR shader translation hooks (field-cloud yaw/range, radial
 // shadow/fog depth, 3D world-space rain splashes, and water G-buffer wave-normal transform).
 // Included once in shaders.c so upstream translation/cache code stays compact.
+#include <stdatomic.h>
 #include "../../pc_vr.h"
 #include "vr_field_cloud_shader.h"
 #include "vr_radial_depth_shader.h"
@@ -35,7 +36,14 @@ static VrRainSplashShader rain_splash_variant(const uint8_t *code, size_t binary
 }
 
 static bool water_normal_variant(const uint8_t *code, size_t binary_size, int stage) {
-    return stage == STAGE_FRAGMENT && pc_vr_shader_variants() && vr_water_normal_identify(code, binary_size, stage);
+    static _Atomic int enabled = -1;
+    if (stage != STAGE_FRAGMENT || !pc_vr_shader_variants()) return false;
+    int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+        on = vr_water_normal_enabled() ? 1 : 0;
+        atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    return on && vr_water_normal_identify(code, binary_size, stage);
 }
 
 static void vr_xlate_hash_extra(const uint8_t *code, size_t binary_size, int stage, uint64_t *hash_value) {

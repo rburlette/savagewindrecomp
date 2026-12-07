@@ -28,11 +28,30 @@
 
 #define VR_WATER_NORMAL_VERSION "#version 460\n"
 #define VR_WATER_NORMAL_MARK    "// PC VR water normal transform\n"
+#define VR_WATER_NORMAL_FS_HASH UINT64_C(0x50fc37edcd79cf02)
 
-// Scans Maxwell SASS instructions (skipping scheduling words at (idx & 3) == 0) for fragment
-// shaders that read all 3 components of cb3[11][0..2] (words 0x2c..0x2e) and cb3[12][0..2]
-// (words 0x30..0x32) while reading none of cb3[13][0..2] (words 0x34..0x36).
-static inline bool vr_water_normal_identify(const uint8_t *code, size_t binary_size, int stage) {
+// SAVAGEWIND_NO_VR_WATER_NORMAL_FIX=1: opt out of the water wave-normal transform edit.
+static inline bool vr_water_normal_enabled(void) {
+    return getenv("SAVAGEWIND_NO_VR_WATER_NORMAL_FIX") == NULL;
+}
+
+// Matches exec.c's [fshash] (hmix(1469598103934665603ull, code + 0x30, 0x200)), hashing the
+// 512 bytes starting at the Shader Program Header (0x30..0x22f).
+static inline uint64_t vr_water_normal_fs_hash(const uint8_t *code, size_t binary_size) {
+    if (!code || binary_size < 0x230u) return 0u;
+    uint64_t h = UINT64_C(1469598103934665603);
+    for (size_t i = 0; i < 0x200u; ++i) {
+        h ^= code[0x30u + i];
+        h *= UINT64_C(0x100000001B3);
+    }
+    return h;
+}
+
+// Structural safety check: scans Maxwell SASS instructions (skipping scheduling words at
+// (idx & 3) == 0) for fragment shaders that read all 3 components of cb3[11][0..2]
+// (words 0x2c..0x2e) and cb3[12][0..2] (words 0x30..0x32) while reading none of
+// cb3[13][0..2] (words 0x34..0x36).
+static inline bool vr_water_normal_has_sass_signature(const uint8_t *code, size_t binary_size, int stage) {
     if (stage != STAGE_FRAGMENT || !code || binary_size <= 0x80u) return false;
     unsigned has_row11 = 0u, has_row12 = 0u;
     size_t word_index = 0;
@@ -49,6 +68,19 @@ static inline bool vr_water_normal_identify(const uint8_t *code, size_t binary_s
         else if (word >= 0x34u && word <= 0x36u) return false;
     }
     return has_row11 == 7u && has_row12 == 7u;
+}
+
+// Gates on the recorded fragment-shader hash first (fast 512-byte check, avoiding full SASS
+// scans on unrelated fragment shaders), then confirms the Maxwell CB3 row 11/12/!13 signature.
+static inline bool vr_water_normal_identify_hash(const uint8_t *code, size_t binary_size, int stage,
+                                                 uint64_t expected_hash) {
+    if (stage != STAGE_FRAGMENT || expected_hash == 0u) return false;
+    if (vr_water_normal_fs_hash(code, binary_size) != expected_hash) return false;
+    return vr_water_normal_has_sass_signature(code, binary_size, stage);
+}
+
+static inline bool vr_water_normal_identify(const uint8_t *code, size_t binary_size, int stage) {
+    return vr_water_normal_identify_hash(code, binary_size, stage, VR_WATER_NORMAL_FS_HASH);
 }
 
 static inline bool vr_water_normal_patched(const ShaderInfo *info) {
@@ -124,16 +156,12 @@ static inline bool vr_water_normal_parse_fma(const char *line_start, const char 
 
 // True when `reg = ` appears as a statement assignment anywhere in [start, end).
 static inline bool vr_water_normal_writes_reg(const char *start, const char *end, const char *reg) {
+    if (start >= end) return false;
     char pattern[24];
     const int len = snprintf(pattern, sizeof pattern, " %s = ", reg);
     if (len <= 0 || (size_t)len >= sizeof pattern) return true;
-    const char *cursor = start;
-    while (cursor < end) {
-        const char *hit = strstr(cursor, pattern);
-        if (!hit || hit >= end) return false;
-        return true;
-    }
-    return false;
+    const char *hit = strstr(start, pattern);
+    return hit != NULL && hit < end;
 }
 
 // Verifies `<out_reg>` is packed by `* 0.5f + ...` (`0x3f000000u`) into `<pack_reg>` and written to `c3[<comp>]`.
