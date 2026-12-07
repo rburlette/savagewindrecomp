@@ -443,6 +443,9 @@ static void test_eye_size(void) {
             CHECK(!output_ui_needs_centering((float)out.sx, (float)out.sy, pc_vr_enabled()));
             CHECK(output_ui_needs_centering((float)out.sx, (float)out.sy, false)); // desktop ultrawide stays centered
             CHECK(!output_ui_needs_centering(2, 2, false));
+            CHECK(!output_capture_needs_aspect_crop(pc_vr_enabled(), false)); // flat-16:9 Camera Rune / menu-panel
+            CHECK(output_capture_needs_aspect_crop(pc_vr_enabled(), true));   // 6DoF stereo gameplay capture
+            CHECK(output_capture_needs_aspect_crop(false, false) && output_capture_needs_aspect_crop(false, true));
         }
     }
     mock_view_width = mock_view_height = 0;

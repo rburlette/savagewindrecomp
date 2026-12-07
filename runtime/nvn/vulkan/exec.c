@@ -10740,7 +10740,7 @@ have_pipe: {
     // Expand the viewport about its center so the target clips the original guest aspect.
     // The vertex-count guard admits simple full-screen triangles/quads; other capture meshes need
     // coverage information before opting in. Scaled blur targets and partial draws stay untouched.
-    if (st.rt.ncolor == 1 && st.rt.color[0] && pr->fi->ntex == 1 && r->x[2] <= 6 &&
+    if (vr_capture_needs_aspect_crop() && st.rt.ncolor == 1 && st.rt.color[0] && pr->fi->ntex == 1 && r->x[2] <= 6 &&
         vp[0] == 0 && vp[1] == 0 && vp[2] == st.rt.color[0]->width && vp[3] == st.rt.color[0]->height) {
         NvnTexture *dst = st.rt.color[0], *src = shader_texture_object(1, &pr->fi->tex[0]);
         TexBackend *d = dst->backend, *s = src ? src->backend : NULL;
@@ -11394,6 +11394,7 @@ static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) { retur
 // The 830x160 caption capture precedes the cursor's arrows and text. At that
 // point the main target still contains only the map and its world markers.
 static void map_background_before_cursor(void) {
+    if (pc_vr_enabled()) return;
     uint64_t frame = renderer_present_count();
     if (!g_site.pause_state || LD32(g_site.pause_state) != 2) {
         map_background_target = NULL; map_background_main_frame = map_background_frame = UINT64_MAX;

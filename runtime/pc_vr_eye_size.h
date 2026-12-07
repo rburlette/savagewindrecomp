@@ -9,6 +9,14 @@ static inline bool output_ui_needs_centering(float scale_x, float scale_y, bool 
     return !native_stereo && fabsf(scale_x - scale_y) > 0.01f * scale_y;
 }
 
+// Fixed-size 16:9 captures sampling RS_OUT (exec.c): desktop crops reshaped ultrawide/taller views back to 16:9,
+// and PC VR stereo scene frames (stereo_placed) do the same for OpenXR eye views; PC VR flat-16:9 frames
+// (!stereo_placed: Camera Rune / Scope viewfinder and 2D menu-panel) are already rendered at exact 16:9 inside
+// RS_OUT's eye-sized backing image and must not be cropped again.
+static inline bool output_capture_needs_aspect_crop(bool native_stereo, bool stereo_placed) {
+    return !native_stereo || stereo_placed;
+}
+
 // Round a pixel axis to a multiple of 4 within [min(128, floor_limit), floor_limit].
 // BOTW's Labo VR render-target chain (RS_EYE) allocates 800x900 full-res, 400x450 half-res (depth downsample, sun
 // shadow mask, deferred lighting, clouds, distance blur) and 200x225 quarter-res targets via lroundf(guest * scale).

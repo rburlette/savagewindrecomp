@@ -115,6 +115,10 @@ static inline bool vr_pass_redirected(void) {
     return vr_pass_to_hud_image || vr_pass_to_hud_mask || vr_pass_to_eye >= 0;
 }
 
+static inline bool vr_capture_needs_aspect_crop(void) {
+    return output_capture_needs_aspect_crop(pc_vr_enabled(), vr_eyes.frame.placement_seen);
+}
+
 // Applies the guest-to-direct-target viewport/scissor/rscale transform when the active pass renders directly into a
 // per-eye slot image (shifting right-half guest coordinates into [0..eye_width]) or the cropped HUD image/mask.
 static inline void vr_hud_viewport_apply(float *vp_sx, float *vp_sy, float *vp_ox, float *vp_oy) {
