@@ -398,6 +398,10 @@ SITES = [
     # the blades' region test for each cell, near and far parts (tools/patches.py _grass_blade_lateral)
     Site('grass_blade_lateral_near', 'code', BLADE_LATERAL, 8),
     Site('grass_blade_lateral_far', 'code', BLADE_LATERAL, 13),
+    # a tree within range when its group is set up (a save loaded, a warp): the branch that keeps the terrain's distant
+    # tree drawn over it (tools/patches.py _tree_start, #1369)
+    Site('tree_start', 'code', '14000000/fc000000 9ba9297c 910103e2 aa1503e0 78402f81 94000000/fc000000 1e202008 '
+         '54000005/ff00001f', 0),
     # the terrain's distant trees (tools/patches.py _tree_ranges): the entry of their per-frame shader setup
     Site('tree_ranges', 'code', '90000008/9f00001f 91000108/ffc003ff f9400108 b4000008/ff00001f f9452908 '
          'b4000008/ff00001f 39406108 37280008/fff8001f 39402008 36000008/fff8001f d10143ff', 0),
@@ -648,6 +652,9 @@ SITES = [
          '39009bf7', 0),
     # ... and StarterPackMgr's heap inside ForResourceL: 225 MB (mov w8, #0xe100000; 20 MB in the mode the csel picks)
     Site('game_starter_pack', 'code', '52a1c208 52a02809 9a881120 94000000/fc000000 aa0003e1 f9012e60 52802000 52800102', 0),
+    # ... and the 20 MB it is made with again at "Quit to Start Screen" (mov w9, #0x1400000), Pack/Title.pack alone
+    Site('game_starter_pack_title', 'code', '52a1c208 52a02809 9a881120 94000000/fc000000 aa0003e1 f9012e60 52802000 '
+         '52800102', 1),
     # ... and the smaller heaps the HD texture pack's own emulator patch (for 1.6.0) also enlarges: UiHeap (28 MB, or
     # 27 MB in the mode the branch before it picks), Havok's HavokMainHeap (45 MB), PhysicsSystem (0x24000: mov w0,
     # #0x4000 / movk w0, #2, lsl #16), PhysicsTempDefault / PhysicsTempLow (384 / 192 KB), GameDataWork (4 MB, in
@@ -736,6 +743,7 @@ OPTIONAL_GROUPS = [
      'grass_blade_lateral_near',
      'grass_blade_lateral_far'),
     ('tree_ranges',),
+    ('tree_start',),  # (without it: distant trees drawn over near ones after loading, #1369)
     ('act_hold', 'act_trig', 'act_masks'),
     ('pouch_remove_arrows',),
     ('no_wear_store',),
@@ -757,7 +765,7 @@ OPTIONAL_GROUPS = [
     ('game_heap_size', 'game_root_heap_size'),  # (both or neither: the root heap must fit in the heap)
     ('game_fixed_heap_size', 'game_texarc_heap_size'),  # (both or neither: TexArcWork is made inside FixedHeap)
     ('game_texture_pool', 'game_texture_pool_b'),
-    ('game_resource_s', 'game_resource_l', 'game_starter_pack'),  # (StarterPackMgr grows inside ForResourceL)
+    ('game_resource_s', 'game_resource_l', 'game_starter_pack', 'game_starter_pack_title'),  # (StarterPackMgr grows inside ForResourceL)
     ('game_ui_heap', 'game_ui_heap_b'),
     ('game_havok_heap', 'game_physics_system', 'game_physics_temp', 'game_physics_temp_low'),
     ('game_gamedata_work',),
@@ -1004,6 +1012,7 @@ KNOWN = {
         'grass_blade_lateral_near': 0x70013a8f0c,
         'grass_blade_lateral_far': 0x70013a8f20,
         'tree_ranges': 0x70013c94ac,
+        'tree_start': 0x700122d9f4,
         'game_heap_size': 0x700000071c,
         'game_root_heap_size': 0x7000c617c0,
         'game_fixed_heap_size': 0x700131aef8,
@@ -1013,6 +1022,7 @@ KNOWN = {
         'game_resource_s': 0x700155fda4,
         'game_resource_l': 0x700155fde0,
         'game_starter_pack': 0x7001209a8c,
+        'game_starter_pack_title': 0x7001209a90,
         'game_ui_heap': 0x7000e612ec,
         'game_ui_heap_b': 0x7000e61348,
         'game_havok_heap': 0x700156dfc8,

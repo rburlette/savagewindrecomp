@@ -1441,7 +1441,36 @@ static void hud_letters_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz)
 // empty squares, narrower than a letter or with no advance at all, so the letters drawn into them came out clipped and
 // off centre. Each font archive (Font/Font_*.sbfarc, Yaz0 over SARC) with External_00.bffnt gets those cells' widths
 // (CWDH: left, glyph width, advance) set to the letters'; same size unpacked, so the ResourceSizeTable stays.
+// A mod's own External_00 (a button pack, Home > Better controllers): glyphs.c learns its sheet so that its icons follow
+// the bindings too
+static void font_pack_note(const char *host) {
+    FILE *fp = fopen(host, "rb");
+    if (!fp) return;
+    uint8_t *z = NULL, *arc = NULL;
+    size_t zn = 0, an = 0;
+    if (!fseek(fp, 0, SEEK_END)) {
+        long n = ftell(fp);
+        if (n > 16 && n < (64l << 20) && !fseek(fp, 0, SEEK_SET) && (z = malloc((size_t)n)) && fread(z, 1, (size_t)n, fp) == (size_t)n)
+            zn = (size_t)n;
+    }
+    fclose(fp);
+    if (zn && !memcmp(z, "Yaz0", 4)) arc = yaz0_unpack(z, zn, &an);
+    uint32_t doff, s, e;
+    if (arc && sarc_find(arc, an, "External_00.bffnt", &doff, &s, &e) >= 0 && e > s && doff + e <= an)
+        glyphs_pack_font(arc + doff + s, e - s);
+    free(z), free(arc);
+}
+
 static void font_widths_patch(const uint8_t *fmeta, uint64_t foff, uint64_t fsz) {
+    if (R == &images[0]) glyphs_pack_font(NULL, 0);
+    for (int k = 0; R == &images[0] && k < R->rom_nfiles; k++) {
+        const char *p = R->rom_files[k].path;
+        size_t pl = strlen(p);
+        char host[1200];
+        if (!strncmp(p, "Font/Font_", 10) && pl >= 7 && !strcmp(p + pl - 7, ".sbfarc") &&
+            mods_find_file(R->ov_sub, p, host, sizeof host, NULL, 0))
+            font_pack_note(host);
+    }
     if (getenv("SAVAGEWIND_NO_HUD_LETTERS")) return;
     int done = 0, nf = 0;
     for (int k = 0; k < R->rom_nfiles && nf < 8; k++) {
@@ -2442,7 +2471,7 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 1: {  // Write(option, offset, size) <- A
-        if (f->fd < 0 || (bench_active() && is_save_path(f->path))) break;
+        if (f->fd < 0 || (is_save_path(f->path) && bench_drops_save())) break;
         int64_t off = IN(int64_t, 8), size = IN(int64_t, 16);
         IpcBuf *a = in_buf(req, 0);
         if (strstr(f->path, "savedata"))
@@ -2457,12 +2486,12 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
         break;
     }
     case 2:  // Flush
-        if (f->fd >= 0 && f->written && !(bench_active() && is_save_path(f->path)) && !flush_later(f->path))
+        if (f->fd >= 0 && f->written && !(is_save_path(f->path) && bench_drops_save()) && !flush_later(f->path))
             fsync(f->fd);  // (its result unread, as before)
         f->written = false;
         break;
     case 3: {
-        if (f->fd < 0 || (bench_active() && is_save_path(f->path))) break;
+        if (f->fd < 0 || (is_save_path(f->path) && bench_drops_save())) break;
         int tries = 0, r;
         while ((r = ftruncate(f->fd, IN(int64_t, 0))) && fs_retry(&tries, "resize", f->path)) {}
         if (r) resp->result = errno_result();
@@ -2557,8 +2586,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
         LOG("[fs] save: %s %s%s%s\n", req->cmd == 13 ? "clean dir" : what[req->cmd], p,
             req->cmd == 5 || req->cmd == 6 ? " -> " : "", req->cmd == 5 || req->cmd == 6 ? p2 : "");
     }
-    if (bench_active() && is_save_path(p) &&
-        (req->cmd <= 6 || req->cmd == 13 || (req->cmd == 8 && (IN(uint32_t, 0) & 2)))) {
+    if (is_save_path(p) && (req->cmd <= 6 || req->cmd == 13 || (req->cmd == 8 && (IN(uint32_t, 0) & 2))) && bench_drops_save()) {
         if (req->cmd == 8) {
             HostFile *f = calloc(1, sizeof *f);
             f->fd = -1;

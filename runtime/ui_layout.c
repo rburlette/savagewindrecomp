@@ -33,9 +33,9 @@ int ui_layout_map_mode(uint64_t screen) {
 
 static _Thread_local unsigned pane_draw_depth, layout_kind;  // (the scope of the layout being drawn, and its screen:)
 static _Thread_local uint64_t layout_screen;
-static _Thread_local bool layout_is_minimap;
+static _Thread_local bool layout_is_minimap, layout_bubbles;  // (layout_bubbles: MainScreen3D_00 or Message3D_00)
 RT_ON_RESET(ui_layout_reset) {
-    pane_draw_depth = 0; layout_kind = UI_LAYOUT_NONE; layout_screen = 0; layout_is_minimap = false;
+    pane_draw_depth = 0; layout_kind = UI_LAYOUT_NONE; layout_screen = 0; layout_is_minimap = false; layout_bubbles = false;
 }
 
 static bool any_hud_hidden(void) {
@@ -102,8 +102,9 @@ static bool ui_pane_group(Cpu *c, void (*native)(Cpu *), int ax, int ay) {
 }
 
 // The scope's frame (#1189): MainScreen_00's walls above and below it (P_WallU_00, P_WallD_00, drawn only while the
-// scope is up) cover the 16:9 band, so on a taller window the world showed above and below them. While they're drawn
-// the picture stays at 16:9 with bars (runtime/nvn/output_scale.c), as with Video > Cutscenes at 16:9.
+// scope is up) cover the 16:9 band, so on a taller window the world showed above and below them, and on a wider one
+// beside them, with HUD at edges pulling the frame's corners out to the window's (#1355). While they're drawn the
+// picture stays at 16:9 with bars (runtime/nvn/output_scale.c), as with Video > Cutscenes at 16:9.
 static _Atomic uint64_t scope_wall_ns;
 bool ui_scope_frame_up(void) {
     uint64_t t = atomic_load_explicit(&scope_wall_ns, memory_order_relaxed);
@@ -115,7 +116,12 @@ bool rt_ui_layout_pane_draw(Cpu *c, void (*native)(Cpu *)) {
     return false;
 #else
     uint64_t pane = c->x[0];
-    if (output_window_shape() < 0.995f && ui_range(pane, 0xf8) && !strcmp(g_game_version, "1.9.0") &&
+    // (a speech bubble's pane: its offset off the speaker's point, which the renderer keeps out of Wide view's widening, #1479)
+    if (layout_bubbles && ui_range(pane, 0xf8) && ui_range(c->x[2], 0xb8)) {
+        const float *global = (const float *)(uintptr_t)(pane + 0x70);  // (nn::ui2d::Pane's global matrix, 3x4)
+        if (global[0] > 1e-4f) nvn_ui_pane_x(*(uint64_t *)(uintptr_t)(c->x[2] + 0xb0), global[3] / global[0]);
+    }
+    if (fabsf(output_window_shape() - 1) > 0.005f && ui_range(pane, 0xf8) && !strcmp(g_game_version, "1.9.0") &&
         !memcmp((const void *)(uintptr_t)(pane + 0xb8), "P_WallU_00", sizeof "P_WallU_00"))
         atomic_store_explicit(&scope_wall_ns, plat_now_ns(), memory_order_relaxed);
     bool scope_needed = g_settings.hud_edges || g_settings.hud_size != 100 || g_settings.dynamic_hud ||
@@ -179,7 +185,7 @@ uint64_t ui_layout_begin(Cpu *c) {
     uint64_t screens = *(uint64_t *)(uintptr_t)(manager + 0x30), screen = c->x[0];
     if (count <= 0x4c || count > 256 || !ui_range(screens, count * 8)) return 0;
     const uint64_t *slots = (const uint64_t *)(uintptr_t)screens;
-    unsigned kind = screen == slots[0x25] || screen == slots[0x2] || screen == slots[0x1c] ? UI_LAYOUT_HUD : screen == slots[0xc] ? UI_LAYOUT_CONTEXT :
+    unsigned kind = screen == slots[0x25] || screen == slots[0x2] || screen == slots[0x3] || screen == slots[0x1c] ? UI_LAYOUT_HUD : screen == slots[0xc] ? UI_LAYOUT_CONTEXT :
                     screen == slots[0x6] || screen == slots[0xb] || screen == slots[0x11] || screen == slots[0x27] ||
                     screen == slots[0x2d] || screen == slots[0x4a] || screen == slots[0x4c] ? UI_LAYOUT_DIALOGUE : UI_LAYOUT_NONE;
     // AppMap renders the minimap in play and the full map in pause. Keep their policies separate.
@@ -195,7 +201,7 @@ uint64_t ui_layout_begin(Cpu *c) {
     // The native draw returns here before the render context is required to be initialized.
     if (!state[0x100] || state[0x102] || !state[0xfe] || state[0xff] == 2) return 0;
     if (!scope_needed) {  // (Hide HUD elements alone: the layout's kind for its panes, no scope of its own)
-        layout_kind = kind; layout_screen = screen; layout_is_minimap = is_minimap;
+        layout_kind = kind; layout_screen = screen; layout_is_minimap = is_minimap; layout_bubbles = false;
         return 0;
     }
     uint64_t context = c->x[1];
@@ -206,10 +212,15 @@ uint64_t ui_layout_begin(Cpu *c) {
     commands = *(uint64_t *)(uintptr_t)(commands + 0xb8);
     if (!ui_range(commands, 8)) return 0;
     unsigned scope = kind;
-    if (kind == UI_LAYOUT_HUD && g_settings.wide_view && screen_is_named(screen, "MainScreen3D_00"))
-        scope |= HUD_WORLD_3D;
+    // MainScreen3D_00 and Message3D_00 (slot 3: what people say over their heads, "Hoah...") sit on the world, where the
+    // game projects them. Message3D_00 had no layout kind, so HUD at edges moved each bubble by the zone it was in and
+    // Wide view pulled it toward the middle: on a wider window it slid away from its speaker as the camera turned (#1479).
+    if (kind == UI_LAYOUT_HUD && (screen == slots[0x3] || screen_is_named(screen, "MainScreen3D_00")))
+        scope |= HUD_MARKERS | (g_settings.wide_view ? HUD_WORLD_3D : 0);
+    if (scope & HUD_MARKERS && screen == slots[0x3]) scope |= HUD_BUBBLES;
     if (!nvn_ui_scope(commands, scope)) return 0;
     layout_kind = kind; layout_screen = screen; layout_is_minimap = is_minimap;
+    layout_bubbles = (scope & HUD_MARKERS) != 0;
     return commands;
 #endif
 }
@@ -222,11 +233,11 @@ void ui_layout_end(Cpu *c, uint64_t commands) {
 void rt_ui_layout_draw(Cpu *c, void (*native)(Cpu *)) {
     unsigned outer = layout_kind;
     uint64_t outer_screen = layout_screen;
-    bool outer_minimap = layout_is_minimap;
+    bool outer_minimap = layout_is_minimap, outer_bubbles = layout_bubbles;
     uint64_t commands = ui_layout_begin(c);
     if (!hud_screen_hidden()) native(c);
     ui_layout_end(c, commands);
-    layout_kind = outer; layout_screen = outer_screen; layout_is_minimap = outer_minimap;
+    layout_kind = outer; layout_screen = outer_screen; layout_is_minimap = outer_minimap; layout_bubbles = outer_bubbles;
 }
 
 // The layout draw thunk is also the quick replacement's (runtime/quick_replace.c rt_quick_replace_ui_draw, the same
