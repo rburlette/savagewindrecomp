@@ -113,6 +113,19 @@ static void vr_dlss_eye_run(void *arg) {
         slot->quality = job->quality;
         slot->color_format = cf;
         slot->output_format = of;
+        VkMemoryBarrier2 mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        };
+        VkDependencyInfo di = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &mb,
+        };
+        vkCmdPipelineBarrier2(job->cb, &di);
         p_setf(slot->params, "Sharpness", 0.0f);
         p_setu(slot->params, "DLSS.Render.Subrect.Dimensions.Width", cw);
         p_setu(slot->params, "DLSS.Render.Subrect.Dimensions.Height", ch);
