@@ -10,6 +10,7 @@
 #include "../runtime/hle/input.c"
 uint64_t quick_drop_action_filter_buttons(uint64_t b) { return b; }
 #include "test_pointer_disabled.h"
+#include "test_pc_vr_rt_log.h"
 int bind_pad_family(int type, int vendor, int product, const char *name, bool first) {
     (void)type; (void)vendor; (void)product; (void)name; (void)first;
     return 0;
@@ -75,6 +76,8 @@ uint64_t act_poll(bool live, uint64_t buttons, int crouch_mode, int scope_mode) 
 }
 bool act_cycle_live(void) { return false; }
 bool act_sprint_custom(void) { return false; }
+void act_jump_swap(bool on) { (void)on; }
+bool bench_active(void) { return false; }
 void motion_script(float p, float r, float ps, float ys) { (void)p; (void)r; (void)ps; (void)ys; unexpected_helper(); }
 bool control_enabled(void) { return false; }
 bool control_fly_toggle(void) { unexpected_helper(); }

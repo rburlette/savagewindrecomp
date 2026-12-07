@@ -10,6 +10,7 @@
 // the submission numbers, the present count, the game's depth mode): the fixture plays the GPU by advancing the
 // completed submission, and the scene by the depths in the readback buffer. No GPU, OpenXR runtime or game is
 // involved.
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/nvn/vulkan/vr_aim.c"
 
 #include <stdio.h>

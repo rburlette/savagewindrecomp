@@ -2,6 +2,7 @@
 // game's view block that carries the eye midpoint (vr_field_cloud_view.h): the view is looked up in the game's memory,
 // only an eye's draw uploads a copy, and only row 16 of that copy differs from the game's block.
 #include <assert.h>
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/nvn/vulkan/vk.h"
 #include "../runtime/nvn/vulkan/vr_field_cloud_shader.h"
 

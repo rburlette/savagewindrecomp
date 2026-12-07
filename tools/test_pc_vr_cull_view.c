@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/hle/pc_vr_cull_view.c"
 #include "test_pc_vr_settings.h"
 

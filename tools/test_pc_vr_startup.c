@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "test_game_sites_182.h"
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/rt.h"
 #include "../runtime/gamelib.h"
 #include "../runtime/hle/labo_guest_memory.h"

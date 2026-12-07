@@ -10,6 +10,7 @@
 //
 // The stubs below stand for what the module calls (the stereo frame lookup and the XR owner's mask areas). No
 // GPU, OpenXR runtime or game is involved.
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/nvn/vulkan/vr_lens_mask.c"
 
 #include <stdio.h>

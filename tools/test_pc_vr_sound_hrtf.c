@@ -12,6 +12,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#include "test_pc_vr_rt_log.h"
 
 #include "../runtime/hle/pc_vr_sound_hrtf.c"
 #include "../runtime/hle/labo_guest_memory.c"

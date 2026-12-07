@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "test_game_sites_182.h"
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/hle/pc_vr_camera_update.c"
 #include "../runtime/pc_vr_main.h"
 

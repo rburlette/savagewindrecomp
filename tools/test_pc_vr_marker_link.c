@@ -7,6 +7,7 @@
 // table cleared when a world screen comes with a new object, the totals' cadence and counts, the reset, a full table
 // and the report numbers' wrap. The guest memory is a block allocated at the guest heap's address; no game, GPU or
 // headset is involved. --log keeps the runtime's log lines.
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/pc_vr_hud.c"
 #include "test_pc_vr_settings.h"  // (the play configuration's defaults: no pane or screen log)
 

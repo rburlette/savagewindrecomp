@@ -4,6 +4,7 @@
 #include <stdio.h>
 static void test_xr_terminate_status(int status);
 #define XR_RUNTIME_TERMINATE_STATUS test_xr_terminate_status
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/xr/xr_runtime.c"
 #if defined(__has_include) && __has_include("../runtime/pc_vr_guards.c")
 #include "../runtime/pc_vr_guards.c"  // (the refusal counts the owner keeps)

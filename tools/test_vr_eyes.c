@@ -18,6 +18,7 @@
 #include <stddef.h>
 
 // (before the interception below: pc_vr_config.c and pc_vr_stereo.h use atomic_store_explicit too)
+#include "test_pc_vr_rt_log.h"
 #include "test_pc_vr_settings.h"  // (the eye images' row order, SAVAGEWIND_PC_VR_EYE_IMAGES_FLIP: the default)
 #include "../runtime/hle/pc_vr_stereo.h"
 

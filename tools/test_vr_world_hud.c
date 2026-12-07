@@ -12,6 +12,7 @@
 // arrow count, linked or at the aim, projected together as one card. The hub (exec.c's part) is transcribed below with
 // the executor's state as this file's. No renderer, GPU, game or headset is involved.
 #include "../runtime/nvn/vulkan/vr_world_hud.h"
+#include "test_pc_vr_rt_log.h"
 #include "test_pc_vr_settings.h"
 
 #include <math.h>

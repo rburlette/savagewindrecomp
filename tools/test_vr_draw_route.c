@@ -5,6 +5,7 @@
 // pure route, that a screen's kind it does not read makes no difference. exec.c's hub is transcribed below with the
 // executor's state as this file's. No renderer, GPU, game or headset is involved.
 #include "../runtime/nvn/vulkan/vr_draw_route.h"
+#include "test_pc_vr_rt_log.h"
 #include "test_pc_vr_settings.h"
 
 #include <stdbool.h>

@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "test_game_sites_182.h"
+#include "test_pc_vr_rt_log.h"
 #include "../runtime/hle/labo_guest_memory.c"
 #include "../runtime/pc_vr.c"
 #include "../runtime/nvn/output_scale.c"
@@ -21,6 +22,7 @@ bool framepace_in_event(void) { return false; }
 bool framepace_title_ui(void) { return false; }
 bool framepace_menu_ui(void) { return false; }
 bool framepace_loading_ui(void) { return false; }
+bool framepace_loading_black(void) { return false; }
 bool framepace_map_ui(void) { return false; }
 uint64_t framepace_shown_frame(void) { return 0; }
 bool fsr3_available(void) { return false; }
