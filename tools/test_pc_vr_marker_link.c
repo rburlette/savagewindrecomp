@@ -578,6 +578,39 @@ int main(int argc, char **argv) {
             memcpy(row1_out, &cpu.v[1], sizeof row1_out);
             CHECK(fabsf(row0_out[0] - row0_init[0]) < 1e-6f && fabsf(row1_out[1] - row1_init[1]) < 1e-6f);
 
+            // FrameBufferUse / CaptureUse / DynamicCaptureUse target panes (PauseMenuBG_00/P_Capture_00,
+            // PauseMenu_00/P_CaptureMask_00, dialog boxes) sample screen/capture buffers already in Labo's (s, 0.5*s)
+            // space -> no compensation; an ordinary child pane under a FrameBufferUse parent is still compensated.
+            const uint64_t screen_use_vtables[] = {
+                g_site.pcvr_pane_fb_window_vtable,
+                g_site.pcvr_pane_fb_picture_vtable,
+                g_site.pcvr_pane_cap_use_picture_vtable,
+                g_site.pcvr_pane_dyncap_use_picture_vtable,
+                g_site.pcvr_pane_cap_use_window_vtable,
+                g_site.pcvr_pane_dyncap_use_window_vtable,
+            };
+            put_pointer(child_pane + PANE_PARENT, root_pane);
+            for (unsigned i = 0; i < sizeof screen_use_vtables / sizeof screen_use_vtables[0]; ++i) {
+                put_pointer(child_pane, screen_use_vtables[i]);
+                memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+                memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+                rt_ui_proj_texgen(&cpu);
+                memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+                memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+                CHECK(memcmp(row0_out, row0_init, sizeof row0_init) == 0 &&
+                      memcmp(row1_out, row1_init, sizeof row1_init) == 0);
+            }
+            put_pointer(child_pane, 0);
+            put_pointer(cap_pane, g_site.pcvr_pane_fb_window_vtable);
+            put_pointer(child_pane + PANE_PARENT, cap_pane);
+            memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+            memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+            rt_ui_proj_texgen(&cpu);
+            memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+            memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+            CHECK(fabsf(row0_out[0] - 0.03125f / sx) < 1e-6f);
+            CHECK(fabsf(row1_out[1] - -0.03125f / sy) < 1e-6f);
+
             // Non-stereo 1:1 RootPane -> no compensation.
             put_pointer(child_pane + PANE_PARENT, root_pane);
             const float zero = 0.0f;
@@ -591,6 +624,37 @@ int main(int argc, char **argv) {
             memcpy(row0_out, &cpu.v[2], sizeof row0_out);
             memcpy(row1_out, &cpu.v[1], sizeof row1_out);
             CHECK(fabsf(row0_out[0] - row0_init[0]) < 1e-6f && fabsf(row1_out[1] - row1_init[1]) < 1e-6f);
+
+            // Unmapped or short-mapped RootPane (mapped only to 0x60 or 0x80 before heap end) must return
+            // safely without reading m_GlbMtx (+0x70..+0x87) or touching texgen rows; exact 0x90 succeeds.
+            const uint64_t heap_end = HEAP_BASE + FIXTURE_HEAP_BYTES;
+            const uint64_t short_roots[] = {heap_end, heap_end - 0x60, heap_end - 0x80};
+            for (unsigned i = 0; i < sizeof short_roots / sizeof short_roots[0]; ++i) {
+                put_pointer(layout + 0x18, short_roots[i]);
+                put_pointer(child_pane + PANE_PARENT, short_roots[i]);
+                memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+                memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+                rt_ui_proj_texgen(&cpu);
+                memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+                memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+                CHECK(memcmp(row0_out, row0_init, sizeof row0_init) == 0 &&
+                      memcmp(row1_out, row1_init, sizeof row1_init) == 0);
+            }
+            const uint64_t exact_root = heap_end - 0x90;
+            memset((void *)(uintptr_t)exact_root, 0, 0x90);
+            memcpy((void *)(uintptr_t)(exact_root + 0x48), &sx, sizeof sx);
+            memcpy((void *)(uintptr_t)(exact_root + 0x4c), &sy, sizeof sy);
+            memcpy((void *)(uintptr_t)(exact_root + 0x70), &sx, sizeof sx);
+            memcpy((void *)(uintptr_t)(exact_root + 0x84), &sy, sizeof sy);
+            put_pointer(layout + 0x18, exact_root);
+            put_pointer(child_pane + PANE_PARENT, exact_root);
+            memcpy(&cpu.v[2], row0_init, sizeof row0_init);
+            memcpy(&cpu.v[1], row1_init, sizeof row1_init);
+            rt_ui_proj_texgen(&cpu);
+            memcpy(row0_out, &cpu.v[2], sizeof row0_out);
+            memcpy(row1_out, &cpu.v[1], sizeof row1_out);
+            CHECK(fabsf(row0_out[0] - 0.03125f / sx) < 1e-6f);
+            CHECK(fabsf(row1_out[1] - -0.03125f / sy) < 1e-6f);
         }
 
         // 5f. rt_pc_vr_keep_paused_world keeps live 6DoF only for quick menus (mode 3); PauseMenu (1), Map/Slate (2),

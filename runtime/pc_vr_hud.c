@@ -253,6 +253,7 @@ static _Thread_local uint32_t capture_epoch_next;
 // (the marker links, at the end of this file: a world screen's new object clears the bindings)
 static void marker_link_screen_seen(uint32_t id, uint64_t screen);
 static bool pane_vtables_ready(void);
+static bool pane_vtable_uses_screen_or_capture(uint64_t vtable);
 static bool pane_is_screen_capture(uint64_t pane);
 
 uint32_t rt_screen_draw_begin(uint64_t screen, uint32_t id) {
@@ -344,8 +345,9 @@ bool pc_vr_screen_keeps_capture(uint32_t tag) {
 // file). The pane's children (a health bar's frame and fill, the Z-target cursor's arrow, a balloon's background) are
 // drawn inside it, each under its own pane while it draws. So the pane being drawn, or one of its parents, is the one
 // the game bound.
-#define PANE_PARENT 0x18  // guest pointer to the parent pane (NULL at the root)
-#define PANE_SIZE 0x60    // the pane bytes that must be mapped to read it
+#define PANE_PARENT 0x18      // guest pointer to the parent pane (NULL at the root)
+#define PANE_SIZE 0x60        // the pane bytes that must be mapped to read it
+#define PANE_GLB_MTX_END 0x90 // end of the upper 2 rows of nn::ui2d::Pane::m_GlbMtx (+0x70..+0x8f)
 
 // The pane the game is drawing on this thread (tools/patches.py _pane_draw), 0 outside a pane's draw.
 static _Thread_local uint64_t pane_drawing;
@@ -429,7 +431,7 @@ void rt_ui_proj_texgen(Cpu *cpu) {
     if (!mapped(layout, 0x20)) return;
     uint64_t root_pane = 0;
     memcpy(&root_pane, (const void *)(uintptr_t)(layout + 0x18), sizeof root_pane);
-    if (!mapped(root_pane, PANE_SIZE)) return;
+    if (!mapped(root_pane, PANE_GLB_MTX_END)) return;
 
     float root_scale_x = 0.0f, root_scale_y = 0.0f;
     float matrix_xx = 0.0f, matrix_xy = 0.0f, matrix_yx = 0.0f, matrix_yy = 0.0f;
@@ -454,7 +456,10 @@ void rt_ui_proj_texgen(Cpu *cpu) {
 
     // Only compensate panes whose model-view inherits RootPane's Labo matrix: CaptureOn / DynamicCaptureOn subtrees
     // (such as Pa_Ganbari_00's stamina ring captures) render into local offscreen textures without RootPane's scale,
-    // and Flag_UserMatrix (pane + 0x58 bit 6) skips parent matrix multiplication in Pane::CalculateMtx.
+    // Flag_UserMatrix (pane + 0x58 bit 6) skips parent matrix multiplication in Pane::CalculateMtx, and FrameBufferUse /
+    // CaptureUse / DynamicCaptureUse panes (PauseMenuBG_00/P_Capture_00, PauseMenu_00/P_CaptureMask_00, etc.) sample
+    // the live framebuffer or CapturePaneWork (1.9.0 0x7000f5a028) textures that already live in Labo's (s, 0.5*s)
+    // screen space and align 1:1 without compensation.
     if (!pane_vtables_ready() || pane_matrix < 0x70) return;
     bool inherits_root = false;
     uint64_t current = pane_matrix - 0x70;
@@ -470,6 +475,7 @@ void rt_ui_proj_texgen(Cpu *cpu) {
         uint64_t vtable = 0;
         memcpy(&vtable, (const void *)(uintptr_t)current, sizeof vtable);
         if (vtable == g_site.pcvr_pane_capture_vtable || vtable == g_site.pcvr_pane_dyncap_vtable) return;
+        if (step == 0 && pane_vtable_uses_screen_or_capture(vtable)) return;
         current = pane_parent(current);
     }
     if (!inherits_root) return;
@@ -587,6 +593,15 @@ static bool pane_vtables_ready(void) {
            g_site.pcvr_pane_capture_vtable && g_site.pcvr_pane_dyncap_vtable &&
            g_site.pcvr_pane_cap_use_picture_vtable && g_site.pcvr_pane_dyncap_use_picture_vtable &&
            g_site.pcvr_pane_cap_use_window_vtable && g_site.pcvr_pane_dyncap_use_window_vtable;
+}
+
+static bool pane_vtable_uses_screen_or_capture(uint64_t vtable) {
+    return vtable == g_site.pcvr_pane_fb_window_vtable ||
+           vtable == g_site.pcvr_pane_fb_picture_vtable ||
+           vtable == g_site.pcvr_pane_cap_use_picture_vtable ||
+           vtable == g_site.pcvr_pane_dyncap_use_picture_vtable ||
+           vtable == g_site.pcvr_pane_cap_use_window_vtable ||
+           vtable == g_site.pcvr_pane_dyncap_use_window_vtable;
 }
 
 static uint64_t pane_capture_clear_offset(uint64_t vtable) {
