@@ -109,6 +109,8 @@ static uint64_t prof_index_direct, prof_index_copy, prof_vertex_direct, prof_ver
 static uint64_t prof_feedback_resolve, prof_scene_post, prof_snapshots, prof_gw_check, prof_begin_pass;
 static uint64_t prof_heap_range_checks, prof_heap_range_cached, prof_heap_range_check_ns;
 static VkQueryPool prof_qp;
+static uint64_t vr_drs_gpu_ns;
+bool vr_drs_enabled(void);
 static uint64_t cum_exec, cum_wait, cum_draws, cum_submits;  // (profiling) never reset: hitch log
 static uint64_t cum_xwait;  // (profiling) the part of cum_wait spent inside backend_execute
 static __thread bool in_execute;  // (this thread is in backend_execute)
@@ -288,10 +290,13 @@ static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
         vk_wait_seq(s->seq);
-        if (s->ts) {  // (profiling) GPU time of that submission
+        if (s->ts) {  // (profiling / PC VR DRS) GPU time of that submission
             uint64_t t[2];
-            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
-                prof_gpu += (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+            if (vkGetQueryPoolResults(g_vk.dev, prof_qp, (uint32_t)cur_sub * 2, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0]) {
+                const uint64_t ns = (uint64_t)((double)(t[1] - t[0]) * g_vk.props.limits.timestampPeriod);
+                if (prof) prof_gpu += ns;
+                vr_drs_gpu_ns += ns;
+            }
             s->ts = false;
         }
         gp_collect(false);  // (the profiler: that submission's GPU time, and any older)
@@ -316,7 +321,7 @@ VkCommandBuffer vk_cmd(void) {
         begin_cb(&s->main, &s->main_begun);
         dyn_epoch++;
         gp_mark(s->main, "(submission start; includes GPU idle before it)");
-        if (prof && prof_qp) {
+        if ((prof || vr_drs_enabled()) && prof_qp) {
             rec_CmdResetQueryPool(s->main, prof_qp, (uint32_t)cur_sub * 2, 2);
             rec_CmdWriteTimestamp2(s->main, VK_PIPELINE_STAGE_2_NONE, prof_qp, (uint32_t)cur_sub * 2);
             s->ts = true;
@@ -1587,8 +1592,8 @@ void vk_exec_init(void) {
     profd = prof && atoi(getenv("SAVAGEWIND_VK_PROF")) != 2;
     prof_gpu_finish_hook(gp_finish_capture);
     no_dyn_cache = getenv("SAVAGEWIND_VK_NO_DYN_CACHE") != NULL;
-    if (prof) {
-        prof_up_ns = 0;
+    if (prof) prof_up_ns = 0;
+    if (prof || vr_drs_enabled()) {
         VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = SUBS * 2};
         if (vkCreateQueryPool(g_vk.dev, &qi, NULL, &prof_qp) != VK_SUCCESS) prof_qp = VK_NULL_HANDLE;
     }

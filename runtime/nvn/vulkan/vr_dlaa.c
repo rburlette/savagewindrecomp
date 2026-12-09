@@ -8,6 +8,7 @@
 #include "vk.h"
 #include "dlss.h"
 #include "vr_dlss_eye.h"
+#include "vr_drs.h"
 #include "vr_sgsr2.h"
 #include "record.h"
 #include "vr_dlaa.h"
@@ -81,7 +82,8 @@ bool vr_dlaa_object_vectors(void) { return atomic_load(&vr_dlaa_shown) > VR_DLAA
 static double vr_dlss_ratio(void) { return pc_vr_config()->settings.dlss_ratio; }
 
 double vr_dlaa_render_ratio(void) {
-    return (vr_dlaa_mode == VR_DLAA_MODE_DLSS || vr_dlaa_mode == VR_DLAA_MODE_SGSR2) ? vr_dlss_ratio() : 1;
+    if (vr_dlaa_mode == VR_DLAA_MODE_SGSR2) return vr_drs_active_ratio(vr_dlss_ratio());
+    return vr_dlaa_mode == VR_DLAA_MODE_DLSS ? vr_dlss_ratio() : 1;
 }
 
 float vr_dlaa_mip_bias(void) { return vr_dlaa_bias; }
@@ -126,6 +128,7 @@ static unsigned vr_dlaa_quality(double ratio) {
 void vr_dlaa_reset(void) {
     vr_dlaa.eyes[0].valid = vr_dlaa.eyes[1].valid = false;
     vr_sgsr2_reset();
+    vr_drs_reset();
 }
 
 // One of the module's images at this size and format, made again when either changes (exec.c post_image_ex's way):

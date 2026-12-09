@@ -148,6 +148,7 @@ static void test_defaults(void) {
     CHECK(config.settings.antialiasing == PC_VR_ANTIALIASING_DLSS);
     CHECK(config.settings.dlss_ratio == 1.5);
     CHECK(config.settings.vrs == PC_VR_VRS_HIGH);
+    CHECK(!config.settings.drs);
     CHECK(config.display_rate_tracking && config.target_refresh);
     CHECK(!config.diagnostics.perf && !config.diagnostics.shot_count);
     CHECK(!config.diagnostics.bench_head_requested && !config.diagnostics.log_panes && !config.diagnostics.log_screens);
@@ -181,7 +182,7 @@ static void test_ini_lines(void) {
     const char *expected = "vr = 1\nvr_resolution_scale = 1\nvr_game_units_per_meter = 14.53\nvr_menu_distance = 30\n"
         "vr_hud_depth = 0.9\nvr_model_distance = 0.8\nvr_headset_pace = 2\nvr_pace_offset_ms = -2.5\n"
         "vr_pose_wait_ms = 7.5\nvr_desktop_picture = 0\nvr_antialiasing = dlss\nvr_dlss_ratio = 1.5\n"
-        "vr_vrs = high\nvr_sound_hrtf = 1\n";
+        "vr_vrs = high\nvr_sound_hrtf = 1\nvr_drs = 0\n";
     CHECK(!strcmp(written, expected));
     // (each line back through the settings file's own reading: the parse of every default is the play configuration)
     const char *lines[2 * PC_VR_SETTING_COUNT + 1];
@@ -209,6 +210,7 @@ static void test_ini_lines(void) {
     CHECK(pc_vr_setting_valid("vr_vrs", "off") && pc_vr_setting_valid("vr_vrs", "medium") &&
           pc_vr_setting_valid("vr_vrs", "ultra") && !pc_vr_setting_valid("vr_vrs", "extreme"));
     CHECK(pc_vr_setting_valid("vr_sound_hrtf", "0") && !pc_vr_setting_valid("vr_sound_hrtf", "yes"));
+    CHECK(pc_vr_setting_valid("vr_drs", "1") && pc_vr_setting_valid("vr_drs", "0") && !pc_vr_setting_valid("vr_drs", "yes"));
     CHECK(pc_vr_setting_valid("vr_headset_pace", "2") && !pc_vr_setting_valid("vr_headset_pace", "2.5"));
     atomic_store(&pc_vr_eye_scale_warned, false);
     CHECK(!pc_vr_setting_valid("vr_eye_scale", "2.5") && atomic_load(&pc_vr_eye_scale_warned));
@@ -325,6 +327,11 @@ static void test_settings(void) {
     CHECK(with_setting("vr_sound_hrtf", "1").settings.sound_hrtf);
     CHECK(!with_setting("vr_sound_hrtf", "0").settings.sound_hrtf);
     CHECK(!with_setting("vr_sound_hrtf", "yes").settings.sound_hrtf);
+    // vr_drs: a switch, off by default (opt-in)
+    CHECK(!with_setting("vr_desktop_picture", "0").settings.drs);
+    CHECK(with_setting("vr_drs", "1").settings.drs);
+    CHECK(!with_setting("vr_drs", "0").settings.drs);
+    CHECK(!with_setting("vr_drs", "yes").settings.drs);
     // (parsed without PC VR as well, for savagewind.ini; the renderer scales the eye targets only in PC VR)
     PcVrConfig desktop;
     test_pc_vr_parse((const char *const[]){"vr_resolution_scale", "1.5", NULL}, &desktop);
@@ -395,7 +402,7 @@ static void test_describe(void) {
     char text[1024];
     const char *play = "vr_resolution_scale=1 vr_game_units_per_meter=14.53 vr_menu_distance=0.77 vr_hud_depth=0.9 "
         "vr_model_distance=0.8 vr_headset_pace=2 vr_pace_offset_ms=-2.5 vr_pose_wait_ms=7.5 vr_desktop_picture=0 "
-        "vr_antialiasing=dlss vr_dlss_ratio=1.5 vr_vrs=high vr_sound_hrtf=1; head pose every display frame, "
+        "vr_antialiasing=dlss vr_dlss_ratio=1.5 vr_vrs=high vr_sound_hrtf=1 vr_drs=0; head pose every display frame, "
         "alternate refreshes targeted; diagnostics: none; ignored: none";
     CHECK(pc_vr_config_describe(&config, text, sizeof text) == strlen(play) && !strcmp(text, play));
     printf("[pc-vr] configuration: %s\n", text);

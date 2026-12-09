@@ -8,7 +8,7 @@
 const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT] = {
     "vr", "vr_resolution_scale", "vr_game_units_per_meter", "vr_menu_distance", "vr_hud_depth", "vr_model_distance",
     "vr_headset_pace", "vr_pace_offset_ms", "vr_pose_wait_ms", "vr_desktop_picture", "vr_antialiasing",
-    "vr_dlss_ratio", "vr_vrs", "vr_sound_hrtf",
+    "vr_dlss_ratio", "vr_vrs", "vr_sound_hrtf", "vr_drs",
 };
 const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT] = {"off", "dlaa", "dlss", "sgsr2"};
 const char *const pc_vr_vrs_names[PC_VR_VRS_COUNT] = {"off", "low", "medium", "high", "ultra"};
@@ -29,6 +29,7 @@ static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_DLSS_RATIO] = PC_VR_DLSS_RATIO_DEFAULT,
     [PC_VR_SETTING_VRS] = PC_VR_VRS_DEFAULT,
     [PC_VR_SETTING_SOUND_HRTF] = 1,
+    [PC_VR_SETTING_DRS] = 0,
 };
 
 // The values read, a slot per key; written by settings_load before the process's configuration is read

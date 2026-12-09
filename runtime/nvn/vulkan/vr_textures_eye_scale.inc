@@ -55,12 +55,15 @@ static bool eye_scale_from_size(void) {
     if (scale_x == vr_eye_rs[0] && scale_y == vr_eye_rs[1]) return true;
     vr_eye_rs[0] = scale_x;
     vr_eye_rs[1] = scale_y;
-    const double scale = pc_vr_config()->settings.resolution_scale;
-    LOG("[pc-vr-eye-size] exact eye output %ux%u (runtime recommended x %.4g); final halves match, poses/FOV "
-        "unchanged\n", width, height, scale);
-    if (ratio > 1)
-        LOG("[pc-vr-eye-size] eyes rendered %.4g times smaller (%ux%u), DLSS bringing them up to %ux%u\n", ratio,
-            render_width, render_height, width, height);
+    static unsigned eye_scale_logs;
+    if (eye_scale_logs++ < 4u) {
+        const double scale = pc_vr_config()->settings.resolution_scale;
+        LOG("[pc-vr-eye-size] exact eye output %ux%u (runtime recommended x %.4g); final halves match, poses/FOV "
+            "unchanged\n", width, height, scale);
+        if (ratio > 1)
+            LOG("[pc-vr-eye-size] eyes rendered %.4g times smaller (%ux%u), upscaled to %ux%u\n", ratio,
+                render_width, render_height, width, height);
+    }
     return true;
 }
 

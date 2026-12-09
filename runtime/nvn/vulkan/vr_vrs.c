@@ -13,7 +13,7 @@
 
 #ifdef VK_KHR_fragment_shading_rate
 
-#define VR_VRS_CACHE_SLOTS 4
+#define VR_VRS_CACHE_SLOTS 8
 
 typedef struct {
     uint32_t target_w, target_h;

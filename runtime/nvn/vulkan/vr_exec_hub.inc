@@ -1097,9 +1097,15 @@ static VrDrawRoute vr_route_hud_draw(Prog *program) {
 // Anything else (an incomplete, unbound, or misplaced scene, or no pose for a menu) is not offered, and the slot is released.
 // The producer's part is vr_eyes.c's (vr_eyes_present); around it this file resets its own per-frame VR state. None
 // of this file's resets touches the producer's state or submits, so they may come before the producer's call.
+#include "vr_drs.h"
 void vk_vr_present(uint64_t game_present_id) {
     pc_vr_screens_log();
     vr_dlaa_present();
+    {
+        const uint64_t drs_gpu_ns = vr_drs_gpu_ns;
+        vr_drs_gpu_ns = 0;
+        vr_drs_on_present(drs_gpu_ns, cum_draws);
+    }
     vr_fade_hud_pending = vr_fade_hud_pass = false;
     vr_hud_mask_apply_pending = false;
     vr_hud_backdrop_epoch = 0;
@@ -1448,6 +1454,7 @@ static void vr_exec_reset(void) {
     vr_aim_game_reset();
     vr_aim_last_used_frame = 0;
     vr_dlaa_reset();
+    vr_drs_gpu_ns = 0;
     vr_eye_motion_reset();
     vr_lens_mask_reset();
     vr_vrs_reset();

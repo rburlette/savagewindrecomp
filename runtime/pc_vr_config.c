@@ -113,6 +113,7 @@ void pc_vr_config_parse(PcVrConfigLookup lookup, const void *context, PcVrConfig
         else out->settings_ignored |= 1u << PC_VR_SETTING_VRS;
     }
     out->settings.sound_hrtf = switch_setting(lookup, context, PC_VR_SETTING_SOUND_HRTF, true);
+    out->settings.drs = switch_setting(lookup, context, PC_VR_SETTING_DRS, false);
 
     out->display_rate_tracking = out->settings.headset_pace ||
                                  exactly_one(lookup(context, "SAVAGEWIND_PC_VR_DISPLAY_RATE_TRACKING"));
@@ -149,7 +150,8 @@ bool pc_vr_setting_valid(const char *key, const char *value) {
         pc_vr_warn_removed_setting(key);
         return strncmp(key, "vr_", 3) != 0;  // reject unknown vr_* keys; non-PC-VR keys pass through
     }
-    if (index == PC_VR_SETTING_VR || index == PC_VR_SETTING_DESKTOP_PICTURE || index == PC_VR_SETTING_SOUND_HRTF)
+    if (index == PC_VR_SETTING_VR || index == PC_VR_SETTING_DESKTOP_PICTURE || index == PC_VR_SETTING_SOUND_HRTF ||
+        index == PC_VR_SETTING_DRS)
         return !strcmp(value, "0") || !strcmp(value, "1");
     PcVrConfig parsed;
     const SingleSetting single = {key, value};
@@ -202,6 +204,7 @@ static void setting_value(const PcVrConfig *config, unsigned setting, char *text
     case PC_VR_SETTING_DLSS_RATIO: snprintf(text, size, "%.9g", config->settings.dlss_ratio); break;
     case PC_VR_SETTING_VRS: snprintf(text, size, "%s", pc_vr_vrs_names[config->settings.vrs]); break;
     case PC_VR_SETTING_SOUND_HRTF: snprintf(text, size, "%d", config->settings.sound_hrtf); break;
+    case PC_VR_SETTING_DRS: snprintf(text, size, "%d", config->settings.drs); break;
     default: snprintf(text, size, "?"); break;
     }
 }
