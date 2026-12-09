@@ -51,17 +51,18 @@ extern "C" {
 #define PC_VR_DLSS_RATIO_MAX 3.0
 #define PC_VR_SHOT_PRESENTS 8
 
-// vr_antialiasing: off (the eye images as the game makes them, its FXAA), or NVIDIA's DLAA or DLSS on each eye as the
-// mode a run starts in (runtime/nvn/vulkan/vr_dlaa.h; the '9' key cycles none, DLAA and DLSS)
+// vr_antialiasing: off (the eye images as the game makes them, its FXAA), NVIDIA's DLAA or DLSS, or portable
+// compute SGSR 2 on each eye (runtime/nvn/vulkan/vr_dlaa.h, vr_sgsr2.h).
 typedef enum {
-    PC_VR_ANTIALIASING_OFF, PC_VR_ANTIALIASING_DLAA, PC_VR_ANTIALIASING_DLSS, PC_VR_ANTIALIASING_COUNT
+    PC_VR_ANTIALIASING_OFF, PC_VR_ANTIALIASING_DLAA, PC_VR_ANTIALIASING_DLSS, PC_VR_ANTIALIASING_SGSR2,
+    PC_VR_ANTIALIASING_COUNT
 } PcVrAntialiasing;
 #define PC_VR_ANTIALIASING_DEFAULT PC_VR_ANTIALIASING_DLSS
 
 // vr_vrs: fixed foveated radial Variable Rate Shading (VK_KHR_fragment_shading_rate) on full-res eye scene passes,
-// centred on each eye's optical axis (runtime/nvn/vulkan/vr_vrs.h, D151: high by default).
+// centred on each eye's optical axis (runtime/nvn/vulkan/vr_vrs.h, D151: high by default; ultra adds 4x4 outer ring).
 typedef enum {
-    PC_VR_VRS_OFF, PC_VR_VRS_LOW, PC_VR_VRS_MEDIUM, PC_VR_VRS_HIGH, PC_VR_VRS_COUNT
+    PC_VR_VRS_OFF, PC_VR_VRS_LOW, PC_VR_VRS_MEDIUM, PC_VR_VRS_HIGH, PC_VR_VRS_ULTRA, PC_VR_VRS_COUNT
 } PcVrVrs;
 #define PC_VR_VRS_DEFAULT PC_VR_VRS_HIGH
 
@@ -101,10 +102,10 @@ typedef struct {
                                          // its next present (runtime/pc_vr_pace.h); 0: no wait
         bool desktop_picture;     // vr_desktop_picture: the left eye drawn in the desktop window; 0: nothing is drawn
                                   // there, as while it is minimised, and the left eye is not copied for it
-        PcVrAntialiasing antialiasing;  // vr_antialiasing: off, dlaa or dlss
-        double dlss_ratio;        // vr_dlss_ratio, above 1 to 3: the DLSS mode's eyes rendered this many times smaller
-                                  // per axis
-        PcVrVrs vrs;              // vr_vrs: off, low, medium or high radial VRS on full-res eye scene passes
+        PcVrAntialiasing antialiasing;  // vr_antialiasing: off, dlaa, dlss or sgsr2
+        double dlss_ratio;        // vr_dlss_ratio, above 1 to 3: the DLSS/SGSR2 modes' eyes rendered this many times
+                                  // smaller per axis
+        PcVrVrs vrs;              // vr_vrs: off, low, medium, high or ultra radial VRS on full-res eye scene passes
         bool sound_hrtf;          // vr_sound_hrtf, on by default: each positional sound rendered binaurally at its
                                   // own position (runtime/hle/pc_vr_sound_hrtf.c; with audio_output = headphones_3d);
                                   // 0: the game's panning only

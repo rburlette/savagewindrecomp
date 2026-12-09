@@ -10,8 +10,8 @@ const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT] = {
     "vr_headset_pace", "vr_pace_offset_ms", "vr_pose_wait_ms", "vr_desktop_picture", "vr_antialiasing",
     "vr_dlss_ratio", "vr_vrs", "vr_sound_hrtf",
 };
-const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT] = {"off", "dlaa", "dlss"};
-const char *const pc_vr_vrs_names[PC_VR_VRS_COUNT] = {"off", "low", "medium", "high"};
+const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT] = {"off", "dlaa", "dlss", "sgsr2"};
+const char *const pc_vr_vrs_names[PC_VR_VRS_COUNT] = {"off", "low", "medium", "high", "ultra"};
 
 // Each key's default as written (enum keys: index into their names table)
 static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {

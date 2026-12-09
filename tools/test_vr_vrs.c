@@ -108,6 +108,19 @@ static void test_asymmetric_fov_and_mirror(void) {
     CHECK(stats_high.tiles_coarse > 0);
     CHECK(map_l[0] == VR_VRS_RATE_4X2 || map_l[0] == VR_VRS_RATE_2X4);
 
+    // Ultra preset tightens 1x1 further and uses 4x4 in extreme outer corners, falling back to 4x2/2x4 without 4x4 bit.
+    VrVrsStats stats_ultra, stats_ultra_no44;
+    vr_vrs_fill_map(map_l, tiles_w, tiles_h, target_w, target_h, texel, texel,
+                    fov_left, PC_VR_VRS_ULTRA, full_mask, &stats_ultra);
+    CHECK(stats_high.tiles_1x1 > stats_ultra.tiles_1x1);
+    CHECK(stats_ultra.tiles_coarse > stats_high.tiles_coarse);
+    CHECK(map_l[0] == VR_VRS_RATE_4X4);
+    const uint32_t no_4x4_mask = full_mask & ~vr_vrs_rate_bit(VR_VRS_RATE_4X4);
+    vr_vrs_fill_map(map_l, tiles_w, tiles_h, target_w, target_h, texel, texel,
+                    fov_left, PC_VR_VRS_ULTRA, no_4x4_mask, &stats_ultra_no44);
+    CHECK(map_l[0] == VR_VRS_RATE_4X2 || map_l[0] == VR_VRS_RATE_2X4);
+    CHECK(stats_ultra_no44.tiles_coarse == stats_ultra.tiles_coarse);
+
     // Fallback when device lacks 4x2/2x4 (only 1x1, 1x2, 2x1, 2x2 supported): outer corners fall back to 2x2.
     const uint32_t no_4x_mask = vr_vrs_rate_bit(VR_VRS_RATE_1X1) | vr_vrs_rate_bit(VR_VRS_RATE_1X2) |
                                 vr_vrs_rate_bit(VR_VRS_RATE_2X1) | vr_vrs_rate_bit(VR_VRS_RATE_2X2);

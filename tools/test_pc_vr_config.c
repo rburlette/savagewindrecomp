@@ -204,9 +204,10 @@ static void test_ini_lines(void) {
     CHECK(pc_vr_setting_valid("vr_resolution_scale", "1.2") && !pc_vr_setting_valid("vr_resolution_scale", "2.5") &&
           !pc_vr_setting_valid("vr_resolution_scale", "0.4"));
     CHECK(pc_vr_setting_valid("vr_menu_distance", "0.77") && !pc_vr_setting_valid("vr_menu_distance", "30"));
-    CHECK(pc_vr_setting_valid("vr_antialiasing", "dlss") && !pc_vr_setting_valid("vr_antialiasing", "fxaa"));
+    CHECK(pc_vr_setting_valid("vr_antialiasing", "dlss") && pc_vr_setting_valid("vr_antialiasing", "sgsr2") &&
+          !pc_vr_setting_valid("vr_antialiasing", "fxaa"));
     CHECK(pc_vr_setting_valid("vr_vrs", "off") && pc_vr_setting_valid("vr_vrs", "medium") &&
-          !pc_vr_setting_valid("vr_vrs", "ultra"));
+          pc_vr_setting_valid("vr_vrs", "ultra") && !pc_vr_setting_valid("vr_vrs", "extreme"));
     CHECK(pc_vr_setting_valid("vr_sound_hrtf", "0") && !pc_vr_setting_valid("vr_sound_hrtf", "yes"));
     CHECK(pc_vr_setting_valid("vr_headset_pace", "2") && !pc_vr_setting_valid("vr_headset_pace", "2.5"));
     atomic_store(&pc_vr_eye_scale_warned, false);
@@ -293,21 +294,23 @@ static void test_settings(void) {
         {"0.5", 1.5, true}, {"3.01", 1.5, true}, {"-2", 1.5, true}, {"abc", 1.5, true}, {"", 1.5, true},
         {"1.5x", 1.5, true}};
     check_numbers("vr_dlss_ratio", PC_VR_SETTING_DLSS_RATIO, CASES(ratios), ratio_of);
-    // vr_antialiasing: its three words, anything else ignored
+    // vr_antialiasing: its four words, anything else ignored
     const struct { const char *value; PcVrAntialiasing mode; bool ignored; } modes[] = {
         {"off", PC_VR_ANTIALIASING_OFF, false}, {"dlaa", PC_VR_ANTIALIASING_DLAA, false},
-        {"dlss", PC_VR_ANTIALIASING_DLSS, false}, {"DLSS", PC_VR_ANTIALIASING_DLSS, true},
-        {"none", PC_VR_ANTIALIASING_DLSS, true}, {"", PC_VR_ANTIALIASING_DLSS, true}};
+        {"dlss", PC_VR_ANTIALIASING_DLSS, false}, {"sgsr2", PC_VR_ANTIALIASING_SGSR2, false},
+        {"DLSS", PC_VR_ANTIALIASING_DLSS, true}, {"none", PC_VR_ANTIALIASING_DLSS, true},
+        {"", PC_VR_ANTIALIASING_DLSS, true}};
     for (unsigned i = 0; i < sizeof modes / sizeof modes[0]; ++i) {
         const PcVrConfig config = with_setting("vr_antialiasing", modes[i].value);
         CHECK(config.settings.antialiasing == modes[i].mode);
         CHECK(config.settings_ignored == (modes[i].ignored ? 1u << PC_VR_SETTING_ANTIALIASING : 0));
     }
-    // vr_vrs: its four words, anything else ignored (default high)
+    // vr_vrs: its five words, anything else ignored (default high)
     const struct { const char *value; PcVrVrs mode; bool ignored; } vrs_modes[] = {
         {"off", PC_VR_VRS_OFF, false}, {"low", PC_VR_VRS_LOW, false},
         {"medium", PC_VR_VRS_MEDIUM, false}, {"high", PC_VR_VRS_HIGH, false},
-        {"MEDIUM", PC_VR_VRS_HIGH, true}, {"ultra", PC_VR_VRS_HIGH, true}, {"", PC_VR_VRS_HIGH, true}};
+        {"ultra", PC_VR_VRS_ULTRA, false}, {"MEDIUM", PC_VR_VRS_HIGH, true},
+        {"extreme", PC_VR_VRS_HIGH, true}, {"", PC_VR_VRS_HIGH, true}};
     for (unsigned i = 0; i < sizeof vrs_modes / sizeof vrs_modes[0]; ++i) {
         const PcVrConfig config = with_setting("vr_vrs", vrs_modes[i].value);
         CHECK(config.settings.vrs == vrs_modes[i].mode);

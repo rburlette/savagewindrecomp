@@ -46,10 +46,11 @@
 #include "../../hle/pc_vr_stereo.h"
 
 // The configured per-eye anti-aliasing mode (vr_antialiasing in savagewind.ini): none (the eye images as the game makes
-// them, its FXAA on), DLAA at the eye output size, or DLSS from vr_dlss_ratio times smaller (1.5) up to the eye output
-// size (OpenXR runtime recommended size times vr_resolution_scale). Chosen once at the first present when NGX/DLSS is
-// available.
-typedef enum { VR_DLAA_MODE_NONE, VR_DLAA_MODE_DLAA, VR_DLAA_MODE_DLSS, VR_DLAA_MODES } VrDlaaMode;
+// them, its FXAA on), DLAA at the eye output size, DLSS or portable compute SGSR 2 from vr_dlss_ratio times smaller
+// (1.5) up to the eye output size (OpenXR runtime recommended size times vr_resolution_scale).
+typedef enum {
+    VR_DLAA_MODE_NONE, VR_DLAA_MODE_DLAA, VR_DLAA_MODE_DLSS, VR_DLAA_MODE_SGSR2, VR_DLAA_MODES
+} VrDlaaMode;
 
 // A mode other than none is on (DLSS on the eye images, the game's FXAA off): exec.c scene_post calls vr_dlaa_eye.
 bool vr_dlaa_enabled(void);

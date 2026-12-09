@@ -76,23 +76,28 @@ typedef struct {
 typedef struct {
     float tan_inner;  // <= tan_inner: 1x1
     float tan_mid;    // <= tan_mid:   2x1 (horizontal edges) or 1x2 (vertical edges)
-    float tan_outer;  // <= tan_outer: 2x2; beyond tan_outer: 4x2/2x4 (only on high if supported)
+    float tan_outer;  // <= tan_outer: 2x2; beyond tan_outer: 4x2/2x4 (high/ultra)
+    float tan_4x4;    // > tan_4x4:    4x4 (ultra only, when device supports VR_VRS_RATE_4X4)
     bool allow_4x;
+    bool allow_4x4;
 } VrVrsRadii;
 
 static inline VrVrsRadii vr_vrs_radii(PcVrVrs mode) {
     switch (mode) {
     case PC_VR_VRS_LOW:
         // ~34 deg inner 1x1 (~68 deg diameter), 34..45 deg anisotropic 2x1/1x2, >45 deg 2x2
-        return (VrVrsRadii){0.6745085f, 1.0000000f, 1e9f, false};
+        return (VrVrsRadii){0.6745085f, 1.0000000f, 1e9f, 1e9f, false, false};
     case PC_VR_VRS_MEDIUM:
         // ~26 deg inner 1x1 (~52 deg diameter), 26..38 deg anisotropic 2x1/1x2, >38 deg 2x2
-        return (VrVrsRadii){0.4877326f, 0.7812856f, 1e9f, false};
+        return (VrVrsRadii){0.4877326f, 0.7812856f, 1e9f, 1e9f, false, false};
     case PC_VR_VRS_HIGH:
         // ~20 deg inner 1x1 (~40 deg diameter), 20..32 deg anisotropic 2x1/1x2, 32..48 deg 2x2, >48 deg 4x2/2x4
-        return (VrVrsRadii){0.3639702f, 0.6248694f, 1.1106125f, true};
+        return (VrVrsRadii){0.3639702f, 0.6248694f, 1.1106125f, 1e9f, true, false};
+    case PC_VR_VRS_ULTRA:
+        // ~17 deg inner 1x1 (~34 deg diameter), 17..28 deg 2x1/1x2, 28..40 deg 2x2, 40..48 deg 4x2/2x4, >48 deg 4x4
+        return (VrVrsRadii){0.3057307f, 0.5317094f, 0.8390996f, 1.1106125f, true, true};
     default:
-        return (VrVrsRadii){1e9f, 1e9f, 1e9f, false};
+        return (VrVrsRadii){1e9f, 1e9f, 1e9f, 1e9f, false, false};
     }
 }
 
@@ -121,6 +126,7 @@ static inline void vr_vrs_fill_map(uint8_t *out, uint32_t tiles_w, uint32_t tile
     const float r1_sq = radii.tan_inner * radii.tan_inner;
     const float r2_sq = radii.tan_mid * radii.tan_mid;
     const float r4_sq = radii.allow_4x ? radii.tan_outer * radii.tan_outer : 1e18f;
+    const float r44_sq = radii.allow_4x4 ? radii.tan_4x4 * radii.tan_4x4 : 1e18f;
 
     for (uint32_t ty = 0; ty < tiles_h; ++ty) {
         const float py = fminf(((float)ty + 0.5f) * (float)texel_h, (float)target_h);
@@ -147,6 +153,11 @@ static inline void vr_vrs_fill_map(uint8_t *out, uint32_t tiles_w, uint32_t tile
                     } else if (!radii.allow_4x || r_sq <= r4_sq) {
                         rate = vr_vrs_pick_supported(VR_VRS_RATE_2X2,
                                                      horiz ? VR_VRS_RATE_2X1 : VR_VRS_RATE_1X2, supported_mask);
+                    } else if (radii.allow_4x4 && r_sq > r44_sq) {
+                        const uint8_t rect4 = horiz ? VR_VRS_RATE_4X2 : VR_VRS_RATE_2X4;
+                        rate = vr_vrs_pick_supported(VR_VRS_RATE_4X4,
+                                                     vr_vrs_pick_supported(rect4, VR_VRS_RATE_2X2, supported_mask),
+                                                     supported_mask);
                     } else {
                         rate = vr_vrs_pick_supported(horiz ? VR_VRS_RATE_4X2 : VR_VRS_RATE_2X4,
                                                      VR_VRS_RATE_2X2, supported_mask);

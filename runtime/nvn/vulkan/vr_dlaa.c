@@ -8,6 +8,7 @@
 #include "vk.h"
 #include "dlss.h"
 #include "vr_dlss_eye.h"
+#include "vr_sgsr2.h"
 #include "record.h"
 #include "vr_dlaa.h"
 #include "vr_math.h"
@@ -18,6 +19,7 @@
 
 uint64_t renderer_present_count(void);  // (device.c) the presents so far
 uint32_t nvn_window_origin(void);       // (objects.c) the game's window origin: 0 lower left
+void gp_mark(VkCommandBuffer cb, const char *fmt, ...);  // (exec.c)
 // (exec.c) the camera's motion vectors into vectors (RG16F at depth's size), from a camera candidate's floats (the
 // view-projection, row-major, at 12 to 27) and the previous frame's view-projection; link / previous_link: Link's
 // position now and then (link NULL: none). false: nothing made.
@@ -62,7 +64,7 @@ static struct {
 } vr_dlaa;
 
 // The configured mode (vr_dlaa.h), decided once at the first present (once DLSS availability is known).
-static const char *const vr_dlaa_mode_names[VR_DLAA_MODES] = {"none", "DLAA", "DLSS"};
+static const char *const vr_dlaa_mode_names[VR_DLAA_MODES] = {"none", "DLAA", "DLSS", "SGSR2"};
 static int vr_dlaa_mode = VR_DLAA_MODE_NONE;  // the mode now (the thread that replays the commands)
 static bool vr_dlaa_decided;                  // the first present has decided it
 static _Atomic int vr_dlaa_shown = -1;        // the mode applied (any thread)
@@ -78,7 +80,9 @@ bool vr_dlaa_object_vectors(void) { return atomic_load(&vr_dlaa_shown) > VR_DLAA
 // The DLSS mode's render ratio (vr_dlss_ratio: 1.5, NVIDIA's Quality).
 static double vr_dlss_ratio(void) { return pc_vr_config()->settings.dlss_ratio; }
 
-double vr_dlaa_render_ratio(void) { return vr_dlaa_mode == VR_DLAA_MODE_DLSS ? vr_dlss_ratio() : 1; }
+double vr_dlaa_render_ratio(void) {
+    return (vr_dlaa_mode == VR_DLAA_MODE_DLSS || vr_dlaa_mode == VR_DLAA_MODE_SGSR2) ? vr_dlss_ratio() : 1;
+}
 
 float vr_dlaa_mip_bias(void) { return vr_dlaa_bias; }
 
@@ -89,18 +93,21 @@ void vr_dlaa_present(void) {
     vr_dlaa_decided = true;
     const PcVrConfig *config = pc_vr_config();
     if (!config->enabled || config->settings.antialiasing == PC_VR_ANTIALIASING_OFF) return;
-    if (!vk_dlss_available()) {
+    const PcVrAntialiasing aa = config->settings.antialiasing;
+    if (aa != PC_VR_ANTIALIASING_SGSR2 && !vk_dlss_available()) {
         LOG("[pc-vr-dlaa] switched on, but DLSS does not run here: the eye images as they are\n");
         return;
     }
-    const int mode = config->settings.antialiasing == PC_VR_ANTIALIASING_DLSS ? VR_DLAA_MODE_DLSS : VR_DLAA_MODE_DLAA;
+    const int mode = aa == PC_VR_ANTIALIASING_SGSR2 ? VR_DLAA_MODE_SGSR2
+                   : aa == PC_VR_ANTIALIASING_DLSS  ? VR_DLAA_MODE_DLSS
+                                                    : VR_DLAA_MODE_DLAA;
     vr_dlaa_mode = mode;
     atomic_store(&vr_dlaa_shown, mode);
     // (the sizes: the eye targets follow the render ratio from this frame while eye output stays at the runtime size)
     vk_eye_scale_refresh();
     vr_dlaa_reset();
     vr_dlaa.first_logged[0] = vr_dlaa.first_logged[1] = 0;
-    if (mode != VR_DLAA_MODE_DLSS) vr_dlaa_bias = 0;
+    if (mode != VR_DLAA_MODE_DLSS && mode != VR_DLAA_MODE_SGSR2) vr_dlaa_bias = 0;
     unsigned width = 0, height = 0, render_width = 0, render_height = 0;
     pc_vr_eye_size(&width, &height);
     const double ratio = vr_dlaa_render_ratio();
@@ -116,7 +123,10 @@ static unsigned vr_dlaa_quality(double ratio) {
     return ratio < 1.4 ? 0 : ratio < 1.6 ? 1 : ratio < 1.85 ? 2 : ratio < 2.5 ? 3 : 4;
 }
 
-void vr_dlaa_reset(void) { vr_dlaa.eyes[0].valid = vr_dlaa.eyes[1].valid = false; }
+void vr_dlaa_reset(void) {
+    vr_dlaa.eyes[0].valid = vr_dlaa.eyes[1].valid = false;
+    vr_sgsr2_reset();
+}
 
 // One of the module's images at this size and format, made again when either changes (exec.c post_image_ex's way):
 // sampled, drawn into and copied from, with extra usages.
@@ -245,38 +255,63 @@ static TexBackend *vr_dlaa_run(VkCommandBuffer cb, unsigned eye, TexBackend *col
     history->jitter_ndc[1] = stereo->jitter_ndc[1];
     history->present = present;
     history->valid = moved;
-    // (NGX writes its output as a storage image, whatever the eye image's format)
-    TexBackend *output = vr_dlaa_image(&vr_dlaa.output, output_width, output_height, VK_FORMAT_R16G16B16A16_SFLOAT,
-                                       VK_IMAGE_USAGE_STORAGE_BIT);
-    // Sync scene color/depth, motion vectors, effects mask, and the previous eye's placement read of output before NGX.
-    VkMemoryBarrier2 dlss_barrier = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                         VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
-                        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-        .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
-                         VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-                         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
-    VkDependencyInfo dlss_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
-                                 .pMemoryBarriers = &dlss_barrier};
-    rec_CmdPipelineBarrier2(cb, &dlss_dep);
     float jitter[2];
     vr_dlaa_jitter_pixels(stereo->jitter_ndc, width, height, nvn_window_origin(), jitter);
     // The vectors' scale: the object vectors are clip-space NDC differences, which upstream's DLSS scales so (exec.c
     // dlss_scene); the camera vectors are in the image's own units.
     const float vector_scale_x = objects ? -0.5f * (float)width : (float)vectors->width;
     const float vector_scale_y = objects ? 0.5f * (float)height : (float)vectors->height;
-    const bool ran = vr_dlss_eye_apply(cb, eye, color, depth, vectors, effects_mask, output,
-                                       vr_dlaa_quality(ratio), jitter[0], jitter[1], vector_scale_x, vector_scale_y,
-                                       reset);
-    vk_dyn_forget();
+    TexBackend *output = NULL;
+    bool ran = false;
+    if (vr_dlaa_mode == VR_DLAA_MODE_SGSR2) {
+        // Sync scene color/depth, motion vectors, effects mask, and prior eye placement reads before compute SGSR 2.
+        VkMemoryBarrier2 sgsr_barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                             VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        VkDependencyInfo sgsr_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                                     .pMemoryBarriers = &sgsr_barrier};
+        rec_CmdPipelineBarrier2(cb, &sgsr_dep);
+        output = vr_sgsr2_eye_apply(cb, eye, color, depth, vectors, effects_mask, output_width, output_height,
+                                    jitter[0], jitter[1], vector_scale_x, vector_scale_y,
+                                    vr_sgsr2_tan_half_fov_x(device_projection[0]), reset);
+        ran = output != NULL;
+    } else {
+        // (NGX writes its output as a storage image, whatever the eye image's format)
+        output = vr_dlaa_image(&vr_dlaa.output, output_width, output_height, VK_FORMAT_R16G16B16A16_SFLOAT,
+                               VK_IMAGE_USAGE_STORAGE_BIT);
+        // Sync scene color/depth, motion vectors, effects mask, and the previous eye's placement read of output before NGX.
+        VkMemoryBarrier2 dlss_barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                            VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                             VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+        VkDependencyInfo dlss_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                                     .pMemoryBarriers = &dlss_barrier};
+        rec_CmdPipelineBarrier2(cb, &dlss_dep);
+        gp_mark(cb, "PC VR: eye %u %s", eye, vr_dlaa_mode_names[vr_dlaa_mode]);
+        ran = vr_dlss_eye_apply(cb, eye, color, depth, vectors, effects_mask, output,
+                                vr_dlaa_quality(ratio), jitter[0], jitter[1], vector_scale_x, vector_scale_y,
+                                reset);
+        vk_dyn_forget();
+    }
     if (!ran) {
-        if (!vk_dlss_available()) {
+        if (vr_dlaa_mode != VR_DLAA_MODE_SGSR2 && !vk_dlss_available()) {
             vr_dlaa_mode = VR_DLAA_MODE_NONE;
             atomic_store(&vr_dlaa_shown, VR_DLAA_MODE_NONE);
             vr_dlaa_bias = 0;

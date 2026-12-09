@@ -343,7 +343,9 @@ int pc_vr_adaptive_submit_draws(uint32_t frame_submits) {
 
 double pc_vr_upscale_ratio(void) {
     const PcVrConfig *config = pc_vr_config();
-    if (!config->enabled || config->settings.antialiasing != PC_VR_ANTIALIASING_DLSS) return 1.0;
+    if (!config->enabled) return 1.0;
+    const PcVrAntialiasing aa = config->settings.antialiasing;
+    if (aa != PC_VR_ANTIALIASING_DLSS && aa != PC_VR_ANTIALIASING_SGSR2) return 1.0;
     return config->settings.dlss_ratio > 1.0 ? config->settings.dlss_ratio : 1.0;
 }
 
