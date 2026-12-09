@@ -74,6 +74,7 @@ static inline void vr_shot_slot_hud(const VkImage slot_images[3], uint32_t hud_w
 static VrSceneDepth vr_scene_depth = {.last_eye = -1};
 #include "vr_aim.h"
 VrAimResult vr_aim_result;
+static uint64_t vr_aim_last_used_frame;  // last present that drew a reticle or ran a rune test
 // DLAA on each eye image at its placement (an experiment, vr_dlaa.h): scene_post's call, with the eye's scene depth.
 #include "vr_dlaa.h"
 // D073, D088: the world-tied HUD. When the HUD draw being recorded is a marker's, a reticle's or the fade's
@@ -161,14 +162,16 @@ static void vr_capture_eyes(TexBackend *combined) {
     if (!vr_eyes_capture_fill(slot, combined)) return;
     // Mark the copy complete before any diagnostic shots submit the command buffer and advance vk_pending_seq().
     vr_eyes_capture_done();
-    const uint32_t half_width = combined->width / 2, height = combined->height;
     // Shots of what the XR owner will copy (the final image itself, "combined", stops at 4096 wide). (No pass is open:
     // ended above.)
-    vr_shot_slot_eyes(slot->image, half_width, height);
+    vr_shot_slot_eyes(slot->image, vr_eyes.width, vr_eyes.height);
     // D073: the crosshair's depth, from the last eye whose scene was drawn, when it has a stereo frame (vr_aim.c).
-    // (A shot above submits the frame's commands and waits for the GPU, so the command buffer is asked for again:
-    // recording into the submitted one crashed in the driver on every shot frame.)
-    const int aim_eye = vr_scene_depth.last_eye;
+    // Sample every frame while aiming (reticle or rune test active) and on a 1-in-16 frame heartbeat otherwise,
+    // avoiding 56x 1x1 depth copies + 2 pipeline barriers on idle exploration frames.
+    const uint64_t aim_present = renderer_present_count();
+    const bool aim_due = !vr_aim_result.frame || aim_present <= vr_aim_last_used_frame + 4 || (aim_present & 15u) == 0 ||
+                         vr_shot_due("combined");
+    const int aim_eye = aim_due ? vr_scene_depth.last_eye : -1;
     const VrStereoFrame *aim_stereo = aim_eye >= 0
         ? pc_vr_stereo_frame(vr_eyes.frame.eye_serial[aim_eye], (unsigned)aim_eye)
         : NULL;
@@ -844,12 +847,13 @@ static bool vr_window_mirror(Prog *program, uint32_t layer_draw) {
         vr_eyes.final_backend = final_image;
         vr_capture_eyes(final_image);
     }
+    const bool direct_mirror = vr_eyes.filling && (vr_eyes.filling->eyes_drawn & 1u);
+    const uint32_t mirror_src_w = direct_mirror ? vr_eyes.width * 2u : final_image->width;
+    const uint32_t mirror_src_h = direct_mirror ? vr_eyes.height : final_image->height;
     VrLetterbox box;  // (where the left half goes in the presented image)
-    if (!vr_mirror_due(presented, final_image, &box)) return true;  // (copied this frame already, or nothing to copy)
+    if (!vr_mirror_due(presented, mirror_src_w, mirror_src_h, &box)) return true;  // (copied this frame already, or nothing to copy)
     vk_end_pass();
-    const VkImage mirror_source = vr_eyes.filling && (vr_eyes.filling->eyes_drawn & 1u)
-        ? vr_eyes.filling->image[0]
-        : final_image->image;
+    const VkImage mirror_source = direct_mirror ? vr_eyes.filling->image[0] : final_image->image;
     vr_mirror_copy(presented, mirror_source, &box);
     return true;
 }
@@ -916,12 +920,15 @@ static bool vr_world_hud_draw(void) {
         vr_hud_marker_on_layer(&linked);
         marker = &linked;
         ++vr_world_hud.exact;
-    } else if (vr_draw_role == PC_VR_PANE_RETICLE && vr_aim_result.distance > 0) {
-        // A reticle's pane (the bow's, a rune's, a thrown weapon's): on the aim ray, at the depth the scene has there
-        // (vr_aim.c), about the layout's centre. The last distance is held however old (D101; there is none only
-        // before the first since the game reset), as the rune aim holds it: no window of presents (backlog 9).
-        linked = vr_hud_reticle_point(vr_aim_result.distance);
-        marker = &linked;
+    } else if (vr_draw_role == PC_VR_PANE_RETICLE) {
+        vr_aim_last_used_frame = renderer_present_count();
+        if (vr_aim_result.distance > 0) {
+            // A reticle's pane (the bow's, a rune's, a thrown weapon's): on the aim ray, at the depth the scene has there
+            // (vr_aim.c), about the layout's centre. The last distance is held however old (D101; there is none only
+            // before the first since the game reset), as the rune aim holds it: no window of presents (backlog 9).
+            linked = vr_hud_reticle_point(vr_aim_result.distance);
+            marker = &linked;
+        }
     }
     if (!marker) {
         ++vr_world_hud.unmatched;
@@ -1394,6 +1401,7 @@ static void vr_exec_reset(void) {
     vr_eyes_game_reset();
     vr_scene_depth_reset(&vr_scene_depth);
     vr_aim_game_reset();
+    vr_aim_last_used_frame = 0;
     vr_dlaa_reset();
     vr_eye_motion_reset();
     vr_lens_mask_reset();

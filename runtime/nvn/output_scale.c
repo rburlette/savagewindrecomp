@@ -879,8 +879,10 @@ unsigned shadow_map_size(unsigned long long frame) {
     // SAVAGEWIND_SHADOW_FOLLOW=0: the setting's size, as before.
     static int follow = -1;
     if (follow < 0) follow = !getenv("SAVAGEWIND_SHADOW_FOLLOW") || atoi(getenv("SAVAGEWIND_SHADOW_FOLLOW")) != 0;
-    if (follow && r > 896 && (rt_fsr3() || rt_xess() || rt_dlss())) {
-        r = (unsigned)(r / upscale_factor() / 64.0 + 0.5) * 64;
+    const double vr_ratio = pc_vr_upscale_ratio();
+    if (follow && r > 896 && (rt_fsr3() || rt_xess() || rt_dlss() || vr_ratio > 1.0)) {
+        const double factor = vr_ratio > 1.0 ? vr_ratio : upscale_factor();
+        r = (unsigned)(r / factor / 64.0 + 0.5) * 64;
         if (r < 896) r = 896;
     }
     return r;

@@ -61,6 +61,9 @@ static bool vr_eye_slot_images(VrEyeSlot *slot, VkCommandBuffer commands) {
             .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
         VmaAllocationCreateInfo memory_info = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
+#ifdef VK_EXT_memory_priority
+        if (g_vk.memory_priority) memory_info.priority = 1.0f;
+#endif
         if (vmaCreateImage(g_vk.vma, &image_info, &memory_info, &slot->image[i], &slot->memory[i], NULL) !=
             VK_SUCCESS) {
             // (the images made so far were never recorded into: they can go at once)
@@ -88,12 +91,26 @@ static bool vr_eye_slot_images(VrEyeSlot *slot, VkCommandBuffer commands) {
 }
 
 // ----------------------------------------------------------------------------------- VR eye images: the per-frame copy
+// Desired per-eye output dimensions: OpenXR runtime target (pc_vr_eye_size) when available, else combined's half.
+static bool vr_eyes_target_size(const TexBackend *combined, uint32_t *out_width, uint32_t *out_height) {
+    unsigned eye_w = 0, eye_h = 0;
+    if (pc_vr_eye_size(&eye_w, &eye_h) && eye_w && eye_h) {
+        *out_width = (uint32_t)eye_w;
+        *out_height = (uint32_t)eye_h;
+        return true;
+    }
+    if (!combined || !combined->width || !combined->height) return false;
+    *out_width = combined->width / 2;
+    *out_height = combined->height;
+    return *out_width != 0 && *out_height != 0;
+}
+
 // Arms the producer, handles any eye or HUD size change while no slot is held, and claims a free slot into
 // vr_eyes.filling (with slot->hud and slot->eyes_drawn cleared). Shared by direct eye/HUD claims and capture claim.
 static VrEyeSlot *vr_eyes_claim_slot(const TexBackend *combined) {
     if (!vr_eyes_configure()) return NULL;
-    const uint32_t half_width = combined->width / 2, height = combined->height;
-    if (!half_width || !height) return NULL;
+    uint32_t half_width = 0, height = 0;
+    if (!vr_eyes_target_size(combined, &half_width, &height)) return NULL;
     const bool centred = pc_vr_ui_centred();
     uint32_t hud_width = 0, hud_height = 0;
     vr_eyes_hud_size(half_width, height, centred, &hud_width, &hud_height);
@@ -146,12 +163,14 @@ VrEyeSlot *vr_eyes_claim_eye(const TexBackend *final_image, unsigned eye, VkComm
     if (!final_image || eye >= 2 || !vr_eyes_configure() || vr_eyes.flip) return NULL;
     const uint64_t present = renderer_present_count() + 1;
     if (vr_eyes.eye_skipped_frame == present) return NULL;
+    uint32_t target_w = 0, target_h = 0;
     if (!vr_eyes.filling) {
         if (!vr_eyes_claim_slot(final_image)) {
             vr_eyes.eye_skipped_frame = present;
             return NULL;
         }
-    } else if (final_image->width / 2 != vr_eyes.width || final_image->height != vr_eyes.height) {
+    } else if (!vr_eyes_target_size(final_image, &target_w, &target_h) ||
+               target_w != vr_eyes.width || target_h != vr_eyes.height) {
         vr_eyes.eye_skipped_frame = present;
         return NULL;
     }
@@ -171,12 +190,14 @@ VrEyeSlot *vr_eyes_claim_hud(const TexBackend *final_image, VkCommandBuffer comm
     if (!final_image || vr_eyes.state <= 0 || vr_eyes.flip) return NULL;
     const uint64_t present = renderer_present_count() + 1;
     if (vr_eyes.hud_skipped_frame == present) return NULL;
+    uint32_t target_w = 0, target_h = 0;
     if (!vr_eyes.filling) {
         if (!vr_eyes_claim_slot(final_image)) {
             vr_eyes.hud_skipped_frame = present;
             return NULL;
         }
-    } else if (final_image->width / 2 != vr_eyes.width || final_image->height != vr_eyes.height) {
+    } else if (!vr_eyes_target_size(final_image, &target_w, &target_h) ||
+               target_w != vr_eyes.width || target_h != vr_eyes.height) {
         vr_eyes.hud_skipped_frame = present;
         return NULL;
     }
@@ -194,10 +215,17 @@ VrEyeSlot *vr_eyes_claim_hud(const TexBackend *final_image, VkCommandBuffer comm
 
 void vr_eyes_blit_to_combined(VrEyeSlot *slot, const TexBackend *combined) {
     if (!slot || !combined || !combined->image || !slot->eyes_drawn || vr_eyes.flip) return;
-    if (combined->width / 2 != vr_eyes.width || combined->height != vr_eyes.height) return;
-    VkFormatProperties dst_props = {0};
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, combined->format, &dst_props);
-    if (!(dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) return;
+    const uint32_t dst_half = combined->width / 2, dst_height = combined->height;
+    if (!dst_half || !dst_height || !vr_eyes.width || !vr_eyes.height) return;
+    static VkFormat cached_fmt = VK_FORMAT_UNDEFINED;
+    static bool cached_blit_dst;
+    if (cached_fmt != combined->format) {
+        VkFormatProperties dst_props = {0};
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, combined->format, &dst_props);
+        cached_fmt = combined->format;
+        cached_blit_dst = (dst_props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+    }
+    if (!cached_blit_dst) return;
     VkCommandBuffer commands = vk_cmd();
     VkMemoryBarrier2 pre_blit = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -208,16 +236,18 @@ void vr_eyes_blit_to_combined(VrEyeSlot *slot, const TexBackend *combined) {
     VkDependencyInfo pre_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                 .pMemoryBarriers = &pre_blit};
     rec_CmdPipelineBarrier2(commands, &pre_dep);
-    const int32_t blit_width = (int32_t)vr_eyes.width, blit_height = (int32_t)vr_eyes.height;
+    const int32_t src_w = (int32_t)vr_eyes.width, src_h = (int32_t)vr_eyes.height;
+    const int32_t dst_w = (int32_t)dst_half, dst_h = (int32_t)dst_height;
+    const VkFilter filter = src_w == dst_w && src_h == dst_h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     for (unsigned eye = 0; eye < 2; ++eye) {
         if (!(slot->eyes_drawn & (1u << eye)) || !slot->image[eye]) continue;
         VkImageBlit blit = {
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{0, 0, 0}, {blit_width, blit_height, 1}},
+            .srcOffsets = {{0, 0, 0}, {src_w, src_h, 1}},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{(int32_t)eye * blit_width, 0, 0}, {((int32_t)eye + 1) * blit_width, blit_height, 1}}};
+            .dstOffsets = {{(int32_t)eye * dst_w, 0, 0}, {((int32_t)eye + 1) * dst_w, dst_h, 1}}};
         rec_CmdBlitImage(commands, slot->image[eye], VK_IMAGE_LAYOUT_GENERAL, combined->image, VK_IMAGE_LAYOUT_GENERAL,
-                         1, &blit, VK_FILTER_NEAREST);
+                         1, &blit, filter);
     }
     VkMemoryBarrier2 post_blit = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -237,8 +267,10 @@ void vr_eyes_blit_to_combined(VrEyeSlot *slot, const TexBackend *combined) {
 // frame (reusing vr_eyes.filling if direct eye or HUD draws already claimed it). When both eyes were rendered directly
 // into slot->image[0..1], records zero eye blits; otherwise blits only the missing half(s) from combined.
 VrEyeSlot *vr_eyes_capture_claim(const TexBackend *combined) {
+    uint32_t target_w = 0, target_h = 0;
     if (vr_eyes.filling) {
-        if (combined->width / 2 == vr_eyes.width && combined->height == vr_eyes.height &&
+        if (vr_eyes_target_size(combined, &target_w, &target_h) &&
+            target_w == vr_eyes.width && target_h == vr_eyes.height &&
             pc_vr_ui_centred() == vr_eyes.hud_centred)
             return vr_eyes.filling;
         vr_eyes.filling->eyes_drawn = 0;
@@ -251,7 +283,7 @@ VrEyeSlot *vr_eyes_capture_claim(const TexBackend *combined) {
 }
 
 bool vr_eyes_capture_fill(VrEyeSlot *slot, const TexBackend *combined) {
-    const uint32_t half_width = combined->width / 2, height = combined->height;
+    const uint32_t src_half = combined->width / 2, src_height = combined->height;
     VkCommandBuffer commands = vk_cmd();
     if (!vr_eye_slot_images(slot, commands)) {
         LOG("[pc-vr-eyes] producer disabled: owned image allocation failed\n");
@@ -278,17 +310,19 @@ bool vr_eyes_capture_fill(VrEyeSlot *slot, const TexBackend *combined) {
     VkDependencyInfo pre_dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
                                 .pMemoryBarriers = &pre_blit};
     rec_CmdPipelineBarrier2(commands, &pre_dep);
-    const int32_t blit_width = (int32_t)half_width, blit_height = (int32_t)height;
+    const int32_t src_w = (int32_t)src_half, src_h = (int32_t)src_height;
+    const int32_t dst_w = (int32_t)vr_eyes.width, dst_h = (int32_t)vr_eyes.height;
+    const VkFilter filter = src_w == dst_w && src_h == dst_h ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
     for (unsigned eye = 0; eye < 2; ++eye) {
         if (slot->eyes_drawn & (1u << eye)) continue;
         VkImageBlit blit = {
             .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .srcOffsets = {{(int32_t)eye * blit_width, 0, 0}, {((int32_t)eye + 1) * blit_width, blit_height, 1}},
+            .srcOffsets = {{(int32_t)eye * src_w, 0, 0}, {((int32_t)eye + 1) * src_w, src_h, 1}},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-            .dstOffsets = {{0, vr_eyes.flip ? blit_height : 0, 0},
-                           {blit_width, vr_eyes.flip ? 0 : blit_height, 1}}};
+            .dstOffsets = {{0, vr_eyes.flip ? dst_h : 0, 0},
+                           {dst_w, vr_eyes.flip ? 0 : dst_h, 1}}};
         rec_CmdBlitImage(commands, combined->image, VK_IMAGE_LAYOUT_GENERAL, slot->image[eye], VK_IMAGE_LAYOUT_GENERAL,
-                       1, &blit, VK_FILTER_NEAREST);
+                       1, &blit, filter);
     }
     // Make eye blit writes and any direct HUD color-attachment writes visible to same-queue transfer/shader readers
     // (diagnostic shots); cross-queue XR copies sync via the timeline semaphore.

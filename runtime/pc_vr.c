@@ -49,9 +49,10 @@ bool pc_vr_eye_size(unsigned *width, unsigned *height) {
                                    max_width, max_height, width, height);
 }
 
-// Output scale for PC VR (nvn/output_scale.c): never reshapes the 16:9 layout or widens FOV; once the OpenXR runtime
-// has reported its recommended view size, sizes the 1920x1080 final-image halves and the 3D scene to match the exact
-// per-eye raster dimensions (D112).
+// Output scale for PC VR (nvn/output_scale.c): never reshapes the 16:9 layout or widens FOV. Direct-to-slot eyes
+// size themselves from pc_vr_eye_size() directly, so RS_OUT (combined/menu-panel) caps at 2.0x (3840x2160, keeping
+// the cropped 16:9 menu quad at ~1080p) and flat 16:9 RS_SCENE (Title/Camera Rune/Scope/PauseMenu 3D) caps at 1.2x
+// (exact 1920x1080), saving ~80-170 MB VRAM on 6 GB GPUs.
 bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale *out) {
     if (!pc_vr_enabled()) return false;
     const double max_tex = 16384.0;
@@ -59,8 +60,8 @@ bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale 
     unsigned eye_width = 0, eye_height = 0;
     double scale_x, scale_y, view_width, view_height;
     if (pc_vr_eye_size(&eye_width, &eye_height)) {
-        scale_x = 2.0 * eye_width / 1920.0;
-        scale_y = eye_height / 1080.0;
+        scale_x = fmin(2.0 * eye_width / 1920.0, 2.0);
+        scale_y = fmin(eye_height / 1080.0, 2.0);
         const double eye_fit = fmin(drawable_width / (2.0 * eye_width), drawable_height / eye_height);
         view_width = 2.0 * eye_width * eye_fit;
         view_height = eye_height * eye_fit;
@@ -77,8 +78,8 @@ bool pc_vr_output_scale(double drawable_width, double drawable_height, OutScale 
     out->sx = scale_x;
     out->sy = scale_y;
     out->shape = 1.0;
-    out->scene_sx = scale_x * scene_factor;
-    out->scene_sy = scale_y * scene_factor;
+    out->scene_sx = fmin(scale_x * scene_factor, scene_factor);
+    out->scene_sy = fmin(scale_y * scene_factor, scene_factor);
     const double scene_cap = fmin(max_tex / (1920.0 * out->scene_sx), max_tex / (1080.0 * out->scene_sy));
     if (scene_cap < 1.0) { out->scene_sx *= scene_cap; out->scene_sy *= scene_cap; }
     out->vw = view_width;
@@ -308,7 +309,8 @@ bool pc_vr_split_passes_on(void) {
     int value = atomic_load_explicit(&split, memory_order_relaxed);
     if (value < 0) {
         const char *option = getenv("SAVAGEWIND_VK_SPLIT_PASSES");
-        value = option ? (atoi(option) != 0) : (int)pc_vr_enabled();
+        // Retired post-D147 (GPU_OVERLAP=1): mid-G-buffer splits store/reload 7 MRTs and wipe setc ~12x/frame.
+        value = option ? (atoi(option) != 0) : 0;
         atomic_store_explicit(&split, value, memory_order_relaxed);
     }
     return value != 0;
@@ -319,9 +321,29 @@ int pc_vr_submit_draw_count(void) {
     int value = atomic_load_explicit(&count, memory_order_relaxed);
     if (value < 0) {
         const char *option = getenv("SAVAGEWIND_VK_SUBMIT_DRAWS");
-        value = option ? atoi(option) : 300;
+        value = option ? atoi(option) : -2;  // (-2: adaptive ramp in pc_vr_adaptive_submit_draws)
         atomic_store_explicit(&count, value, memory_order_relaxed);
     }
-    return value;
+    return value == -2 ? 1024 : value;
+}
+
+int pc_vr_adaptive_submit_draws(uint32_t frame_submits) {
+    static _Atomic int override = -2;
+    int value = atomic_load_explicit(&override, memory_order_relaxed);
+    if (value == -2) {
+        const char *option = getenv("SAVAGEWIND_VK_SUBMIT_DRAWS");
+        value = option ? atoi(option) : -1;
+        atomic_store_explicit(&override, value, memory_order_relaxed);
+    }
+    if (value >= 0) return value;
+    // Adaptive part ramp: feed GPU quickly at frame start (32 draws), then widen chunks to preserve setc/cache.
+    static const int ramp[5] = {32, 120, 240, 512, 1024};
+    return ramp[frame_submits < 5u ? frame_submits : 4u];
+}
+
+double pc_vr_upscale_ratio(void) {
+    const PcVrConfig *config = pc_vr_config();
+    if (!config->enabled || config->settings.antialiasing != PC_VR_ANTIALIASING_DLSS) return 1.0;
+    return config->settings.dlss_ratio > 1.0 ? config->settings.dlss_ratio : 1.0;
 }
 

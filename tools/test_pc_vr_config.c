@@ -440,21 +440,21 @@ static void test_eye_size(void) {
         CHECK(width == modes[mode].expect_w && height == modes[mode].expect_h);
         OutScale out;
         output_scale(3840, 2400, true, &out);
-        // (desktop: upstream widens or narrows the views to the window's shape, here 16:10; PC VR keeps 16:9)
-        CHECK(lround(1920 * out.sx) == (exact ? (long)(2 * width) : enabled ? 3840 : 3456));
-        CHECK(lround(1080 * out.sy) == (exact ? (long)height : 2160));
+        // (desktop: upstream widens or narrows the views to the window's shape, here 16:10; PC VR keeps 16:9,
+        // capping RS_OUT at 2.0x = 3840x2160 and flat 16:9 RS_SCENE at 1.2x = 1920x1080)
+        const long expect_out_w = exact ? (2 * width > 3840 ? 3840L : (long)(2 * width)) : (enabled ? 3840L : 3456L);
+        const long expect_out_h = exact ? (height > 2160 ? 2160L : (long)height) : 2160L;
+        CHECK(lround(1920 * out.sx) == expect_out_w);
+        CHECK(lround(1080 * out.sy) == expect_out_h);
         if (exact) {
-            // Production texture allocation uses float scales and lroundf. The 800x900 eye targets and the
-            // 960x1080 halves of the final image must land on identical pixels: the eye's finished scene is placed
-            // in its half 1:1. (Only at full size: their fractions are unrelated targets.)
-            CHECK(lroundf(800.0f * ((float)width / 800)) == lroundf(960.0f * (float)out.sx));
-            CHECK(lroundf(900.0f * ((float)height / 900)) == lroundf(1080.0f * (float)out.sy));
-            CHECK(lround(1600 * out.scene_sx) == (long)(2 * width) && lround(900 * out.scene_sy) == (long)height);
+            CHECK(lround(1600 * out.scene_sx) <= 1920 && lround(900 * out.scene_sy) <= 1080);
+            CHECK(lround(1600 * out.scene_sx) == (expect_out_w * 12 / 10 > 1920 ? 1920L : expect_out_w * 12 / 10));
+            CHECK(lround(900 * out.scene_sy) == (expect_out_h * 12 / 10 > 1080 ? 1080L : expect_out_h * 12 / 10));
             CHECK(fabs(out.vw / out.vh - (2.0 * width) / height) < 1e-12);
             CHECK(out.shape == 1 && g_view_shape == 1 && g_fov == 1); // raster size cannot widen native camera FOV
             CHECK(out.crop[0] == 0 && out.crop[1] == 0 && out.crop[2] == 1 && out.crop[3] == 1);
             CHECK(!output_ui_needs_centering((float)out.sx, (float)out.sy, pc_vr_enabled()));
-            CHECK(output_ui_needs_centering((float)out.sx, (float)out.sy, false)); // desktop ultrawide stays centered
+            CHECK(output_ui_needs_centering(2.2f, 2.0f, false)); // desktop ultrawide stays centered
             CHECK(!output_ui_needs_centering(2, 2, false));
             CHECK(!output_capture_needs_aspect_crop(pc_vr_enabled(), false)); // flat-16:9 Camera Rune / menu-panel
             CHECK(output_capture_needs_aspect_crop(pc_vr_enabled(), true));   // 6DoF stereo gameplay capture

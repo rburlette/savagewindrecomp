@@ -42,6 +42,7 @@ static struct {
     } samples[VR_AIM_SAMPLINGS];
 
     uint64_t logged;  // the readings so far (the log shows the first 8 and every 600th)
+    unsigned in_flight;  // active samplings awaiting completion
     int state;  // 0 not set up, 1 ready, -1 off
 } vr_aim;
 
@@ -58,17 +59,14 @@ static bool vr_aim_publish(uint64_t capture, double distance) {
 // copied point's stored scene depth against the point's own depth. A ray that meets nothing (the sky) gives
 // VR_AIM_MAX_M.
 static void vr_aim_read(void) {
-    if (vr_aim.state <= 0) return;
-    // Which samplings are finished comes from the counter: NVIDIA's vkWaitSemaphores is not cheap, even for a value
-    // already reached (exec.c vk_wait_seq). Each finished one is still waited for, once: the wait is what makes its
-    // depths available to the host.
+    if (vr_aim.state <= 0 || !vr_aim.in_flight) return;
+    // Timeline semaphore counter >= seq establishes host happens-after under Vulkan 1.2+/1.3; the COPY -> HOST barrier
+    // plus vmaInvalidateAllocation make the readback visible without calling expensive vkWaitSemaphores(0) on NVIDIA.
     const uint64_t finished = vk_completed_seq();
     for (unsigned k = 0; k < VR_AIM_SAMPLINGS; ++k) {
         if (!vr_aim.samples[k].seq || vr_aim.samples[k].seq > finished) continue;
-        const VkSemaphoreWaitInfo wait = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
-            .semaphoreCount = 1, .pSemaphores = &g_vk.timeline, .pValues = &vr_aim.samples[k].seq};
-        VK_CHECK(vkWaitSemaphores(g_vk.dev, &wait, 0));
         vr_aim.samples[k].seq = 0;
+        if (vr_aim.in_flight) --vr_aim.in_flight;
         // (taken before a game reset: its depths are the old game's scene)
         if (vr_aim.samples[k].generation != vr_aim.generation) continue;
         const unsigned steps = vr_aim.samples[k].steps;
@@ -222,6 +220,7 @@ void vr_aim_sample(VkCommandBuffer commands, int eye, const VrStereoFrame *stere
     vr_aim.samples[free_slot].generation = vr_aim.generation;
     vr_aim.samples[free_slot].capture = capture;
     vr_aim.samples[free_slot].seq = vk_pending_seq();
+    ++vr_aim.in_flight;
 }
 
 void vr_aim_game_reset(void) {

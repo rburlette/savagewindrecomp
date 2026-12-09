@@ -168,6 +168,13 @@ bool xr_calibration_panel(const XrCalibration *calibration, float distance, floa
     (void)calibration; (void)distance; (void)rise; (void)position_xyz; (void)orientation_xyzw;
     return script.panel_builds;
 }
+static unsigned stub_eye_w, stub_eye_h;
+bool pc_vr_eye_size(unsigned *width, unsigned *height) {
+    if (!stub_eye_w || !stub_eye_h) return false;
+    if (width) *width = stub_eye_w;
+    if (height) *height = stub_eye_h;
+    return true;
+}
 double pc_vr_panel_depth(PcVrPanel which) { return which == PC_VR_PANEL_HUD ? script.hud_depth : script.menu_depth; }
 double pc_vr_hud_distance(double depth, double focus_m, double previous_m, double dt_s) {
     (void)depth; (void)focus_m; (void)previous_m; (void)dt_s;

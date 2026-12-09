@@ -14,8 +14,10 @@
 // The start of the last paced frame, in the XR owner's clock (xr_runtime_pose_clock_ns); 0: none yet. Read and written
 // by the game's presenting thread only, as the frame limiter's own state is.
 static uint64_t previous_start_ns;
-// The same start and the game frame's length, for the pose wait on the thread that builds the eye cameras.
+// The same start, game frame length, display-frame cadence, and late flag for the pose wait on the camera thread.
 static _Atomic uint64_t shared_start_ns, shared_game_period_ns;
+static _Atomic unsigned shared_display_frames;
+static _Atomic bool shared_was_late;
 // One paced game frame's length, the display frames it takes times the display period; 0: no paced frame yet. Written
 // by the presenting thread, read by the thread that runs the game's update (pc_vr_pace_game_period_ns).
 static _Atomic uint64_t paced_game_period_ns;
@@ -24,6 +26,8 @@ RT_ON_RESET(pc_vr_pace_reset) {
     previous_start_ns = 0;
     atomic_store(&shared_start_ns, 0);
     atomic_store(&shared_game_period_ns, 0);
+    atomic_store(&shared_display_frames, 0);
+    atomic_store(&shared_was_late, false);
     atomic_store(&paced_game_period_ns, 0);
 }
 
@@ -60,6 +64,8 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
     }
     previous_start_ns = start_xr_ns;
     atomic_store(&shared_game_period_ns, display_frames * clock.period_ns);
+    atomic_store(&shared_display_frames, display_frames);
+    atomic_store(&shared_was_late, start_xr_ns <= now_xr_ns);
     atomic_store(&shared_start_ns, start_xr_ns);
     atomic_store(&paced_game_period_ns, display_frames * clock.period_ns);
     // The sleep is in the platform's clock: the same wait from now.
@@ -83,6 +89,8 @@ bool pc_vr_pace_pose_wait_on(void) {
 void pc_vr_pace_pose_wait(void) {
     const uint64_t work_budget_ns = pc_vr_config()->settings.pose_wait_budget_ns;
     if (!pc_vr_pace_pose_wait_on()) return;
+    // Never sleep on an already-late frame (starves GPU overlap) or at 1:1 native refresh (no spare beat).
+    if (atomic_load(&shared_was_late) || atomic_load(&shared_display_frames) <= 1u) return;
     const uint64_t paced_start_ns = atomic_load(&shared_start_ns);
     PcVrDisplayClock clock;
     if (!paced_start_ns || !xr_runtime_display_clock(&clock.frame_start_ns, &clock.period_ns) || !clock.period_ns) return;

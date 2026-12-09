@@ -29,7 +29,7 @@ static uint64_t pending_seq = 1, completed_seq, present_count = 100;
 static unsigned copies_recorded, depth_barriers, invalidations, waits;
 static bool depth_barrier_seen;
 static VkDeviceSize last_copy_offset, last_copy_size;
-static uint64_t barrier_submission[VR_AIM_SAMPLINGS], waited_submission;
+static uint64_t barrier_submission[VR_AIM_SAMPLINGS];
 
 VkResult vmaCreateBuffer(VmaAllocator allocator, const VkBufferCreateInfo *buffer_info,
                          const VmaAllocationCreateInfo *memory_info, VkBuffer *buffer, VmaAllocation *memory,
@@ -45,7 +45,7 @@ VkResult vmaInvalidateAllocation(VmaAllocator allocator, VmaAllocation memory, V
     (void)allocator;
     CHECK(memory == vr_aim.memory && offset % MOCK_ATOM_SIZE == 0 && size > 0 && size <= MOCK_ATOM_SIZE);
     const unsigned slot = (unsigned)(offset / MOCK_ATOM_SIZE);
-    CHECK(slot < VR_AIM_SAMPLINGS && barrier_submission[slot] != 0 && barrier_submission[slot] <= waited_submission);
+    CHECK(slot < VR_AIM_SAMPLINGS && barrier_submission[slot] != 0 && barrier_submission[slot] <= completed_seq);
     ++invalidations;
     return VK_SUCCESS;
 }
@@ -93,7 +93,6 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(VkDevice device, const VkSemapho
     CHECK(device == g_vk.dev && timeout == 0 && wait->semaphoreCount == 1 && *wait->pSemaphores == g_vk.timeline);
     const uint64_t requested = *wait->pValues;
     CHECK(requested != 0 && requested <= completed_seq);  // (an unfinished one is never asked about)
-    waited_submission = requested;
     ++waits;
     return VK_SUCCESS;
 }
@@ -223,9 +222,9 @@ int main(void) {
     completed_seq = pending_seq - 1;
     lens_pass();
     CHECK(distance_is(2.0) && vr_aim_result.frame == present_count - 1 && vr_aim_result.misses == 0);
-    CHECK(invalidations == 1 && waits == 1 && samplings_in_flight() == 1);
+    CHECK(invalidations == 1 && waits == 0 && samplings_in_flight() == 1);
     vr_aim_read();
-    CHECK(waits == 1);  // (the freed sampling is not waited for again, nor the one in flight)
+    CHECK(waits == 0);  // (completed timeline counter proves completion without vkWaitSemaphores(0))
 
     // One sampling in flight at the reset: the reset clears the result, and the sampling, once complete, is freed
     // without setting it.

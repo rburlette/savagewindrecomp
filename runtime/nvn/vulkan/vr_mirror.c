@@ -81,14 +81,14 @@ void vr_mirror_undrawn_frame_scales(uint64_t present) {
     renderer_set_shadow_size(shadow_map_size(present));
 }
 
-bool vr_mirror_due(const TexBackend *presented, const TexBackend *final_image, VrLetterbox *box) {
+bool vr_mirror_due(const TexBackend *presented, uint32_t source_width, uint32_t source_height, VrLetterbox *box) {
     const uint64_t present = renderer_present_count() + 1;
     if (vr_mirror.mirrored_present == present) return false;
     vr_mirror.mirrored_present = present;
     // (an experiment: no picture for the window, so nothing to copy; the lens pass stays replaced)
     if (!vr_mirror_window_drawn(present)) return false;
     // The left half, scaled to fit the presented image and centred in it.
-    return vr_letterbox(presented->width, presented->height, final_image->width, final_image->height, box);
+    return vr_letterbox(presented->width, presented->height, source_width, source_height, box);
 }
 
 void vr_mirror_copy(const TexBackend *presented, VkImage source_image, const VrLetterbox *box) {

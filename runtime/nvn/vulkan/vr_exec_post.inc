@@ -32,17 +32,30 @@ static void vr_scene_post(Prog *program, CmdRec *command) {
     NvnTexture *eye_texture = vr_scene_placement(program, command);
     NvnTexture *target = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!eye_texture || !target) return;
-    const float *viewport = st.viewport[0];
-    float out_sx, out_sy;
-    renderer_texture_scale(target, &out_sx, &out_sy);
-    uint32_t out_width = (uint32_t)lroundf(viewport[2] * out_sx);
-    uint32_t out_height = (uint32_t)lroundf(viewport[3] * out_sy);
+    uint32_t out_width = 0, out_height = 0;
+    unsigned vr_w = 0, vr_h = 0;
+    if (pc_vr_eye_size(&vr_w, &vr_h) && vr_w && vr_h) {
+        out_width = (uint32_t)vr_w;
+        out_height = (uint32_t)vr_h;
+    } else {
+        const float *viewport = st.viewport[0];
+        float out_sx, out_sy;
+        renderer_texture_scale(target, &out_sx, &out_sy);
+        out_width = (uint32_t)lroundf(viewport[2] * out_sx);
+        out_height = (uint32_t)lroundf(viewport[3] * out_sy);
+    }
     if (out_width > 16384) out_width = 16384;
     if (out_height > 16384) out_height = 16384;
     TexBackend *backend = vk_tex(eye_texture, false);
-    VkFormatProperties format_props;
-    vkGetPhysicalDeviceFormatProperties(g_vk.phys, backend->format, &format_props);
-    if (!(format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return;
+    static VkFormat cached_fmt = VK_FORMAT_UNDEFINED;
+    static bool cached_attachable;
+    if (cached_fmt != backend->format) {
+        VkFormatProperties format_props;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, backend->format, &format_props);
+        cached_fmt = backend->format;
+        cached_attachable = (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+    }
+    if (!cached_attachable) return;
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
     static const VkComponentMapping identity = {0};

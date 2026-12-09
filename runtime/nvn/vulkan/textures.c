@@ -209,7 +209,7 @@ uint64_t renderer_present_count(void);
 #include "vr_textures_eye_scale.inc"  // PC VR's eye targets' scale
 static float rs_want(const TexBackend *b, int axis) {  // the scale a texture of b's group is wanted at now
     if (b->rs_group == RS_EYE) return vr_eye_rs[axis];
-    if (b->rs_group == RS_MAP) return g_rs[RS_OUT][1];
+    if (b->rs_group == RS_MAP) return pc_vr_enabled() ? 1.0f : g_rs[RS_OUT][1];
     if (b->rs_group != RS_SHADOW) return g_rs[b->rs_group][axis];
     // (square) bigger than the game's (High and up), or smaller (Potato); 0: the game's own
     return b->guest_w && g_shadow_size && g_shadow_size != b->guest_w ? (float)g_shadow_size / (float)b->guest_w : 1.0f;
@@ -342,29 +342,33 @@ static bool image_format_fallback_error(VkResult r);
 static bool image_out_of_memory(VkResult r);
 static void log_memory_budget(const char *when);
 
-static VmaPool image_priority_pools[VK_MAX_MEMORY_TYPES];
-static bool image_priority_pool_failed[VK_MAX_MEMORY_TYPES];
+static VmaPool image_priority_pools[2][VK_MAX_MEMORY_TYPES];
+static bool image_priority_pool_failed[2][VK_MAX_MEMORY_TYPES];
 
 static VmaAllocationCreateInfo image_allocation_info(const VkImageCreateInfo *ci) {
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
 #ifdef VK_EXT_memory_priority
     if (!g_vk.memory_priority) return ai;
+    // Split render targets (1.0) from sampled textures (0.25) so OS/OpenXR compositors never page RTs over PCIe.
+    const bool is_rt = (ci->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0;
+    const unsigned bucket = is_rt ? 0u : 1u;
+    const float prio = is_rt ? 1.0f : 0.25f;
     uint32_t memory_type;
     VkResult r = vmaFindMemoryTypeIndexForImageInfo(g_vk.vma, ci, &ai, &memory_type);
     if (r != VK_SUCCESS) {
-        LOG("[vk] could not select low-priority image memory type (%d); using default allocation\n", r);
+        LOG("[vk] could not select image memory type (%d); using default allocation\n", r);
         return ai;
     }
-    if (!image_priority_pools[memory_type] && !image_priority_pool_failed[memory_type]) {
-        VmaPoolCreateInfo pi = {.memoryTypeIndex = memory_type, .priority = 1.0f};
-        r = vmaCreatePool(g_vk.vma, &pi, &image_priority_pools[memory_type]);
+    if (!image_priority_pools[bucket][memory_type] && !image_priority_pool_failed[bucket][memory_type]) {
+        VmaPoolCreateInfo pi = {.memoryTypeIndex = memory_type, .priority = prio};
+        r = vmaCreatePool(g_vk.vma, &pi, &image_priority_pools[bucket][memory_type]);
         if (r != VK_SUCCESS) {
-            image_priority_pool_failed[memory_type] = true;
-            LOG("[vk] could not create high-priority image memory pool for type %u (%d); using default allocation\n",
-                memory_type, r);
+            image_priority_pool_failed[bucket][memory_type] = true;
+            LOG("[vk] could not create priority %.2f image memory pool for type %u (%d); using default allocation\n",
+                prio, memory_type, r);
         }
     }
-    if (image_priority_pools[memory_type]) ai.pool = image_priority_pools[memory_type];
+    if (image_priority_pools[bucket][memory_type]) ai.pool = image_priority_pools[bucket][memory_type];
 #endif
     return ai;
 }

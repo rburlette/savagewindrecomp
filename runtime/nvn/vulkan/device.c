@@ -686,7 +686,7 @@ static void create_device(void) {
     if (has_ext(ep, ne, "VK_KHR_portability_subset") && n_ext < sizeof ext / sizeof ext[0]) ext[n_ext++] = "VK_KHR_portability_subset";
 
     const char *memory_priority_env = getenv("SAVAGEWIND_VK_MEMORY_PRIORITY");
-    bool request_memory_priority = memory_priority_env && !strcmp(memory_priority_env, "1");
+    bool request_memory_priority = memory_priority_env ? !strcmp(memory_priority_env, "1") : pc_vr_enabled();
 
 #ifdef VK_EXT_memory_budget
     g_vk.memory_budget =
@@ -1286,7 +1286,7 @@ static void create_device(void) {
     // fullscreen and windowed, at 120 fps with VSync and unlimited, the same or 1-3 fps more than with the second
     // queue. SAVAGEWIND_VK_PRESENT_THREAD=1: two queues and the present thread, as before (testing).
     const char *pt_env = getenv("SAVAGEWIND_VK_PRESENT_THREAD");
-    bool two_q = g_vk.qfam_count >= (pc_vr_enabled() ? 3u : 2u) && (pt_env ? strcmp(pt_env, "0") != 0 : pc_vr_enabled());
+    bool two_q = g_vk.qfam_count >= (pc_vr_enabled() ? 3u : 2u) && pt_env && strcmp(pt_env, "0") != 0;
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio};
 #ifdef VK_KHR_fragment_shading_rate
@@ -1914,7 +1914,7 @@ const char *vk_hdr_output_name(void) { return g_hdr ? "HDR10" : "SDR"; }
 bool vk_hdr_targets_wanted(void) {  // (hdr.c: the final linear 10-bit image as RGBA16F)
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_HDR_RT8") ? atoi(getenv("SAVAGEWIND_HDR_RT8")) != 0 : 0;  // (testing: the old 10-bit targets)
-    if (off || !window) return false;
+    if (off || !window || pc_vr_enabled()) return false;
     float white;
     return hdr_wanted(&white);  // (On, or Automatic while the display is in HDR; otherwise the SDR path is unchanged)
 }

@@ -775,20 +775,24 @@ static void run_frame(const XrFrameState *waited, uint64_t game_present_id) {
         (head.locationFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) &&
         (view_state.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
         visible && frame.shouldRender && !xr.pending_reference_change;
+    // Trust OpenXR's POSITION_VALID_BIT (D116): in 3DoF (orientation tracked, position valid but not tracked),
+    // the runtime still supplies valid stereo eye IPD offsets with fixed translation so rendering and desk tests work.
     const XrViewStateFlags native_flags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
-        XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+        XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
+    const XrViewStateFlags full_6dof_flags = native_flags | XR_VIEW_STATE_POSITION_TRACKED_BIT;
     const bool native_views_valid = valid && (view_state.viewStateFlags & native_flags) == native_flags;
     if (XR_SUCCEEDED(views_result) && visible) {
         // Which tracking the runtime reports for the eyes, logged as it changes, so a run's log says whether it had
-        // 6DoF (rotation and position tracked) or 3DoF (the headset woke on a desk: position not tracked).
+        // 6DoF (rotation and position tracked) or 3DoF (orientation tracked, fixed position).
         static XrViewStateFlags logged_flags = ~(XrViewStateFlags)0;
         static unsigned logged;
-        const XrViewStateFlags flags = view_state.viewStateFlags & native_flags;
+        const XrViewStateFlags flags = view_state.viewStateFlags & full_6dof_flags;
         if (flags != logged_flags && logged < 32) {
             ++logged;
             logged_flags = flags;
             XRLOG("tracking mode: %s (orientation valid %d tracked %d, position valid %d tracked %d; head flags %#x) "
-                  "frame=%llu\n", flags == native_flags ? "6DoF" : "3DoF or less",
+                  "frame=%llu\n",
+                  flags == full_6dof_flags ? "6DoF" : (flags & native_flags) == native_flags ? "3DoF" : "3DoF or less",
                   !!(flags & XR_VIEW_STATE_ORIENTATION_VALID_BIT), !!(flags & XR_VIEW_STATE_ORIENTATION_TRACKED_BIT),
                   !!(flags & XR_VIEW_STATE_POSITION_VALID_BIT), !!(flags & XR_VIEW_STATE_POSITION_TRACKED_BIT),
                   (unsigned)head.locationFlags, (unsigned long long)xr.frame_id);

@@ -90,9 +90,12 @@ double pc_vr_camera_focus_distance(void);
 void pc_vr_present_set_id(uint64_t game_present_id);
 uint64_t pc_vr_present_take_id(void);
 
-// Split long Vulkan G-buffer passes while GPU is idle (D063; PC VR default; SAVAGEWIND_VK_SPLIT_PASSES=0/1).
+// Split long Vulkan G-buffer passes while GPU is idle (D063; off by default post-D147; SAVAGEWIND_VK_SPLIT_PASSES=0/1).
 bool pc_vr_split_passes_on(void);
 int pc_vr_submit_draw_count(void);
+int pc_vr_adaptive_submit_draws(uint32_t frame_submits);
+// Configured VR render-scale divisor (> 1.0 under DLSS/SGSR2) for shadow-map sizing without Vulkan dependencies.
+double pc_vr_upscale_ratio(void);
 
 // Decouples grass reach distance from VR's wide lateral culling tan(fovy/2) (hle/pc_vr_cull_view.c).
 float pc_vr_grass_distance_tan(uint64_t volume, float volume_tan);
@@ -129,6 +132,8 @@ static inline void pc_vr_present_set_id(uint64_t game_present_id) { (void)game_p
 static inline uint64_t pc_vr_present_take_id(void) { return 0; }
 static inline bool pc_vr_split_passes_on(void) { return false; }
 static inline int pc_vr_submit_draw_count(void) { return 300; }
+static inline int pc_vr_adaptive_submit_draws(uint32_t frame_submits) { (void)frame_submits; return 300; }
+static inline double pc_vr_upscale_ratio(void) { return 1.0; }
 static inline float pc_vr_grass_distance_tan(uint64_t volume, float volume_tan) { (void)volume; return volume_tan; }
 
 #endif

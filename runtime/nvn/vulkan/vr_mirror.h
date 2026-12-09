@@ -45,7 +45,7 @@ bool vr_mirror_takes(const TexBackend *presented, const TexBackend *final_image)
 // After vr_mirror_takes returned true (and exec.c's capture): whether this is the frame's first display draw and the
 // left half fits the presented image in at least one pixel. Marks the frame as mirrored, and fills *box with where the
 // half goes. True: the caller ends its render pass and calls vr_mirror_copy.
-bool vr_mirror_due(const TexBackend *presented, const TexBackend *final_image, VrLetterbox *box);
+bool vr_mirror_due(const TexBackend *presented, uint32_t source_width, uint32_t source_height, VrLetterbox *box);
 // Whether the window gets a picture at this present (the count plus one of the frame being recorded or presented):
 // always with vr_desktop_picture = 1; with 0 (the play setting, D130) only the unattended endpoint's present is
 // drawn, since the run's end is the window's own shot. For device.c's frame_begin and vr_mirror_due.

@@ -494,15 +494,18 @@ static void test_calibration(void) {
     XrPoseSnapshot pose;
     prepare();
     const uint64_t epoch = atomic_load(&local_definition);
-    tracking_frame(1); // orientation-only views: no calibration yet
+    tracking_frame(1); // orientation-only views (POSITION_VALID_BIT unset): no calibration yet
     CHECK(xr_runtime_get_pose(&pose) == XR_POSE_VALID && !pose.calibration.epoch);
+    // 3DoF views (POSITION_VALID_BIT set, POSITION_TRACKED_BIT unset): valid stereo IPD offsets calibrate cleanly.
     mock.view_flags = XR_VIEW_STATE_ORIENTATION_VALID_BIT | XR_VIEW_STATE_POSITION_VALID_BIT |
-        XR_VIEW_STATE_ORIENTATION_TRACKED_BIT | XR_VIEW_STATE_POSITION_TRACKED_BIT;
+        XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
     mock.head = yaw_pitch_roll(0.5, 0.1, 0);
     tracking_frame(2);
     CHECK(xr_runtime_get_pose(&pose) == XR_POSE_VALID && pose.native_views_valid);
     CHECK(pose.calibration.epoch == epoch && heading_is(&pose.calibration, 0.5));
     CHECK(fabsf(pose.calibration.origin_xyz[0] - 0.0015f) < 1e-6f);
+    // Upgrading to 6DoF keeps the exact same calibration.
+    mock.view_flags |= XR_VIEW_STATE_POSITION_TRACKED_BIT;
     const XrCalibration first = pose.calibration;
     // Turned head, moved eyes, then tracking loss and recovery: same calibration.
     mock.head = yaw_pitch_roll(-1.2, 0, 0); mock.eye_shift = 0.25f;

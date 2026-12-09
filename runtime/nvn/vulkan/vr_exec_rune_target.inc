@@ -19,6 +19,7 @@ static bool vr_rune_aim_patch(Range buffer, VkDescriptorBufferInfo *out) {
     // four floats; the draw's mode first, as this runs for every fragment constant buffer)
     if (!vr_draw_rune_test || buffer.size < 32 || !pc_vr_rune_test_constants(buffer.addr) || !st.tpool)
         return false;
+    vr_aim_last_used_frame = renderer_present_count();
     const float *constants = (const float *)(uintptr_t)buffer.addr;
     // The test's draw is recorded inside an eye's layer and carries that eye's VrEyeTag: which eye's scene it
     // samples and the pose that scene was drawn with, this frame's. Without one the test stays as the game set it.

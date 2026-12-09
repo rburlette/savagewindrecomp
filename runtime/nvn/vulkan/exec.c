@@ -2314,6 +2314,14 @@ static void begin_pass(void) {
     // SAVAGEWIND_VK_SUBMIT_DRAWS=<n> sets the count (0: one submission per command list, as before).
     static int submit_draws = -1;
     if (submit_draws < 0) submit_draws = getenv("SAVAGEWIND_VK_SUBMIT_DRAWS") ? atoi(getenv("SAVAGEWIND_VK_SUBMIT_DRAWS")) : 300;
+    static uint64_t vr_chunk_frame = ~0ull;
+    static uint32_t vr_chunk_submits;
+    int chunk_limit = submit_draws;
+    if (pc_vr_enabled()) {
+        const uint64_t f = renderer_present_count();
+        if (vr_chunk_frame != f) { vr_chunk_frame = f; vr_chunk_submits = 0; }
+        chunk_limit = pc_vr_adaptive_submit_draws(vr_chunk_submits);
+    }
     // Not once the list has recorded a shader that stores to guest memory (global memory, the imported heap): run
     // on the GPU while the rest of the list is translated, it wrote memory this thread was copying for later draws and
     // dispatches (uniforms, vertices), they got half-written data, and the GPU faulted on a write (~1 world load in
@@ -2321,8 +2329,10 @@ static void begin_pass(void) {
     // the piece instead cost more: the GPU is ~13 ms behind the translation at that point of BOTW's frame.)
     static int no_hold = -1;  // (debugging) SAVAGEWIND_VK_NO_HOLD=1: pieces go on after such a shader too
     if (no_hold < 0) no_hold = getenv("SAVAGEWIND_VK_NO_HOLD") != NULL;
-    if (submit_draws > 0 && barr.chunk_draws >= (uint32_t)submit_draws && (!barr.chunk_hold || no_hold))
+    if (chunk_limit > 0 && barr.chunk_draws >= (uint32_t)chunk_limit && (!barr.chunk_hold || no_hold)) {
         vk_submit_extra(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        if (pc_vr_enabled()) vr_chunk_submits++;
+    }
     st.rt_dirty = false;
     for (int i = 0; i < st.rt.ncolor && i < 8; i++)  // (before the pass's command buffer is taken: a flush ends it)
         if (st.rt.color[i] && (st.rt.color[i]->flags & 0x40) && linear_target_behind(st.rt.color[i])) {
@@ -2334,9 +2344,9 @@ static void begin_pass(void) {
     // before it, but holds back only the new pass's fragment work, not its vertex / tiling work, so a tiler overlaps the
     // two passes. Wrong where the pass's vertex stage reads what the previous work wrote (a measurement, not a fix).
     static int bfrag = -1;
-    if (bfrag < 0) {  // (on by default on Mali; =0: off)
+    if (bfrag < 0) {  // (on by default on Mali and PC VR; =0: off)
         const char *e = getenv("SAVAGEWIND_VK_BARRIER_FRAG");
-        bfrag = e ? atoi(e) != 0 : g_vk.is_mali;
+        bfrag = e ? atoi(e) != 0 : (g_vk.is_mali || pc_vr_enabled());
         LOG("[vk] pass barriers hold back only fragment work where they can: %s\n", bfrag ? "on" : "off");
     }
     bool frag_only = bfrag && !barr.vtx_hazard && !ps.vs_reads_next;
@@ -2590,7 +2600,7 @@ static void begin_pass(void) {
     if (mvec_enabled() && has_d && ps.ncolor < 8 && ps.samples == 1) {  // (mvec.c) the motion target, appended
         VkAttachmentLoadOp eye_load = VK_ATTACHMENT_LOAD_OP_CLEAR;
         TexBackend *eye_target = vr_eye_motion_target(st.rt.depth, minw, minh, &eye_load);  // (PC VR: an eye's scene)
-        TexBackend *mt = eye_target ? eye_target : mvec_pass_target(st.rt.depth, minw, minh);
+        TexBackend *mt = eye_target ? eye_target : (pc_vr_enabled() ? NULL : mvec_pass_target(st.rt.depth, minw, minh));
         if (mt) {
             pass_barrier_note(mt);  // (the motion target is drawn into too)
             uint64_t frame = renderer_present_count();
