@@ -322,7 +322,8 @@ static TexBackend *vr_dlaa_run(VkCommandBuffer cb, unsigned eye, TexBackend *col
     }
     // (the offset for the frames to come, over NVIDIA's 8 times the upscale's area; and the textures' bias)
     pc_vr_stereo_set_jitter(width, height, (uint32_t)ceil(8 * ratio * ratio - 1e-9));
-    vr_dlaa_bias = ratio > 1 ? (float)log2(1 / ratio) : 0;
+    vr_dlaa_bias = vr_dlaa_mode == VR_DLAA_MODE_SGSR2 ? vr_sgsr2_mip_bias(ratio)
+                 : ratio > 1 ? (float)log2(1 / ratio) : 0;
     ++vr_dlaa.runs;
     vr_dlaa.resets += reset;
     vr_dlaa.object_vector_runs += objects;

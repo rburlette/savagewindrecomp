@@ -60,6 +60,15 @@ static inline bool vr_sgsr2_history_needs_alloc(uint32_t cur_w, uint32_t cur_h, 
     return cur_w != out_w || cur_h != out_h || cur_fmt != want_fmt;
 }
 
+// Analytical temporal upscaler texture LOD bias (log2(render / output) - 1.0, matching upstream FSR 3 / TAA guidance
+// in exec.c so textures stay crisp without neural synthesis; clamped to [-2.0, -1.0]).
+static inline float vr_sgsr2_mip_bias(double ratio) {
+    if (!isfinite(ratio) || ratio <= 0.0) return 0.0f;
+    const double r = ratio < 1.0 ? 1.0 : ratio;
+    const float bias = (float)(log2(1.0 / r) - 1.0);
+    return bias < -2.0f ? -2.0f : bias > -1.0f ? -1.0f : bias;
+}
+
 #ifdef VK_VERSION_1_0
 // Runs per-eye Qualcomm SGSR 2 3-pass temporal upscaling from color/depth/motion (+ optional R8 effects_mask) to
 // output_width x output_height, returning the output TexBackend (valid until the next eye's call; opaque alpha = 1.0)

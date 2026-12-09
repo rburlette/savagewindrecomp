@@ -62,11 +62,24 @@ static void test_drs_history_invariance(void) {
     CHECK(vr_sgsr2_history_needs_alloc(2472, 2736, 97, 2472, 2736, 64));
 }
 
+static void test_mip_bias(void) {
+    // 1.0x native -> -1.0, 1.5x Quality -> ~-1.585, >=2.0x clamped to -2.0, invalid -> 0.0
+    CHECK(fabsf(vr_sgsr2_mip_bias(1.0) - (-1.0f)) < 1e-5f);
+    CHECK(fabsf(vr_sgsr2_mip_bias(0.8) - (-1.0f)) < 1e-5f);
+    CHECK(fabsf(vr_sgsr2_mip_bias(1.5) - (-1.5849625f)) < 1e-4f);
+    CHECK(fabsf(vr_sgsr2_mip_bias(2.0) - (-2.0f)) < 1e-5f);
+    CHECK(fabsf(vr_sgsr2_mip_bias(3.0) - (-2.0f)) < 1e-5f);
+    CHECK(vr_sgsr2_mip_bias(0.0) == 0.0f);
+    CHECK(vr_sgsr2_mip_bias(-1.0) == 0.0f);
+    CHECK(vr_sgsr2_mip_bias(NAN) == 0.0f);
+}
+
 int main(void) {
     test_dispatch_groups();
     test_mv_uv_scale();
     test_tan_half_fov();
     test_drs_history_invariance();
+    test_mip_bias();
     printf("VR SGSR2 fixture: %u checks passed\n", checks);
     return 0;
 }

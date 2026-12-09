@@ -207,6 +207,35 @@ static const char vr_sgsr2_activate_src[] =
     "  uint z10 = sample32 & 1023u;\n" \
     "  return vec3(float(x11) * (1.0 / 2047.5), float(y11) * (4.76953602e-7) - 0.5, float(z10) * (1.0 / 1023.5) - 0.5);\n" \
     "}\n" \
+    "vec4 SampleHistoryCatmullRom(sampler2D tex, vec2 uv, vec2 texSize, vec2 rcpSize) {\n" \
+    "  vec2 samplePos = uv * texSize;\n" \
+    "  vec2 texPos1 = floor(samplePos - 0.5) + 0.5;\n" \
+    "  vec2 f = samplePos - texPos1;\n" \
+    "  vec2 f2 = f * f;\n" \
+    "  vec2 f3 = f2 * f;\n" \
+    "  vec2 w0 = f2 - 0.5 * (f3 + f);\n" \
+    "  vec2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;\n" \
+    "  vec2 w3 = 0.5 * (f3 - f2);\n" \
+    "  vec2 w2 = 1.0 - w0 - w1 - w3;\n" \
+    "  vec2 w12 = w1 + w2;\n" \
+    "  vec2 offset12 = w2 / max(w12, vec2(1e-5));\n" \
+    "  vec2 tc0 = clamp((texPos1 - 1.0) * rcpSize, vec2(0.0), vec2(1.0));\n" \
+    "  vec2 tc12 = clamp((texPos1 + offset12) * rcpSize, vec2(0.0), vec2(1.0));\n" \
+    "  vec2 tc3 = clamp((texPos1 + 2.0) * rcpSize, vec2(0.0), vec2(1.0));\n" \
+    "  vec4 c0 = textureLod(tex, vec2(tc12.x, tc0.y), 0.0);\n" \
+    "  vec4 c1 = textureLod(tex, vec2(tc0.x, tc12.y), 0.0);\n" \
+    "  vec4 c2 = textureLod(tex, vec2(tc12.x, tc12.y), 0.0);\n" \
+    "  vec4 c3 = textureLod(tex, vec2(tc3.x, tc12.y), 0.0);\n" \
+    "  vec4 c4 = textureLod(tex, vec2(tc12.x, tc3.y), 0.0);\n" \
+    "  float wt0 = w12.x * w0.y;\n" \
+    "  float wt1 = w0.x * w12.y;\n" \
+    "  float wt2 = w12.x * w12.y;\n" \
+    "  float wt3 = w3.x * w12.y;\n" \
+    "  float wt4 = w12.x * w3.y;\n" \
+    "  float wsum = wt0 + wt1 + wt2 + wt3 + wt4;\n" \
+    "  vec3 ycocg = (c0.xyz * wt0 + c1.xyz * wt1 + c2.xyz * wt2 + c3.xyz * wt3 + c4.xyz * wt4) / wsum;\n" \
+    "  return vec4(clamp(ycocg.x, 0.0, 1.0), clamp(ycocg.yz, vec2(-0.5), vec2(0.5)), c2.w);\n" \
+    "}\n" \
     "void main() {\n" \
     "  if (any(greaterThanEqual(gl_GlobalInvocationID.xy, params.displaySize))) return;\n" \
     "  float rx = float(params.displaySize.x) / float(params.renderSize.x);\n" \
@@ -227,7 +256,7 @@ static const char vr_sgsr2_activate_src[] =
     "  float history_value = fract(alphab);\n" \
     "  float alphamask = (alphab - history_value) * 0.001;\n" \
     "  history_value *= 2.0;\n" \
-    "  vec4 History = textureLod(PrevHistoryOutput, PrevUV, 0.0);\n" \
+    "  vec4 History = SampleHistoryCatmullRom(PrevHistoryOutput, PrevUV, HistoryInfoViewportSize, params.displaySizeRcp);\n" \
     "  vec3 HistoryColor = History.xyz;\n" \
     "  float Wfactor = max(clamp(abs(History.w), 0.0, 1.0), alphamask);\n" \
     "  vec4 Upsampledcw = vec4(0.0);\n" \
@@ -291,7 +320,7 @@ static const char vr_sgsr2_activate_src[] =
     "  float alpha = clamp(Upsampledcw.w / max(EPSILON, basealpha + Upsampledcw.w) + float(params.reset), 0.0, 1.0);\n" \
     "  Upsampledcw.xyz = mix(HistoryColor, Upsampledcw.xyz, alpha);\n" \
     "  if (any(isnan(Upsampledcw.xyz))) Upsampledcw.xyz = DecodeColor(topleft.y);\n" \
-    "  imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, Wfactor));\n" \
+    "  imageStore(HistoryOutput, ivec2(gl_GlobalInvocationID.xy), vec4(Upsampledcw.xyz, alphamask));\n" \
     "  float x_z = Upsampledcw.x - Upsampledcw.z;\n" \
     "  vec3 out_rgb = vec3(x_z + Upsampledcw.y, Upsampledcw.x + Upsampledcw.z, x_z - Upsampledcw.y);\n" \
     "  float compMax = max(out_rgb.x, max(out_rgb.y, out_rgb.z));\n" \
