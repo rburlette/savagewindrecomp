@@ -188,9 +188,8 @@ static void vr_capture_eyes(TexBackend *combined) {
 // Whether a texture is this session's final image: the image the game places its eyes into, which the lens pass
 // samples (vr_eyes.final_backend, set by those draws: the eye placement's target, vr_after_draw, and what the game's
 // display draw samples, vr_display_draw_source). Per draw (vr_is_hud_draw), and for the diagnostic logs.
-static bool vr_is_final_image(const NvnTexture *texture) {
-    const TexBackend *backend = vk_tex_existing(texture);
-    return backend && backend == vr_eyes.final_backend;
+static inline bool vr_is_final_image(const NvnTexture *texture) {
+    return texture && texture->backend && texture->backend == vr_eyes.final_backend;
 }
 
 #include "vr_draw_route.h"
@@ -237,14 +236,28 @@ static void vr_memory_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stag
 // Draws whose vertex shader samples a GPU-drawn texture (e.g. BOTW grass) always discard their per-object vector
 // in mvec.c (MVEC_DRAWN_TEXTURE) and fall back to camera motion. Short-circuit them here to the cached 0x40 still
 // variant so they skip mvec_draw_begin/commit, CB copies, matching, mvec_sync waits, and rec_CmdPushConstantsMvec.
+static struct {
+    const ShaderInfo *vi;
+    const void *tpool;
+    uint64_t tgen, list_gen;
+    bool drawn;
+} vr_mvec_drawn_memo;
+
 static bool vr_mvec_skip_drawn_texture(Prog **prp, bool fullscreen, uint32_t origin, uint32_t dmode) {
     Prog *pr = *prp;
     if (ps.mvec < 0 || !st.ds[0] || !st.ds[1] || pr->vi->ntex <= 0 || !mvec_enabled() || !mvec_skip_drawn_textures())
         return false;
     bool drawn = false;
-    for (int i = 0; i < pr->vi->ntex && !drawn; i++) {
-        NvnTexture *et = shader_texture_object(0, &pr->vi->tex[i]);
-        if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) drawn = true;
+    if (vr_mvec_drawn_memo.vi == pr->vi && vr_mvec_drawn_memo.tpool == st.tpool &&
+        vr_mvec_drawn_memo.tgen == tex_gen[0] && vr_mvec_drawn_memo.list_gen == vr_list_gen) {
+        drawn = vr_mvec_drawn_memo.drawn;
+    } else {
+        for (int i = 0; i < pr->vi->ntex && !drawn; i++) {
+            NvnTexture *et = shader_texture_object(0, &pr->vi->tex[i]);
+            if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) drawn = true;
+        }
+        vr_mvec_drawn_memo = (__typeof__(vr_mvec_drawn_memo)){
+            .vi = pr->vi, .tpool = st.tpool, .tgen = tex_gen[0], .list_gen = vr_list_gen, .drawn = drawn};
     }
     if (!drawn) return false;
     if (!fullscreen) {
@@ -724,7 +737,7 @@ static void vr_after_draw(Prog *program, const CmdRec *command) {
     // What the game says this draw is (nvn_layer_draw): the finishing draw of an eye's layer, or the placement of an
     // eye's finished image. Its eye and pose come from its VrStereoFrame.
     const uint32_t layer_draw = nvn_layer_draw(command);
-    if (!(layer_draw & PC_VR_LAYER_DRAW_EYE)) vr_screen_capture_note_draw(program, target);
+    if (!vr_active_eye_tag && !(layer_draw & PC_VR_LAYER_DRAW_EYE)) vr_screen_capture_note_draw(program, target);
     const bool eye_final = vr_eye_layer_draw(layer_draw, PC_VR_LAYER_DRAW_FINAL);
     const bool eye_placement = vr_eye_layer_draw(layer_draw, PC_VR_LAYER_DRAW_PLACEMENT);
     static uint64_t eye_finals, eye_placements;  // (the totals, logged now and then)
@@ -1237,26 +1250,56 @@ static void vr_combined_direct_guard(Prog *program) {
 // colour pass eligible for radial VRS (G-buffer, deferred lighting, forward/transparencies); -1 otherwise.
 // Returns the stereo eye index (0 or 1) and fills fov_out when the current draw targets a full-resolution eye scene
 // colour pass eligible for radial VRS (G-buffer, deferred lighting, forward/transparencies); -1 otherwise.
+static struct {
+    VrEyeTag tag;
+    uint64_t rt_gen;
+    uint32_t layer_draw;
+    int vrs_mode, to_eye, eye;
+    bool to_hud, to_mask, valid;
+    float fov[4];
+} vr_vrs_eye_memo;
+
 static int vr_vrs_select_eye(float fov_out[4]) {
-    if (!g_vk.vrs || pc_vr_config()->settings.vrs == PC_VR_VRS_OFF) return -1;
+    if (!g_vk.vrs) return -1;
+    const int vrs_mode = (int)pc_vr_config()->settings.vrs;
+    if (vrs_mode == PC_VR_VRS_OFF) return -1;
     const VrEyeTag tag = vr_draw_eye_tag ? vr_draw_eye_tag : vr_active_eye_tag;
     if (!tag || vr_draw_to_hud_image || vr_draw_to_hud_mask || vr_draw_to_eye >= 0) return -1;
     if ((vr_draw_layer_draw & (PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_UNBOUND)) != 0 ||
         (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) != PC_VR_LAYER_DRAW_NONE)
         return -1;
-    if (st.rt.ncolor <= 0 || !st.rt.color[0]) return -1;
-    NvnTexture *t0 = st.rt.color[0];
-    if (t0->width < 700 || t0->height < 700 || t0->samples > 1 || (t0->flags & 0x40)) return -1;
-    if (st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) && st.rt.cview[0].base_level != 0) return -1;
-    // Keep 1-target scalar passes (linearized depth R16F/R32F, single-channel masks) at full 1x1 precision.
-    if (st.rt.ncolor == 1 && t0->format <= 0x0C) return -1;
-    if (vk_texture_scale_group(t0) != 0x80) return -1;  // RS_EYE
-    const VrStereoFrame *stereo = pc_vr_stereo_frame_of(tag);
-    if (!stereo) return -1;
-    const unsigned eye = vr_eye_tag_eye(tag);
-    if (eye >= 2) return -1;
-    memcpy(fov_out, stereo->eyes[eye].fov_tangents, 4 * sizeof(float));
-    return (int)eye;
+    if (vr_vrs_eye_memo.valid && vr_vrs_eye_memo.tag == tag && vr_vrs_eye_memo.rt_gen == rt_gen &&
+        vr_vrs_eye_memo.layer_draw == vr_draw_layer_draw && vr_vrs_eye_memo.vrs_mode == vrs_mode &&
+        vr_vrs_eye_memo.to_hud == vr_draw_to_hud_image && vr_vrs_eye_memo.to_mask == vr_draw_to_hud_mask &&
+        vr_vrs_eye_memo.to_eye == vr_draw_to_eye) {
+        if (vr_vrs_eye_memo.eye >= 0) memcpy(fov_out, vr_vrs_eye_memo.fov, sizeof vr_vrs_eye_memo.fov);
+        return vr_vrs_eye_memo.eye;
+    }
+    int eye_out = -1;
+    if (st.rt.ncolor > 0 && st.rt.color[0]) {
+        NvnTexture *t0 = st.rt.color[0];
+        if (t0->width >= 700 && t0->height >= 700 && t0->samples <= 1 && !(t0->flags & 0x40) &&
+            !(st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) && st.rt.cview[0].base_level != 0) &&
+            !(st.rt.ncolor == 1 && t0->format <= 0x0C) && vk_texture_scale_group(t0) == 0x80) {  // RS_EYE
+            const VrStereoFrame *stereo = pc_vr_stereo_frame_of(tag);
+            const unsigned eye = vr_eye_tag_eye(tag);
+            if (stereo && eye < 2) {
+                memcpy(fov_out, stereo->eyes[eye].fov_tangents, 4 * sizeof(float));
+                memcpy(vr_vrs_eye_memo.fov, fov_out, sizeof vr_vrs_eye_memo.fov);
+                eye_out = (int)eye;
+            }
+        }
+    }
+    vr_vrs_eye_memo.tag = tag;
+    vr_vrs_eye_memo.rt_gen = rt_gen;
+    vr_vrs_eye_memo.layer_draw = vr_draw_layer_draw;
+    vr_vrs_eye_memo.vrs_mode = vrs_mode;
+    vr_vrs_eye_memo.to_hud = vr_draw_to_hud_image;
+    vr_vrs_eye_memo.to_mask = vr_draw_to_hud_mask;
+    vr_vrs_eye_memo.to_eye = vr_draw_to_eye;
+    vr_vrs_eye_memo.eye = eye_out;
+    vr_vrs_eye_memo.valid = true;
+    return eye_out;
 }
 
 // Routes a draw before begin_pass(); returns false if the draw should be skipped (handled/left out).
@@ -1333,7 +1376,7 @@ static void vr_lens_gpu_reset(void) {
 
 static void vr_lens_stage_draw(const VrLensDraw *lens, uint32_t restart, VkSpan *ib_out, VkSpan *vb_out,
                                uint32_t *max_index_out) {
-    const uint64_t seq = vk_pending_seq();
+    const uint64_t seq = vr_frame_seq();
     for (unsigned idx = 0; idx < 4; ++idx) {
         if (vr_lens_gpu_cache[idx].seq == seq && vr_lens_gpu_cache[idx].indices == lens->indices &&
             vr_lens_gpu_cache[idx].index_count == lens->index_count &&
@@ -1397,6 +1440,8 @@ static void vr_exec_reset(void) {
     vr_fade_hud_pending = vr_fade_hud_pass = false;
     memset(&vr_unlinked_world, 0, sizeof vr_unlinked_world);
     memset(&vr_world_hud, 0, sizeof vr_world_hud);
+    memset(&vr_mvec_drawn_memo, 0, sizeof vr_mvec_drawn_memo);
+    memset(&vr_vrs_eye_memo, 0, sizeof vr_vrs_eye_memo);
     vr_lens_gpu_reset();
     vr_eyes_game_reset();
     vr_scene_depth_reset(&vr_scene_depth);

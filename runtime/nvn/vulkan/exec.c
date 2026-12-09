@@ -143,7 +143,21 @@ ExecPass ps = {.sx = 1, .sy = 1, .samples = 1, .mvec = -1};
 ExecFeedback fbk;
 ExecBarrier barr = {.other = true, .vtx_hazard = true};
 ExecDraw drw = {.vp_sx = 1, .vp_sy = 1};
-void vk_dyn_forget(void) { dyn_epoch++; }
+// PC VR: consecutive-identical-state indexed draw fast-path (BOTW sub-cell grass/flower/model splits).
+// Invalidated on actual state mutations, pass end, submit, dyn_forget, or reset.
+static struct {
+    bool valid;
+    uint32_t mode, itype, isz, layer_draw;
+    VkIndexType itype_vk;
+    uint64_t eye_tag, active_eye_tag;
+} fast_draw;
+static uint64_t stat_fast_draws;
+static uint64_t stat_vr_stage0_hits, stat_vr_stage0_calls;
+static uint64_t stat_vr_stage1_hits, stat_vr_stage1_calls;
+static uint64_t stat_vr_ftex_hits, stat_vr_vbuf_hits;
+static uint64_t stat_fast_draws_prev;
+
+void vk_dyn_forget(void) { dyn_epoch++; fast_draw.valid = false; }
 // Bumped by every command that changes what goes into the program and pipeline keys (exec_list) and by passes
 // (begin_pass): while it stays, a draw takes the last draw's program and pipeline without building and comparing the
 // keys (~1.4 KB a draw). SAVAGEWIND_VK_NO_KEY_GEN=1: keys every draw.
@@ -170,6 +184,18 @@ typedef struct {
 } Sub;
 static Sub subs[SUBS];
 static int cur_sub;
+
+// PC VR: frame-scoped descriptor pools so mid-frame chunk submits do not wipe setc/ASET_CACHE between Eye 0 and Eye 1.
+#define FPOOLS 8
+typedef struct {
+    VkDescriptorPool pools[64];
+    int npools, cur_pool;
+    uint64_t epoch, frame_id, last_seq;
+    bool used_in_sub;
+} FrameDescPool;
+static FrameDescPool fpools[FPOOLS];
+static int cur_fpool;
+static uint64_t fpool_epoch;
 static uint64_t submit_seq;  // last submitted
 static pthread_mutex_t seq_lock = PTHREAD_MUTEX_INITIALIZER;
 static VkSemaphore gmem_sparse_timeline;
@@ -235,6 +261,29 @@ uint64_t vk_pending_seq(void) { return submit_seq + 1; }
 
 uint64_t renderer_present_count(void);
 static void gp_collect(bool block);
+static FrameDescPool *fpool_cur(void) {
+    const uint64_t fid = renderer_present_count() + 1;
+    FrameDescPool *fp = &fpools[cur_fpool];
+    if (!fp->epoch || fp->frame_id != fid || fp->cur_pool >= 48) {
+        if (fp->used_in_sub) { fp->last_seq = submit_seq + 1; fp->used_in_sub = false; }
+        cur_fpool = (cur_fpool + 1) % FPOOLS;
+        fp = &fpools[cur_fpool];
+        if (fp->last_seq) vk_wait_seq(fp->last_seq);
+        for (int i = 0; i < fp->npools; i++) vkResetDescriptorPool(g_vk.dev, fp->pools[i], 0);
+        fp->cur_pool = 0;
+        fp->frame_id = fid;
+        fp->last_seq = 0;
+        fp->used_in_sub = false;
+        fp->epoch = ++fpool_epoch;
+    }
+    fp->used_in_sub = true;
+    return fp;
+}
+
+static inline uint64_t vr_frame_seq(void) {
+    return (pc_vr_enabled() ? fpool_cur()->epoch : vk_pending_seq()) + (setc_gen << 40);
+}
+
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
@@ -679,6 +728,10 @@ void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra
         rec_QueueSubmit2(&si, submit_seq + 1);  // (the recorder: in order with the commands)
         PROF_ADD(prof_submit);
     }
+    if (pc_vr_enabled()) {
+        FrameDescPool *fp = &fpools[cur_fpool];
+        if (fp->used_in_sub) { fp->last_seq = submit_seq + 1; fp->used_in_sub = false; }
+    }
     pthread_mutex_lock(&seq_lock);
     submit_seq++;
     pthread_mutex_unlock(&seq_lock);
@@ -910,23 +963,34 @@ void renderer_wait_seq(uint64_t seq) {
 // one; a batch belongs to one submission's pool, so it dies with that pool's reset (the slot's seq changes then).
 #define ASET_CACHE 16
 #define ASET_BATCH 16
-static VkDescriptorSet vk_alloc_set_one(VkDescriptorSetLayout layout, int count, VkDescriptorSet *out);
+static VkDescriptorSet vk_alloc_set_one_from(VkDescriptorPool *pools, int *npools, int *cur_pool,
+                                             VkDescriptorSetLayout layout, int count, VkDescriptorSet *out);
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
-    static struct { VkDescriptorSetLayout layout; Sub *s; uint64_t seq; int pool, n, next; VkDescriptorSet set[ASET_BATCH]; } cache[ASET_CACHE];
-    Sub *s = sub();
+    static struct { VkDescriptorSetLayout layout; void *owner; uint64_t seq; int pool, n, next; VkDescriptorSet set[ASET_BATCH]; } cache[ASET_CACHE];
+    VkDescriptorPool *pools;
+    int *npools, *cur_pool;
+    void *owner;
+    uint64_t oseq;
+    if (pc_vr_enabled()) {
+        FrameDescPool *fp = fpool_cur();
+        pools = fp->pools; npools = &fp->npools; cur_pool = &fp->cur_pool; owner = fp; oseq = fp->epoch;
+    } else {
+        Sub *s = sub();
+        pools = s->pools; npools = &s->npools; cur_pool = &s->cur_pool; owner = s; oseq = s->seq;
+    }
     uint32_t h = (uint32_t)(((uintptr_t)layout >> 4) * 2654435761u) >> 28;  // (16 entries)
     __typeof__(cache[0]) *c = &cache[h];
-    if (c->layout == layout && c->s == s && c->seq == s->seq && c->pool == s->cur_pool && c->n > 0) return c->set[--c->n];
+    if (c->layout == layout && c->owner == owner && c->seq == oseq && c->pool == *cur_pool && c->n > 0) return c->set[--c->n];
     if (c->layout != layout) { c->layout = layout; c->next = 1; }
     else if (c->next < ASET_BATCH) c->next *= 2;
     VkDescriptorSet got[ASET_BATCH];
     int want = c->next;
-    VkDescriptorSet first = vk_alloc_set_one(layout, want, got);
-    // (vk_alloc_set_one returned with the pool that served it in s->cur_pool; want sets are in got[], or one in `first`)
+    VkDescriptorSet first = vk_alloc_set_one_from(pools, npools, cur_pool, layout, want, got);
+    // (vk_alloc_set_one_from returned with the pool that served it in *cur_pool; want sets are in got[], or one in `first`)
     if (want > 1 && first == VK_NULL_HANDLE) {
         for (int i = 1; i < want; i++) c->set[i - 1] = got[i];
         c->n = want - 1;
-        c->s = s; c->seq = s->seq; c->pool = s->cur_pool;
+        c->owner = owner; c->seq = oseq; c->pool = *cur_pool;
         return got[0];
     }
     c->n = 0;
@@ -935,11 +999,11 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
 
 // count sets of one layout. count > 1: filled into out[] and VK_NULL_HANDLE returned when a pool took them all in one
 // call; otherwise (single set, or the batch didn't fit) one set returned.
-static VkDescriptorSet vk_alloc_set_one(VkDescriptorSetLayout layout, int count, VkDescriptorSet *out) {
-    Sub *s = sub();
+static VkDescriptorSet vk_alloc_set_one_from(VkDescriptorPool *pools, int *npools, int *cur_pool,
+                                             VkDescriptorSetLayout layout, int count, VkDescriptorSet *out) {
     for (;;) {
-        if (s->cur_pool == s->npools) {
-            if (s->npools == 64) FATAL("descriptor pools exhausted\n");
+        if (*cur_pool == *npools) {
+            if (*npools == 64) FATAL("descriptor pools exhausted\n");
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 32768}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16384},
                                             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32768},
                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4096},
@@ -947,22 +1011,22 @@ static VkDescriptorSet vk_alloc_set_one(VkDescriptorSetLayout layout, int count,
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024}};  // (TAA's compute passes)
             VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192,
                                              .poolSizeCount = 7, .pPoolSizes = sizes};
-            VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &s->pools[s->npools++]));
+            VK_CHECK(vkCreateDescriptorPool(g_vk.dev, &ci, NULL, &pools[(*npools)++]));
         }
         if (count > 1) {
             VkDescriptorSetLayout ls[ASET_BATCH];
             for (int i = 0; i < count; i++) ls[i] = layout;
             VkDescriptorSetAllocateInfo bai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                               .descriptorPool = s->pools[s->cur_pool], .descriptorSetCount = (uint32_t)count, .pSetLayouts = ls};
+                                               .descriptorPool = pools[*cur_pool], .descriptorSetCount = (uint32_t)count, .pSetLayouts = ls};
             if (vkAllocateDescriptorSets(g_vk.dev, &bai, out) == VK_SUCCESS) return VK_NULL_HANDLE;
             count = 1;  // (this pool is nearly full: take sets one at a time, as before, until it is)
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-                                          .descriptorPool = s->pools[s->cur_pool], .descriptorSetCount = 1, .pSetLayouts = &layout};
+                                          .descriptorPool = pools[*cur_pool], .descriptorSetCount = 1, .pSetLayouts = &layout};
         VkDescriptorSet set;
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
         if (r == VK_SUCCESS) return set;
-        s->cur_pool++;
+        (*cur_pool)++;
     }
 }
 
@@ -970,7 +1034,7 @@ static VkDescriptorSet vk_alloc_set_one(VkDescriptorSetLayout layout, int count,
 // 64 MB host-visible chunks (device-local when the GPU exposes resizable BAR); a chunk is reused once every
 // submission that allocated from it has completed.
 #define CHUNK_SIZE (64ull << 20)
-typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq; } Chunk;
+typedef struct { VkBuffer buf; VmaAllocation mem; uint8_t *ptr; uint64_t size, used, seq, fpool_epoch; } Chunk;
 static Chunk *chunks;
 static int nchunks, active = -1;
 
@@ -991,17 +1055,25 @@ static int new_chunk(uint64_t size) {
     return nchunks++;
 }
 
-static void ring_retire(void) {}  // chunks are recycled lazily in vk_transient
+static void ring_retire(void) {
+    if (pc_vr_enabled() && fpools[cur_fpool].epoch) {
+        const uint64_t fep = fpools[cur_fpool].epoch;
+        for (int i = 0; i < nchunks; i++)
+            if (chunks[i].fpool_epoch == fep) chunks[i].seq = submit_seq;
+    }
+}
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
     uint64_t pending = vk_pending_seq();
+    const uint64_t fep = pc_vr_enabled() ? fpool_cur()->epoch : 0;
     if (active >= 0) {
         Chunk *c = &chunks[active];
         uint64_t off = (c->used + align - 1) & ~(align - 1);
         if (off + size <= c->size) {
             c->used = off + size;
             c->seq = pending;
+            if (fep) c->fpool_epoch = fep;
             stat_upload_bytes += size;
             upload_unflushed += size;
             return (VkSpan){c->buf, off, c->ptr + off};
@@ -1010,11 +1082,13 @@ VkSpan vk_transient(uint64_t size, uint64_t align) {
     uint64_t done = vk_completed_seq();
     int pick = -1;
     for (int i = 0; i < nchunks; i++)
-        if (i != active && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
+        if (i != active && (!fep || chunks[i].fpool_epoch != fep) && chunks[i].seq <= done && chunks[i].size >= size) { pick = i; break; }
     if (pick < 0) pick = new_chunk(size > CHUNK_SIZE ? size : CHUNK_SIZE);
+    else if (chunks[pick].seq) setc_gen++;  // recycled transient buffer offsets: never collide in setc
     active = pick;
     chunks[pick].used = size;
     chunks[pick].seq = pending;
+    chunks[pick].fpool_epoch = fep;
     stat_upload_bytes += size;
     upload_unflushed += size;
     return (VkSpan){chunks[pick].buf, 0, chunks[pick].ptr};
@@ -1059,7 +1133,7 @@ enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F
 // alloc: the span's size when more than the bytes compared and copied (the rest is never read)
 static VkSpan copy_dedupe_in(int slot, const void *data, uint64_t size, uint64_t alloc, uint64_t align) {
     static struct { uint64_t seq, size; uint8_t data[0x800]; VkSpan span; } last[DEDUPE_SLOTS];
-    uint64_t seq = vk_pending_seq();
+    uint64_t seq = vr_frame_seq();
     if (size > sizeof last[0].data) return vk_transient_copy(data, size, align);
     if (last[slot].seq == seq && last[slot].size == size && !memcmp(last[slot].data, data, size)) return last[slot].span;
     VkSpan s = vk_transient(alloc > size ? alloc : size ? size : 16, align);
@@ -1152,6 +1226,7 @@ static VkSpan guest_copy_line(uint64_t addr, uint64_t size) {
             if (!stale) {
                 uint64_t pending = vk_pending_seq();
                 if (chunks[e->chunk].seq < pending) chunks[e->chunk].seq = pending;
+                if (pc_vr_enabled()) chunks[e->chunk].fpool_epoch = fpool_cur()->epoch;
                 stat_gcopy_hit++;
                 return e->span;
             }
@@ -1193,6 +1268,7 @@ static VkSpan guest_copy(uint64_t addr, uint64_t size) {
             if (!stale) {
                 uint64_t pending = vk_pending_seq();
                 if (chunks[e->chunk].seq < pending) chunks[e->chunk].seq = pending;
+                if (pc_vr_enabled()) chunks[e->chunk].fpool_epoch = fpool_cur()->epoch;
                 stat_gcopy_hit++;
                 return e->span;
             }
@@ -1453,6 +1529,19 @@ const char *renderer_stats(void) {
                  atomic_exchange(&prof_c_prog, 0) / 1e6, (unsigned long long)atomic_exchange(&prof_c_nprog, 0),
                  atomic_exchange(&prof_c_pipe, 0) / 1e6, (unsigned long long)atomic_exchange(&prof_c_npipe, 0),
                  atomic_exchange(&prof_c_comp, 0) / 1e6);
+        if (pc_vr_enabled()) {
+            const uint64_t fd = stat_fast_draws - stat_fast_draws_prev;
+            stat_fast_draws_prev = stat_fast_draws;
+            n = strlen(stats_text);
+            snprintf(stats_text + n, sizeof stats_text - n,
+                     " | vr-fast: draw %llu s0 %llu/%llu s1 %llu/%llu ftex %llu vbuf %llu",
+                     (unsigned long long)fd, (unsigned long long)stat_vr_stage0_hits,
+                     (unsigned long long)stat_vr_stage0_calls, (unsigned long long)stat_vr_stage1_hits,
+                     (unsigned long long)stat_vr_stage1_calls, (unsigned long long)stat_vr_ftex_hits,
+                     (unsigned long long)stat_vr_vbuf_hits);
+            stat_vr_stage0_hits = stat_vr_stage0_calls = stat_vr_stage1_hits = stat_vr_stage1_calls = 0;
+            stat_vr_ftex_hits = stat_vr_vbuf_hits = 0;
+        }
         prof_views_created = 0;
         prof_tex_checks = prof_tex_samples = prof_tex_full = prof_tex_full_bytes = prof_tex_dyn = 0;
         prof_exec = prof_draw = prof_sets = prof_vtx = prof_submit = prof_pre = prof_key = prof_dyn = prof_tex = prof_up = prof_gpu = 0;
@@ -1465,16 +1554,20 @@ const char *renderer_stats(void) {
     return stats_text;
 }
 
-static uint64_t vbuf_gen = 1;
-static uint64_t ubuf_gen[6] = {1, 1, 1, 1, 1, 1};
-static uint64_t rt_gen = 1, tex_gen[6] = {1, 1, 1, 1, 1, 1};
+static uint64_t vbuf_gen = 1, vbuf_slot_gen[16] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+static uint64_t ubuf_gen[6] = {1, 1, 1, 1, 1, 1}, sbuf_gen[6] = {1, 1, 1, 1, 1, 1};
+static uint64_t rt_gen = 1, tex_gen[6] = {1, 1, 1, 1, 1, 1}, spool_gen = 1, hc_list_gen = 1, vr_list_gen = 1;
 
 static void st_defaults(void) {
     memset(&st, 0, sizeof st);
     vbuf_gen++;
-    for (int i = 0; i < 6; i++) ubuf_gen[i]++;
+    for (int i = 0; i < 16; i++) vbuf_slot_gen[i]++;
+    for (int i = 0; i < 6; i++) { ubuf_gen[i]++; sbuf_gen[i]++; }
     rt_gen++;
     for (int i = 0; i < 6; i++) tex_gen[i]++;
+    spool_gen++;
+    vr_list_gen++;
+    fast_draw.valid = false;
     for (int i = 0; i < 16; i++) {
         st.viewport[i][2] = 1280; st.viewport[i][3] = 720;
         st.scissor[i][2] = 16384; st.scissor[i][3] = 16384;
@@ -2181,6 +2274,7 @@ static void vk_end_pass_at(int line);
 void vk_end_pass(void) { vk_end_pass_at(0); }
 #define vk_end_pass() vk_end_pass_at(__LINE__)
 static void vk_end_pass_at(int line) {
+    fast_draw.valid = false;
     if (!ps.open) return;
     if (prof && line < 4096) prof_end_line[line]++;
     if (prof_enabled() && line < 4096) {  // (the profiler) passes ended, by the line that ended them
@@ -3067,6 +3161,7 @@ typedef struct Prog {
     // uniform buffers it compares. (Last: in the middle they moved the fields every draw reads, ~2% of the render
     // thread at 720p with the cache off.)
     bool reuse_stage[2];
+    bool reuse_mvec[2];
     uint32_t reuse_mask[2];
     uint8_t set_idx[2][MAX_BIND];
     uint8_t set_n[2];
@@ -3190,12 +3285,15 @@ static void stage_cpu_control_init(void) {
 static void stage_reuse_plan(Prog *p) {
     for (unsigned set = 0; set < 2; set++) {
         p->reuse_stage[set] = true;
+        p->reuse_mvec[set] = false;
         p->reuse_mask[set] = 0;
         for (int i = 0; i < p->nbinds; i++) {
             const VkBindingInfo *b = &p->binds[i];
             if (b->set != set) continue;
             bool buffer = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
             if (buffer && b->binding < 17) p->reuse_mask[set] |= 1u << b->binding;
+            else if (b->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && b->binding == MVEC_HISTORY_BINDING)
+                p->reuse_mvec[set] = true;
             else if (!(buffer && (b->binding == 18 || b->binding == 19)) &&
                      !(b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && b->binding >= 32)) p->reuse_stage[set] = false;
         }
@@ -7420,6 +7518,7 @@ static void hc_copy_flush(VkCommandBuffer *cb, VkBuffer dst, VkBufferCopy *rg, i
 // A list begins: the written geometry pages leave the copy, and every geometry page of a live chunk it doesn't hold
 // is copied over (runs of pages, in the list's upload commands: before its draws)
 static void hc_list_begin(void) {
+    hc_list_gen++;
     if (!hc_ready()) return;
     uint64_t t0 = SDL_GetTicksNS();
     uint64_t b0 = hc_stat_bytes, r0 = hc_stat_runs, w0 = hc_stat_written;  // (the slow-list line below)
@@ -7587,9 +7686,8 @@ static bool vdyn_hit(uint64_t addr, uint64_t size) {
 }
 
 // (render thread) a fetch read in place: copied instead (false) if its region was marked; some small ones sampled
-static bool vdyn_fetch(uint64_t addr, uint64_t size) {
+static bool vdyn_fetch(uint64_t addr, uint64_t size, bool gw) {
     if (!size || !vdyn_on()) return true;
-    bool gw = gw_overlaps(addr, addr + size);
     if (vdyn_mode == 2 && size <= VDYN_SAMPLE_MAX && !gw) return false;
     if (size <= VDYN_COPY_MAX && vdyn_hit(addr, size)) return false;
     if (size > VDYN_SAMPLE_MAX || addr < HEAP_BASE || addr + size > HEAP_BASE + HEAP_MAX) return true;
@@ -7737,11 +7835,12 @@ static void vdyn_reset(void) {  // (vk_exec_reset, the GPU idle: another boot, o
 // in place from the import (guest_direct), its pages then geometry for the next list's copy (and its chunk wanted).
 // While a storing shader whose stores aren't known holds the list (barr.chunk_hold), in place.
 static bool guest_fetch(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSize *off) {
-    if (gsnap_verts() && size && size <= gsnap_verts_max() && !gw_overlaps(addr, addr + size)) return false;  // (copied)
-    if (!vdyn_fetch(addr, size)) return false;  // (copied)
+    const bool gw = size ? gw_overlaps(addr, addr + size) : false;
+    if (gsnap_verts() && size && size <= gsnap_verts_max() && !gw) return false;  // (copied)
+    if (!vdyn_fetch(addr, size, gw)) return false;  // (copied)
     if (!guest_direct(addr, size, buf, off)) return false;
     if (!hc_nch) return true;
-    if (barr.chunk_hold || !size || addr + size > HEAP_BASE + hc_size || gw_overlaps(addr, addr + size)) {
+    if (barr.chunk_hold || !size || addr + size > HEAP_BASE + hc_size || gw) {
         hc_stat_inplace++;
         return true;
     }
@@ -7784,8 +7883,17 @@ static uint32_t g_cs_cap, g_cs_n;
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap import: its pages are replaced (re-imported on first use).
+static void vr_exec_fast_reset(void);
 void vk_exec_reset(void) {
     vdyn_reset();
+    vr_exec_fast_reset();
+    hc_list_gen++;
+    vr_list_gen++;
+    for (int i = 0; i < FPOOLS; i++) {
+        for (int p = 0; p < fpools[i].npools; p++) vkResetDescriptorPool(g_vk.dev, fpools[i].pools[p], 0);
+        fpools[i].cur_pool = 0; fpools[i].epoch = 0; fpools[i].frame_id = 0; fpools[i].last_seq = 0; fpools[i].used_in_sub = false;
+    }
+    setc_gen++;
     hud_event_dialogue = false;
     hud_scope = (HudScope){0};
     hud_frame = UINT64_MAX; hud_quick_ns = 0; hud_quick = false;
@@ -8059,7 +8167,10 @@ static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescripto
     if (off < 0) off = getenv("SAVAGEWIND_VK_NO_SET_CACHE") != NULL;
     stat_sets++;
     SetEnt *e = NULL;
-    uint64_t seq = vk_pending_seq() + (setc_gen << 40), h = 0, h2 = 0;
+    extern uint32_t vk_view_gen;
+    const uint64_t base_seq = pc_vr_enabled() ? fpool_cur()->epoch : vk_pending_seq();
+    const uint64_t gen_key = (setc_gen ^ (uint64_t)vk_view_gen) << 40;
+    uint64_t seq = base_seq + gen_key, h = 0, h2 = 0;
     bool fast = (stage_cpu_opts() & 16) != 0;
     if (!off) {
         h = (uint64_t)(uintptr_t)layout;
@@ -8104,7 +8215,7 @@ static VkDescriptorSet set_finish(VkDescriptorSetLayout layout, VkWriteDescripto
     for (int i = 0; i < n; i++) w[i].dstSet = ds;
     if (n) rec_UpdateDescriptorSets((uint32_t)n, w);
     if (e) {
-        e->seq = vk_pending_seq() + (setc_gen << 40);  // (the set lives in this submission's pools)
+        e->seq = (pc_vr_enabled() ? fpool_cur()->epoch : vk_pending_seq()) + ((setc_gen ^ (uint64_t)vk_view_gen) << 40);
         e->hash = h; e->hash2 = h2; e->layout = layout; e->set = ds; e->n = (uint32_t)n;
     }
     return ds;
@@ -8327,7 +8438,7 @@ static VkDescriptorBufferInfo gsnap_info(int stage) {
         if (m && (stage == 0 || stage == 1)) n_other++;
         static uint64_t eseq = ~0ull;
         static VkDescriptorBufferInfo ebi;
-        uint64_t sq = vk_pending_seq();
+        uint64_t sq = vr_frame_seq();
         if (eseq != sq) {
             VkSpan e = vk_transient(GSNAP_N * 16 + 16, 256);
             memset(e.ptr, 0, GSNAP_N * 16 + 16);
@@ -8355,7 +8466,7 @@ static VkDescriptorBufferInfo gsnap_info(int stage) {
         if (x.addr + x.size > hi) x.size = (hi - x.addr) & ~3ull;
         r[n++] = x;
     }
-    uint64_t seq = vk_pending_seq();
+    uint64_t seq = vr_frame_seq();
     for (int c = 0; c < 32; c++)  // (the same ranges again in this submission: the same copy)
         if (cache[c].seq == seq && cache[c].n == n && !memcmp(cache[c].r, r, sizeof r[0] * (size_t)n)) {
             n_reuse++;
@@ -8510,7 +8621,7 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
         if (!rscale_row0 && !si->ntex) {
             static uint64_t id_seq;
             static VkDescriptorBufferInfo id_bi;
-            uint64_t seq = vk_pending_seq();
+            uint64_t seq = vr_frame_seq();
             if (id_seq != seq) {
                 // (room for the declared 65 rows, as copy_dedupe_in's alloc: the descriptor's range must stay in the
                 // buffer; only row 0 is read with no textures)
@@ -8518,7 +8629,7 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
                 VkSpan sp = vk_transient(sizeof(float[65][4]), 256);
                 memcpy(sp.ptr, rs1, sizeof rs1);
                 id_bi = ubo_span(sp, sizeof(float[65][4]));
-                id_seq = vk_pending_seq();
+                id_seq = vr_frame_seq();
             }
             bi[n] = id_bi;
         } else {
@@ -8539,11 +8650,11 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
         if (!tint) {
             static uint64_t zero_seq;
             static VkDescriptorBufferInfo zero_bi;
-            uint64_t seq = vk_pending_seq();
+            uint64_t seq = vr_frame_seq();
             if (zero_seq != seq) {
                 float zero[8] = {0};
                 zero_bi = ubo_span(vk_transient_copy(zero, 32, 256), 32);
-                zero_seq = vk_pending_seq();
+                zero_seq = vr_frame_seq();
             }
             bi[n] = zero_bi;
         } else {
@@ -8660,6 +8771,7 @@ static inline VkDescriptorSet stage_set_reuse(Prog *p, VkDescriptorSetLayout lay
     return stage_set_reuse_on(p, layout, set, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
 }
 // STAGE_REUSE_TEST_END
+#include "vr_exec_fast.inc"
 
 // ================================================================== compute
 typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; } CsProg;
@@ -9871,6 +9983,7 @@ static void map_hold_copy(TexBackend *b, bool save) {
 RT_ON_RESET(map_hold_reset) { map_hold.valid = false; }
 
 static void draw_(CmdRec *r, bool indexed) {
+    if (vr_fast_draw_try(r, indexed)) return;
     if (profd) prof_tp_ = SDL_GetTicksNS();
     ProfZone pz0 = PZ_NOW();
     fg_before_draw();
@@ -10216,11 +10329,13 @@ static void draw_(CmdRec *r, bool indexed) {
     scene_post(pr, r);
     if (pr->hdr && (vk_hdr_game_enabled() || !g_settings.tone_mapper)) pr = pr->hdr;  // (the game's tonemap draw: HDR or tone mapper off)
     fg_draw(pr, r);
-    snap_reason = "draw-depthwrite";
-    if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
-    snap_reason = "draw-colorwrite";
-    for (int i = 0; i < st.rt.ncolor; i++)
-        if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
+    if (fbk.snap_mask) {
+        snap_reason = "draw-depthwrite";
+        if (st.rt.depth && st.ds[0] && st.ds[1]) snapshots_invalidate(st.rt.depth);
+        snap_reason = "draw-colorwrite";
+        for (int i = 0; i < st.rt.ncolor; i++)
+            if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
+    }
     if (profd) {
         uint64_t now = SDL_GetTicksNS();
         prof_snapshots += now - prof_stage_start;
@@ -10278,7 +10393,9 @@ static void draw_(CmdRec *r, bool indexed) {
     // the camera's motion in the fallback). In Labo VR mode full-screen eye passes use the 48-index lens polygon
     // instead of a 3- or 6-index screen quad, so treat recognised lens-polygon draws as full-screen too (both here
     // and for the reactive mask below, so full-screen fog/light composites do not flood DLSS's Bias Current Color).
-    const bool lens_polygon = indexed && pc_vr_enabled() && vr_lens_is_polygon(nvn_layer_draw(r), r->x[3], r->x[2]);
+    const bool lens_polygon = indexed && pc_vr_enabled() &&
+        (ps.mvec >= 0 || rtr_on() || (vr_draw_layer_draw & (PC_VR_LAYER_DRAW_LENS | PC_VR_LAYER_DRAW_LENS_HIDDEN)) != 0) &&
+        vr_lens_is_polygon(vr_draw_layer_draw, r->x[3], r->x[2]);
     bool fullscreen = (r->x[2] <= 6 || lens_polygon) && st.viewport[0][2] >= ps.w * 0.9f / ps.sx &&
                       st.viewport[0][3] >= ps.h * 0.9f / ps.sy;
     const bool mvec_drawn_tex = vr_mvec_skip_drawn_texture(&pr, fullscreen, origin, dmode);
@@ -10320,9 +10437,11 @@ static void draw_(CmdRec *r, bool indexed) {
             md.cb[md.h.ncb++] = (MvecCb){u.addr, (uint32_t)size, (uint8_t)k, {0}};
         }
         md.h.flags = 0;  // does the vertex shader sample a texture the GPU draws into (mvec.c w_draw: then no motion of its own)
-        for (int i = 0; i < pr->vi->ntex && !md.h.flags; i++) {
-            NvnTexture *et = shader_texture_object(0, &pr->vi->tex[i]);
-            if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) md.h.flags = MVEC_DRAWN_TEXTURE;
+        if (!mvec_skip_drawn_textures()) {
+            for (int i = 0; i < pr->vi->ntex && !md.h.flags; i++) {
+                NvnTexture *et = shader_texture_object(0, &pr->vi->tex[i]);
+                if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) md.h.flags = MVEC_DRAWN_TEXTURE;
+            }
         }
 #undef md
         mvec_seq = mvec_draw_commit();
@@ -10702,7 +10821,7 @@ have_pipe: {
     uint32_t dyn[64];
     int ndyn = 0;
     drw.hud_clip = drw.hud_cut = false;  // (hud_patch, while the vertex stage's constant buffers are bound)
-    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL, dyn, &ndyn);
+    VkDescriptorSet vset = vr_stage0_set(pr, pr->set_layout[0], pr->vi, dyn, &ndyn);
     PROFD_ADD(prof_sets);
     ProfZone pz4 = PZ_NOW();
     PZ_SPAN("exec/draw/sets", pz3, pz4);
@@ -10711,26 +10830,29 @@ have_pipe: {
     static VkDescriptorImageInfo fii[64] __attribute__((aligned(64)));
     uint64_t prof_tx_ = profd ? SDL_GetTicksNS() : 0;
     drw.sdw_fix.s = 0;
-    shadow_copy_note(pr->fi);
-    if (stage_cpu_opts() & 64) tex_prefetch(1, pr->fi, 1);
-    for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
-        float sc[2]; uint32_t wh[2];
-        texture_info(1, pr->fi, i, &fii[i], sc, wh);
-        // The map's animated refraction must sample the background, before the
-        // interactive cursor and its labels. Sampling the finished UI produces
-        // a second, displaced scanline-shaped copy of "Mark" as the cursor moves.
-        if (g_cur_fs_hash == 0xe91b1fb6e1eb920bULL && i == 1 && map_background &&
-            map_background_frame == renderer_present_count()) {
-            fii[i].imageView = post_view(map_background);
-            fii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-            sc[0] = sc[1] = 1;
-        }
+    if (!vr_ftex_memo_try(pr->fi)) {
+        shadow_copy_note(pr->fi);
+        if (stage_cpu_opts() & 64) tex_prefetch(1, pr->fi, 1);
+        for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+            float sc[2]; uint32_t wh[2];
+            texture_info(1, pr->fi, i, &fii[i], sc, wh);
+            // The map's animated refraction must sample the background, before the
+            // interactive cursor and its labels. Sampling the finished UI produces
+            // a second, displaced scanline-shaped copy of "Mark" as the cursor moves.
+            if (g_cur_fs_hash == 0xe91b1fb6e1eb920bULL && i == 1 && map_background &&
+                map_background_frame == renderer_present_count()) {
+                fii[i].imageView = post_view(map_background);
+                fii[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                sc[0] = sc[1] = 1;
+            }
 
-        drw.tex_sc[1][i][0] = sc[0]; drw.tex_sc[1][i][1] = sc[1]; drw.tex_wh[1][i][0] = wh[0]; drw.tex_wh[1][i][1] = wh[1];
-        if (sc[0] > 1 && wh[0] == wh[1] && !drw.sdw_fix.s) {  // a shadow map made bigger (its texel size: cbuf_info)
-            NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
-            if (t && vk_texture_scale_group(t) == RS_SHADOW) { drw.sdw_fix.gw = wh[0]; drw.sdw_fix.gh = wh[1]; drw.sdw_fix.s = sc[0]; }
+            drw.tex_sc[1][i][0] = sc[0]; drw.tex_sc[1][i][1] = sc[1]; drw.tex_wh[1][i][0] = wh[0]; drw.tex_wh[1][i][1] = wh[1];
+            if (sc[0] > 1 && wh[0] == wh[1] && !drw.sdw_fix.s) {  // a shadow map made bigger (its texel size: cbuf_info)
+                NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+                if (t && vk_texture_scale_group(t) == RS_SHADOW) { drw.sdw_fix.gw = wh[0]; drw.sdw_fix.gh = wh[1]; drw.sdw_fix.s = sc[0]; }
+            }
         }
+        vr_ftex_memo_store(pr->fi);
     }
     drw.up_fix.sx = 0;
     {   // a scaled scene's half-size buffers brought back by nearest depth: the texel grid and step scaled (drw.up_fix)
@@ -10852,7 +10974,7 @@ have_pipe: {
     }
     VkDescriptorSet fset = vr_draw_rune_test
         ? stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn)
-        : stage_set_reuse(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn);
+        : vr_stage1_set(pr, pr->set_layout[1], pr->fi, rs0, tint, fii, dyn, &ndyn);
     drw.sdw_fix.s = 0, drw.up_fix.sx = 0, drw.fxaa_off = false;
     if (profd) prof_sets += SDL_GetTicksNS() - prof_t1_;
     PZ_SPAN("exec/draw/sets", pz6, PZ_NOW());
@@ -10894,7 +11016,8 @@ have_pipe: {
     // (vr_lens_mask.h): their indices and stream 0 vertices in place of the game's
     VrLensDraw lens;
     const bool lens_draw = indexed && native &&
-        vr_lens_draw(nvn_layer_draw(r), r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)dmemo.pipe.k.s.stride[0],
+        (lens_polygon || pr->vr_lens_about_axis || dmemo.pipe.k.s.stride[0] == sizeof(VrLensVertex)) &&
+        vr_lens_draw(vr_draw_layer_draw, r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)dmemo.pipe.k.s.stride[0],
                      pr->vr_lens_about_axis, &lens);
     VkSpan lens_vb = {0};
     bool lens_cached = false;
@@ -10960,9 +11083,19 @@ have_pipe: {
             if (base_vertex > 0) max_index += (uint32_t)base_vertex;
         }
     }
-    if (use_index && (dc.ibuf != ib.buf || dc.ioff != ib.off || dc.itype != (uint32_t)itype_vk)) {
-        rec_CmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
-        dc.ibuf = ib.buf; dc.ioff = ib.off; dc.itype = itype_vk;
+    uint32_t first_idx = 0;
+    const bool ib_direct = scan_src != NULL;
+    if (use_index) {
+        const uint32_t idx_unit = itype_vk == VK_INDEX_TYPE_UINT16 ? 2u : 4u;
+        VkDeviceSize bind_off = ib.off;
+        if (ib.off % idx_unit == 0 && (ib.off / idx_unit) <= UINT32_MAX) {
+            first_idx = (uint32_t)(ib.off / idx_unit);
+            bind_off = 0;
+        }
+        if (dc.ibuf != ib.buf || dc.ioff != bind_off || dc.itype != (uint32_t)itype_vk) {
+            rec_CmdBindIndexBuffer(cb, ib.buf, bind_off, itype_vk);
+            dc.ibuf = ib.buf; dc.ioff = bind_off; dc.itype = itype_vk;
+        }
     }
     if (profd) {
         uint64_t now = SDL_GetTicksNS();
@@ -10974,6 +11107,7 @@ have_pipe: {
     VkBuffer vbufs[17];
     VkDeviceSize voffs[17];
     uint32_t vdirty = 0;
+    bool all_vbuf_direct = true;
     for (uint32_t sm = dmemo.pipe.k.s.used_streams & ((1u << 17) - 1); sm; sm &= sm - 1) {
         int s = __builtin_ctz(sm);
         VkSpan sp;
@@ -10987,16 +11121,29 @@ have_pipe: {
             Range v = st.vbuf[s];
             VkBuffer dbuf;
             VkDeviceSize doff;
-            if (v.addr && v.size && guest_fetch(v.addr, v.size, &dbuf, &doff)) {
-                if (profd) prof_vertex_direct++;
-                race_probe_note(v.addr, v.size, false);
-                if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
-                    vbufs[s] = dbuf; voffs[s] = doff;
-                    dc.vbuf[s] = dbuf; dc.voff[s] = doff;
-                    vdirty |= 1u << s;
+            if (v.addr && v.size) {
+                if (vr_vbuf_res_lookup(s, v.addr, v.size, &dbuf, &doff)) {
+                    if (profd) prof_vertex_direct++;
+                    if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
+                        vbufs[s] = dbuf; voffs[s] = doff;
+                        dc.vbuf[s] = dbuf; dc.voff[s] = doff;
+                        vdirty |= 1u << s;
+                    }
+                    continue;
                 }
-                continue;
+                if (guest_fetch(v.addr, v.size, &dbuf, &doff)) {
+                    if (profd) prof_vertex_direct++;
+                    race_probe_note(v.addr, v.size, false);
+                    vr_vbuf_res_store(s, v.addr, v.size, dbuf, doff);
+                    if (dc.vbuf[s] != dbuf || dc.voff[s] != doff) {
+                        vbufs[s] = dbuf; voffs[s] = doff;
+                        dc.vbuf[s] = dbuf; dc.voff[s] = doff;
+                        vdirty |= 1u << s;
+                    }
+                    continue;
+                }
             }
+            all_vbuf_direct = false;
             if (scan_src) {  // copying after all: the index scan bounds the copy
                 if (scan_isz == 2) max_index = scan_max_u16(scan_src, icount, st.prim_restart, (uint16_t)scan_restart, max_index);
                 else max_index = scan_max_u32(scan_src, icount, st.prim_restart, scan_restart, max_index);
@@ -11051,7 +11198,7 @@ have_pipe: {
     }
     if (use_index ? icount : count) hdr_record_draw(pr);
     if (!use_index) rec_CmdDraw(cb, count, inst, first, base_inst);
-    else rec_CmdDrawIndexed(cb, icount, inst, 0, base_vertex, base_inst);
+    else rec_CmdDrawIndexed(cb, icount, inst, first_idx, base_vertex, base_inst);
     if (oq >= 0) rec_CmdEndQuery(cb, oq_pool, (uint32_t)oq);
     vr_after_draw(pr, r);
     stat_draws++;
@@ -11068,6 +11215,8 @@ have_pipe: {
                                                (unsigned long long)g_cur_fs_hash);
     }
     cum_draws++;
+    vr_fast_draw_arm(r, pr, indexed, native, lens_draw, mvec_draw, mdp != NULL, rt_cap_kind, oq,
+                     ib_direct, all_vbuf_direct, lst_on || rt_spike_period(), mode, itype_vk, count);
     if (g_debug_frame) pick_after_draw();
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
@@ -12176,6 +12325,7 @@ static void fg_before_draw(void) {
 }
 
 static void fg_draw(Prog *pr, CmdRec *r) {
+    if (pc_vr_enabled()) return;
     if (!g_fg_want && !dlss_wanted() && !rt_xess()) return;  // (DLSS's and XeSS's camera vectors: dlss_scene and
                                                              //  fsr3_scene's XeSS branch make them the same way)
     if (st.rt.depth && vk_texture_scale_group(st.rt.depth) == RS_SCENE) {
@@ -13297,7 +13447,7 @@ void vk_list_stats_frame(void) {
 
 static void exec_list(uint64_t handle, int depth) {
     uint64_t p = handle;
-    if (depth == 0) { tex_gen[0]++; tex_gen[1]++; }
+    if (depth == 0) { tex_gen[0]++; tex_gen[1]++; vr_list_gen++; fast_draw.valid = false; }
     if (lst_on < 0) lst_on = getenv("SAVAGEWIND_VK_LIST_STATS") != NULL;
     if (lst_on) lst_begin(depth);
     for (int guard = 0; guard < 10000000; guard++) {
@@ -13313,21 +13463,7 @@ static void exec_list(uint64_t handle, int depth) {
             LOG("[op] %u depth %d: %llx %llx %llx %llx %llx\n", r->op, depth, (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                 (unsigned long long)r->x[2], (unsigned long long)r->x[3], (unsigned long long)r->x[4]);
         if (lst_on) { lst_op(depth, r); lst_depth = depth; }
-        switch (r->op) {  // (key_gen: what the program and pipeline keys read)
-        case CMD_UI_SCOPE:
-            if (r->x[0] == NVN_UI_PANE_X) { marker_pane_x = r->f[0]; break; }
-            marker_pane_x = 0;  // (a layout's own scope: no pane's offset of another layout)
-            if (r->x[0]) hud_scope_enter(&hud_scope, (unsigned)r->x[0]);
-            else hud_scope_leave(&hud_scope);
-            break;
-        case CMD_BIND_PROGRAM: case CMD_BIND_BLEND: case CMD_BIND_CHANNEL_MASK: case CMD_BIND_COLOR: case CMD_BIND_MULTISAMPLE:
-        case CMD_BIND_POLYGON: case CMD_BIND_VERTEX_ATTRIB: case CMD_BIND_VERTEX_STREAM: case CMD_SET_RENDER_TARGETS:
-        case CMD_SET_DEPTH_CLAMP:
-            key_gen++;
-            break;
-        default: break;
-        }
-        switch (r->op) {
+        switch (r->op) {  // (key_gen: what the program and pipeline keys read; no-op binds preserve fast_draw and gens)
         case CMD_END:
             if (lst_on) lst_end(depth);
             return;
@@ -13342,29 +13478,81 @@ static void exec_list(uint64_t handle, int depth) {
             }
             break;
         }
-        case CMD_BIND_PROGRAM: st.program = (NvnProgram *)(uintptr_t)r->x[0]; break;
-        case CMD_BIND_BLEND: { uint8_t *b = x; memcpy(st.blend[b[0] & 7], b, 8); break; }
-        case CMD_BIND_CHANNEL_MASK: memcpy(&st.channel_mask, x, 4); break;
-        case CMD_BIND_COLOR: memcpy(st.color_state, x, 4); break;
-        case CMD_BIND_DEPTH_STENCIL: memcpy(st.ds, x, 8); break;
-        case CMD_BIND_MULTISAMPLE: memcpy(st.ms, x, 0x18); break;
-        case CMD_BIND_POLYGON: memcpy(st.poly, x, 4); break;
-        case CMD_BIND_VERTEX_ATTRIB:
-            st.nattrib = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
-            memcpy(st.attrib, x, st.nattrib * 4);
+        case CMD_UI_SCOPE:
+            fast_draw.valid = false;
+            if (r->x[0] == NVN_UI_PANE_X) { marker_pane_x = r->f[0]; break; }
+            marker_pane_x = 0;  // (a layout's own scope: no pane's offset of another layout)
+            if (r->x[0]) hud_scope_enter(&hud_scope, (unsigned)r->x[0]);
+            else hud_scope_leave(&hud_scope);
             break;
-        case CMD_BIND_VERTEX_STREAM:
-            st.nstream = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
-            memcpy(st.stream, x, st.nstream * 8);
+        case CMD_BIND_PROGRAM: {
+            NvnProgram *np = (NvnProgram *)(uintptr_t)r->x[0];
+            if (st.program != np) { st.program = np; key_gen++; fast_draw.valid = false; }
             break;
-        case CMD_BIND_VERTEX_BUFFERS:
-            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(&st.vbuf[r->x[0] + i], (uint8_t *)x + i * 16, 16);
-            vbuf_gen++;
+        }
+        case CMD_BIND_BLEND: {
+            uint8_t *b = x;
+            if (memcmp(st.blend[b[0] & 7], b, 8)) { memcpy(st.blend[b[0] & 7], b, 8); key_gen++; fast_draw.valid = false; }
             break;
-        case CMD_BIND_UNIFORM_BUFFERS:
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++)
-                memcpy(&st.ubuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
-            if (r->x[0] < 6) ubuf_gen[r->x[0]]++;
+        }
+        case CMD_BIND_CHANNEL_MASK:
+            if (memcmp(&st.channel_mask, x, 4)) { memcpy(&st.channel_mask, x, 4); key_gen++; fast_draw.valid = false; }
+            break;
+        case CMD_BIND_COLOR:
+            if (memcmp(st.color_state, x, 4)) { memcpy(st.color_state, x, 4); key_gen++; fast_draw.valid = false; }
+            break;
+        case CMD_BIND_DEPTH_STENCIL:
+            if (memcmp(st.ds, x, 8)) { memcpy(st.ds, x, 8); fast_draw.valid = false; }
+            break;
+        case CMD_BIND_MULTISAMPLE:
+            if (memcmp(st.ms, x, 0x18)) { memcpy(st.ms, x, 0x18); key_gen++; fast_draw.valid = false; }
+            break;
+        case CMD_BIND_POLYGON:
+            if (memcmp(st.poly, x, 4)) { memcpy(st.poly, x, 4); key_gen++; fast_draw.valid = false; }
+            break;
+        case CMD_BIND_VERTEX_ATTRIB: {
+            int na = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
+            if (st.nattrib != na || memcmp(st.attrib, x, (size_t)na * 4)) {
+                st.nattrib = na;
+                memcpy(st.attrib, x, (size_t)na * 4);
+                key_gen++;
+                fast_draw.valid = false;
+            }
+            break;
+        }
+        case CMD_BIND_VERTEX_STREAM: {
+            int ns = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
+            if (st.nstream != ns || memcmp(st.stream, x, (size_t)ns * 8)) {
+                st.nstream = ns;
+                memcpy(st.stream, x, (size_t)ns * 8);
+                key_gen++;
+                fast_draw.valid = false;
+            }
+            break;
+        }
+        case CMD_BIND_VERTEX_BUFFERS: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
+                uint64_t s = r->x[0] + i;
+                if (memcmp(&st.vbuf[s], (uint8_t *)x + i * 16, 16)) {
+                    memcpy(&st.vbuf[s], (uint8_t *)x + i * 16, 16);
+                    vbuf_slot_gen[s]++;
+                    changed = true;
+                }
+            }
+            if (changed) { vbuf_gen++; fast_draw.valid = false; }
+            break;
+        }
+        case CMD_BIND_UNIFORM_BUFFERS: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++) {
+                Range *dst = &st.ubuf[r->x[0]][r->x[1] + i];
+                if (memcmp(dst, (uint8_t *)x + i * 16, 16)) {
+                    memcpy(dst, (uint8_t *)x + i * 16, 16);
+                    changed = true;
+                }
+            }
+            if (changed && r->x[0] < 6) { ubuf_gen[r->x[0]]++; fast_draw.valid = false; }
             if (g_debug_frame && getenv("SAVAGEWIND_LOG_BINDS")) {
                 LOG("[bind] ubuf stage %llu slots %llu+%llu:", (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                     (unsigned long long)r->x[2]);
@@ -13375,14 +13563,29 @@ static void exec_list(uint64_t handle, int depth) {
                 LOG("\n");
             }
             break;
-        case CMD_BIND_STORAGE_BUFFERS:
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && r->x[0] < 6; i++)
-                memcpy(&st.sbuf[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 16, 16);
+        }
+        case CMD_BIND_STORAGE_BUFFERS: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && r->x[0] < 6; i++) {
+                Range *dst = &st.sbuf[r->x[0]][r->x[1] + i];
+                if (memcmp(dst, (uint8_t *)x + i * 16, 16)) {
+                    memcpy(dst, (uint8_t *)x + i * 16, 16);
+                    changed = true;
+                }
+            }
+            if (changed && r->x[0] < 6) { sbuf_gen[r->x[0]]++; fast_draw.valid = false; }
             break;
-        case CMD_BIND_TEXTURES:
-            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++)
-                memcpy(&st.tex[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 8, 8);
-            if (r->x[0] < 6) tex_gen[r->x[0]]++;
+        }
+        case CMD_BIND_TEXTURES: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++) {
+                uint64_t *dst = &st.tex[r->x[0]][r->x[1] + i];
+                if (memcmp(dst, (uint8_t *)x + i * 8, 8)) {
+                    memcpy(dst, (uint8_t *)x + i * 8, 8);
+                    changed = true;
+                }
+            }
+            if (changed && r->x[0] < 6) { tex_gen[r->x[0]]++; fast_draw.valid = false; }
             if (g_debug_frame && getenv("SAVAGEWIND_LOG_BINDS")) {
                 LOG("[bind] stage %llu slots %llu+%llu:", (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                     (unsigned long long)r->x[2]);
@@ -13397,18 +13600,35 @@ static void exec_list(uint64_t handle, int depth) {
                 LOG("\n");
             }
             break;
-        case CMD_BIND_TEXTURES_DEFERRED:  // (stage, first, count, handles): the handles as they are now
+        }
+        case CMD_BIND_TEXTURES_DEFERRED: {  // (stage, first, count, handles): the handles as they are now
+            bool changed = false;
             if (r->x[3] >= GUEST_LO && r->x[3] + r->x[2] * 8 <= GUEST_HI)
-                for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++)
-                    memcpy(&st.tex[r->x[0]][r->x[1] + i], (const uint8_t *)(uintptr_t)r->x[3] + i * 8, 8);
-            if (r->x[0] < 6) tex_gen[r->x[0]]++;
+                for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 32 && r->x[0] < 6; i++) {
+                    uint64_t *dst = &st.tex[r->x[0]][r->x[1] + i];
+                    if (memcmp(dst, (const uint8_t *)(uintptr_t)r->x[3] + i * 8, 8)) {
+                        memcpy(dst, (const uint8_t *)(uintptr_t)r->x[3] + i * 8, 8);
+                        changed = true;
+                    }
+                }
+            if (changed && r->x[0] < 6) { tex_gen[r->x[0]]++; fast_draw.valid = false; }
             break;
+        }
         case CMD_BIND_IMAGES:
+            fast_draw.valid = false;
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 8 && r->x[0] < 6; i++)
                 memcpy(&st.img[r->x[0]][r->x[1] + i], (uint8_t *)x + i * 8, 8);
             break;
-        case CMD_SET_TEXTURE_POOL: st.tpool = (NvnDescPool *)(uintptr_t)r->x[0]; tex_gen[0]++; tex_gen[1]++; break;
-        case CMD_SET_SAMPLER_POOL: st.spool = (NvnDescPool *)(uintptr_t)r->x[0]; break;
+        case CMD_SET_TEXTURE_POOL: {
+            NvnDescPool *np = (NvnDescPool *)(uintptr_t)r->x[0];
+            if (st.tpool != np) { st.tpool = np; tex_gen[0]++; tex_gen[1]++; fast_draw.valid = false; }
+            break;
+        }
+        case CMD_SET_SAMPLER_POOL: {
+            NvnDescPool *np = (NvnDescPool *)(uintptr_t)r->x[0];
+            if (st.spool != np) { st.spool = np; spool_gen++; fast_draw.valid = false; }
+            break;
+        }
         case CMD_SET_RENDER_TARGETS: {
             const struct { uint64_t tex[8]; NvnTextureView views[8]; uint8_t has_view[8]; uint64_t depth;
                            NvnTextureView dview; uint8_t has_dview; } *rt = x;
@@ -13425,7 +13645,7 @@ static void exec_list(uint64_t handle, int depth) {
             st.rt.has_dview = rt->has_dview;
             static int always = -1;
             if (always < 0) always = getenv("SAVAGEWIND_VK_PASS_RESTART") != NULL;
-            if (always || memcmp(&prev, &st.rt, sizeof prev)) { st.rt_dirty = true; rt_gen++; }
+            if (always || memcmp(&prev, &st.rt, sizeof prev)) { st.rt_dirty = true; rt_gen++; key_gen++; fast_draw.valid = false; }
             if (nfbrun && memcmp(&prev, &st.rt, sizeof prev)) fbdump_flush();
             if (logfb > 0 && !fbskip && memcmp(&prev, &st.rt, sizeof prev))
                 LOG("[feedback] targets %d (%ux%u fmt %#x) depth %d after %u draws\n", st.rt.ncolor, st.rt.ncolor && st.rt.color[0] ? st.rt.color[0]->width : 0,
@@ -13433,27 +13653,57 @@ static void exec_list(uint64_t handle, int depth) {
                     st.rt.depth != NULL, fb_draws);
             break;
         }
-        case CMD_SET_VIEWPORTS:
-            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.viewport[r->x[0] + i], (uint8_t *)x + i * 16, 16);
-            break;
-        case CMD_SET_SCISSORS:
-            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.scissor[r->x[0] + i], (uint8_t *)x + i * 16, 16);
-            break;
-        case CMD_SET_DEPTH_RANGES:
-            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) memcpy(st.depth_range[r->x[0] + i], (uint8_t *)x + i * 8, 8);
-            break;
-        case CMD_SET_BLEND_COLOR: memcpy(st.blend_color, x, 16); break;
-        case CMD_SET_STENCIL: {
-            int face = (int)r->x[0];
-            for (int f = 0; f < 2; f++) {
-                if (!(face & (1 << f))) continue;
-                if (r->x[6] == 0) st.stencil_ref[f] = (uint32_t)r->x[1];
-                else if (r->x[6] == 1) st.stencil_mask[f] = (uint32_t)r->x[1];
-                else st.stencil_vmask[f] = (uint32_t)r->x[1];
+        case CMD_SET_VIEWPORTS: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
+                if (memcmp(st.viewport[r->x[0] + i], (uint8_t *)x + i * 16, 16)) {
+                    memcpy(st.viewport[r->x[0] + i], (uint8_t *)x + i * 16, 16);
+                    changed = true;
+                }
             }
+            if (changed) fast_draw.valid = false;
             break;
         }
-        case CMD_SET_LINE_WIDTH: st.line_width = r->f[0]; break;
+        case CMD_SET_SCISSORS: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
+                if (memcmp(st.scissor[r->x[0] + i], (uint8_t *)x + i * 16, 16)) {
+                    memcpy(st.scissor[r->x[0] + i], (uint8_t *)x + i * 16, 16);
+                    changed = true;
+                }
+            }
+            if (changed) fast_draw.valid = false;
+            break;
+        }
+        case CMD_SET_DEPTH_RANGES: {
+            bool changed = false;
+            for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
+                if (memcmp(st.depth_range[r->x[0] + i], (uint8_t *)x + i * 8, 8)) {
+                    memcpy(st.depth_range[r->x[0] + i], (uint8_t *)x + i * 8, 8);
+                    changed = true;
+                }
+            }
+            if (changed) fast_draw.valid = false;
+            break;
+        }
+        case CMD_SET_BLEND_COLOR:
+            if (memcmp(st.blend_color, x, 16)) { memcpy(st.blend_color, x, 16); fast_draw.valid = false; }
+            break;
+        case CMD_SET_STENCIL: {
+            int face = (int)r->x[0];
+            bool changed = false;
+            for (int f = 0; f < 2; f++) {
+                if (!(face & (1 << f))) continue;
+                uint32_t v = (uint32_t)r->x[1];
+                uint32_t *dst = r->x[6] == 0 ? &st.stencil_ref[f] : r->x[6] == 1 ? &st.stencil_mask[f] : &st.stencil_vmask[f];
+                if (*dst != v) { *dst = v; changed = true; }
+            }
+            if (changed) fast_draw.valid = false;
+            break;
+        }
+        case CMD_SET_LINE_WIDTH:
+            if (st.line_width != r->f[0]) { st.line_width = r->f[0]; fast_draw.valid = false; }
+            break;
         case CMD_SET_DEPTH_CLAMP: {
             // BOTW draws its sun shadow cascades (and its sun occlusion query) with depth clamp: casters nearer the
             // light than a cascade's near plane (the cliff over the Shrine of Resurrection, tree tops above the view)
@@ -13463,7 +13713,8 @@ static void exec_list(uint64_t handle, int depth) {
             if (off < 0) off = getenv("SAVAGEWIND_NO_DEPTH_CLAMP") != NULL;
             static bool logged;
             if (r->x[0] && !logged) { logged = true; LOG("[nvn] SetDepthClamp on (depth clamp %s)\n", g_vk.depth_clamp ? "supported" : "not supported"); }
-            st.depth_clamp = r->x[0] != 0 && !off;
+            bool dc_val = r->x[0] != 0 && !off;
+            if (st.depth_clamp != dc_val) { st.depth_clamp = dc_val; key_gen++; fast_draw.valid = false; }
             break;
         }
         case CMD_SET_RASTERIZER_DISCARD: {
@@ -13473,13 +13724,28 @@ static void exec_list(uint64_t handle, int depth) {
                 LOG("[nvn] SetRasterizerDiscard %s (frame %llu, %llu draws discarded so far)\n", r->x[0] ? "on" : "off",
                     (unsigned long long)renderer_present_count(), (unsigned long long)stat_discarded);
             }
-            st.rasterizer_discard = r->x[0] != 0;
+            if (st.rasterizer_discard != (r->x[0] != 0)) { st.rasterizer_discard = r->x[0] != 0; fast_draw.valid = false; }
             break;
         }
-        case CMD_SET_POLYGON_OFFSET: memcpy(st.poly_offset, r->f, sizeof st.poly_offset); break;
-        case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
+        case CMD_SET_POLYGON_OFFSET:
+            if (memcmp(st.poly_offset, r->f, sizeof st.poly_offset)) {
+                memcpy(st.poly_offset, r->f, sizeof st.poly_offset);
+                fast_draw.valid = false;
+            }
+            break;
+        case CMD_SET_PRIMITIVE_RESTART: {
+            bool pr_on = r->x[0] != 0;
+            uint32_t ri = (uint32_t)r->x[1];
+            if (st.prim_restart != pr_on || st.restart_index != ri) {
+                st.prim_restart = pr_on;
+                st.restart_index = ri;
+                fast_draw.valid = false;
+            }
+            break;
+        }
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {
+            fast_draw.valid = false;
             snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
             if (ENV_ONCE("SAVAGEWIND_LOG_CLEARS") && index < st.rt.ncolor && st.rt.color[index])
@@ -13489,6 +13755,10 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_TEXTURE: {
+            fast_draw.valid = false;
+            vr_list_gen++;
+            tex_gen[0]++;
+            tex_gen[1]++;
             // ClearTexture(cmd, texture, view, region, color, mask): a render-target clear of the texture alone (renderer.m)
             const struct { uint64_t tex; NvnTextureView view; uint8_t has_view; int32_t region[6]; float color[4]; } *ct = x;
             NvnTexture *t = (NvnTexture *)(uintptr_t)ct->tex;
@@ -13514,14 +13784,21 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
+            fast_draw.valid = false;
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
             if (st.rt.depth) {
                 bool has_stencil = renderer_format_has_stencil(st.rt.depth->format);
                 clear(-1, 0, NULL, 0, r->x[0] != 0, r->f[0], has_stencil && r->x[2] != 0, (uint32_t)r->x[1], (uint32_t)r->x[2]);
             }
             break;
-        case CMD_DISPATCH: dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]); break;
-        case CMD_DRAW_ARRAYS: draw(r, false); break;
+        case CMD_DISPATCH:
+            fast_draw.valid = false;
+            vr_list_gen++;
+            tex_gen[0]++;
+            tex_gen[1]++;
+            dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]);
+            break;
+        case CMD_DRAW_ARRAYS: fast_draw.valid = false; draw(r, false); break;
         case CMD_DRAW_ELEMENTS: draw(r, true); break;
         case CMD_UPDATE_UNIFORM_BUFFER:
             if (g_debug_frame && getenv("SAVAGEWIND_LOG_BINDS"))
@@ -13531,15 +13808,18 @@ static void exec_list(uint64_t handle, int depth) {
             stat_uub++;
             // The same bytes again (~1 update in 5 in the open world): the copies over the range stay good.
             if (!memcmp((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3])) { stat_uub_same++; break; }
+            fast_draw.valid = false;
             mvec_guest_write(r->x[0] + r->x[2], r->x[0] + r->x[2] + r->x[3]);  // (mvec.c: a draw its thread has not read yet)
             memcpy((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3]);
             hc_cpu_wrote(r->x[0] + r->x[2], r->x[3]);
             uub_note(r->x[0] + r->x[2], r->x[0] + r->x[2] + r->x[3]);  // (the shared copies over it are stale now)
             break;
         case CMD_BARRIER:
+            fast_draw.valid = false;
             if (logfb > 0 && !fbskip) LOG("[feedback] barrier %#llx after %u draws\n", (unsigned long long)r->x[0], fb_draws);
             break;
         case CMD_FENCE_SYNC: {
+            fast_draw.valid = false;
             static int fence_flush = -1;
             if (fence_flush < 0) fence_flush = getenv("SAVAGEWIND_FENCE_FLUSH") ? 1 : 0;
             if (fence_flush) renderer_flush();
@@ -13548,6 +13828,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_REPORT_COUNTER: {
+            fast_draw.valid = false;
             // The game times its GPU work with these (two per frame) and picks its 3D resolution from that (docked:
             // 1600x900 down to 1280x720, a scene target of its own per size). Timed here they measured our command
             // translation, not GPU work, and the open world dropped to 1280x720 times the internal-resolution
@@ -13607,20 +13888,22 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_RESET_COUNTER:
+            fast_draw.valid = false;
             if (r->x[0] == 1) { oq_counting = true; oq_nrun = 0; }  // SAMPLES_PASSED
             break;
-        case CMD_COPY_TEXTURE_TO_TEXTURE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
-        case CMD_DOWNSAMPLE: { const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
-        case CMD_COPY_BUFFER_TO_TEXTURE: copy_buffer_to_texture(r->x[0], x); break;
-        case CMD_COPY_TEXTURE_TO_BUFFER: copy_texture_to_buffer(x, r->x[3]); break;
+        case CMD_COPY_TEXTURE_TO_TEXTURE: { fast_draw.valid = false; vr_list_gen++; tex_gen[0]++; tex_gen[1]++; const TexRefRec *t = x; copy_texture(&t[0], &t[1], r->x[6]); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
+        case CMD_DOWNSAMPLE: { fast_draw.valid = false; vr_list_gen++; tex_gen[0]++; tex_gen[1]++; const TexRefRec *t = x; copy_texture(&t[0], &t[1], 1); vr_screen_capture_note_copy(&t[0], &t[1]); break; }
+        case CMD_COPY_BUFFER_TO_TEXTURE: fast_draw.valid = false; vr_list_gen++; tex_gen[0]++; tex_gen[1]++; copy_buffer_to_texture(r->x[0], x); break;
+        case CMD_COPY_TEXTURE_TO_BUFFER: fast_draw.valid = false; copy_texture_to_buffer(x, r->x[3]); break;
         case CMD_COPY_BUFFER_TO_BUFFER:
+            fast_draw.valid = false;
             renderer_flush();
             kernel_watch_write("CopyBufferToBuffer", r->x[1], r->x[2]);
             memmove((void *)(uintptr_t)r->x[1], (void *)(uintptr_t)r->x[0], r->x[2]);
             hc_cpu_wrote(r->x[1], r->x[2]);
             guest_copy_flush();
             break;
-        default: break;
+        default: fast_draw.valid = false; break;
         }
         p += r->size;
     }

@@ -89,3 +89,60 @@ static bool pc_vr_data_watch_exception(EXCEPTION_POINTERS *ep) {
     ep->ContextRecord->Dr6 = 0;
     return true;
 }
+
+#include "../pc_vr.h"
+
+// PC VR: soft-pin critical threads (guest-main, nvn-queue, vk-record) to Performance cores on hybrid Intel CPUs
+// via SetThreadSelectedCpuSets so Windows 11 does not demote render translation onto E-cores under sustained PL1 load.
+static void pc_vr_pin_performance_cores(void) {
+    if (!pc_vr_enabled()) return;
+    typedef BOOL(WINAPI *GetCpuSetInfoFn)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+    typedef BOOL(WINAPI *SetThreadCpuSetsFn)(HANDLE, const ULONG *, ULONG);
+    static ULONG pcore_ids[128];
+    static ULONG pcore_count;
+    static SetThreadCpuSetsFn set_fn;
+    static int init_done;
+    if (!__atomic_load_n(&init_done, __ATOMIC_ACQUIRE)) {
+        static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+        pthread_mutex_lock(&lock);
+        if (!init_done) {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            GetCpuSetInfoFn get_fn = k32 ? (GetCpuSetInfoFn)(void *)GetProcAddress(k32, "GetSystemCpuSetInformation") : NULL;
+            set_fn = k32 ? (SetThreadCpuSetsFn)(void *)GetProcAddress(k32, "SetThreadSelectedCpuSets") : NULL;
+            if (get_fn && set_fn) {
+                ULONG bytes = 0;
+                get_fn(NULL, 0, &bytes, GetCurrentProcess(), 0);
+                BYTE *buf = bytes ? malloc(bytes) : NULL;
+                if (buf && get_fn((PSYSTEM_CPU_SET_INFORMATION)buf, bytes, &bytes, GetCurrentProcess(), 0)) {
+                    BYTE min_eff = 255, max_eff = 0;
+                    for (ULONG o = 0; o < bytes;) {
+                        PSYSTEM_CPU_SET_INFORMATION info = (PSYSTEM_CPU_SET_INFORMATION)(buf + o);
+                        if (!info->Size) break;
+                        if (info->Type == CpuSetInformation) {
+                            BYTE eff = info->CpuSet.EfficiencyClass;
+                            if (eff < min_eff) min_eff = eff;
+                            if (eff > max_eff) max_eff = eff;
+                        }
+                        o += info->Size;
+                    }
+                    if (max_eff > min_eff) {
+                        for (ULONG o = 0; o < bytes && pcore_count < 128;) {
+                            PSYSTEM_CPU_SET_INFORMATION info = (PSYSTEM_CPU_SET_INFORMATION)(buf + o);
+                            if (!info->Size) break;
+                            if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff)
+                                pcore_ids[pcore_count++] = info->CpuSet.Id;
+                            o += info->Size;
+                        }
+                        if (pcore_count)
+                            fprintf(stderr, "[pc-vr] hybrid CPU: pinning critical threads to %lu P-core logical processors (eff=%u)\n",
+                                    (unsigned long)pcore_count, (unsigned)max_eff);
+                    }
+                }
+                free(buf);
+            }
+            __atomic_store_n(&init_done, 1, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&lock);
+    }
+    if (pcore_count && set_fn) set_fn(GetCurrentThread(), pcore_ids, pcore_count);
+}

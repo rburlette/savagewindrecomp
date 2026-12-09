@@ -393,7 +393,10 @@ static bool cpu_hybrid(void) {
 void plat_thread_elevate(void) {
     static int on = -1;
     if (on < 0) on = getenv("SAVAGEWIND_THREAD_ELEVATE") ? atoi(getenv("SAVAGEWIND_THREAD_ELEVATE")) != 0 : cpu_hybrid();
-    if (on) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    if (on) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        pc_vr_pin_performance_cores();
+    }
 }
 
 // ---- process

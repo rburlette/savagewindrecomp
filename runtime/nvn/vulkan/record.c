@@ -203,12 +203,14 @@ static uint64_t spin_for_work(uint64_t t) {  // the published end once it moves 
 
 // run every packet published up to h, in order; the new recorded end (a packet's args are its own bytes)
 static uint64_t run_packets(uint64_t t, uint64_t h) {
+    uint32_t n = 0;
     while (t != h) {
         const PktHdr *p = (const PktHdr *)(ring + (t & (ring_cap - 1)));
         if (p->fn) p->fn(p + 1);
         t += p->size;
-        atomic_store_explicit(&tail_end.v, t, memory_order_release);
+        if ((++n & 31u) == 0u) atomic_store_explicit(&tail_end.v, t, memory_order_release);
     }
+    atomic_store_explicit(&tail_end.v, t, memory_order_release);
     return t;
 }
 
