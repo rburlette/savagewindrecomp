@@ -1289,6 +1289,10 @@ static void create_device(void) {
     bool two_q = g_vk.qfam_count >= (pc_vr_enabled() ? 3u : 2u) && (pt_env ? strcmp(pt_env, "0") != 0 : pc_vr_enabled());
     VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = g_vk.qfam,
                                   .queueCount = two_q ? 2 : 1, .pQueuePriorities = prio};
+#ifdef VK_KHR_fragment_shading_rate
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR vrs_on = {0};
+    vr_setup_vrs(ep, ne, ext, &n_ext, sizeof ext / sizeof ext[0], &f, &vrs_on);
+#endif
     {   // (each once: NGX's list, above, may name one the device enables for itself below)
         uint32_t k = 0;
         for (uint32_t i = 0; i < n_ext; i++) {

@@ -8,11 +8,12 @@
 const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT] = {
     "vr", "vr_resolution_scale", "vr_game_units_per_meter", "vr_menu_distance", "vr_hud_depth", "vr_model_distance",
     "vr_headset_pace", "vr_pace_offset_ms", "vr_pose_wait_ms", "vr_desktop_picture", "vr_antialiasing",
-    "vr_dlss_ratio", "vr_sound_hrtf",
+    "vr_dlss_ratio", "vr_vrs", "vr_sound_hrtf",
 };
 const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT] = {"off", "dlaa", "dlss"};
+const char *const pc_vr_vrs_names[PC_VR_VRS_COUNT] = {"off", "low", "medium", "high"};
 
-// Each key's default as written (vr_antialiasing's: an index in pc_vr_antialiasing_names)
+// Each key's default as written (enum keys: index into their names table)
 static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_VR] = 0,
     [PC_VR_SETTING_RESOLUTION_SCALE] = PC_VR_RESOLUTION_SCALE_DEFAULT,
@@ -26,6 +27,7 @@ static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_DESKTOP_PICTURE] = 0,
     [PC_VR_SETTING_ANTIALIASING] = PC_VR_ANTIALIASING_DEFAULT,
     [PC_VR_SETTING_DLSS_RATIO] = PC_VR_DLSS_RATIO_DEFAULT,
+    [PC_VR_SETTING_VRS] = PC_VR_VRS_DEFAULT,
     [PC_VR_SETTING_SOUND_HRTF] = 1,
 };
 
@@ -71,6 +73,8 @@ void pc_vr_settings_write(FILE *file) {
         if (pc_vr_setting_lines[setting].given) fprintf(file, "%s = %s\n", key, pc_vr_setting_lines[setting].value);
         else if (setting == PC_VR_SETTING_ANTIALIASING)
             fprintf(file, "%s = %s\n", key, pc_vr_antialiasing_names[(int)pc_vr_setting_defaults[setting]]);
+        else if (setting == PC_VR_SETTING_VRS)
+            fprintf(file, "%s = %s\n", key, pc_vr_vrs_names[(int)pc_vr_setting_defaults[setting]]);
         else fprintf(file, "%s = %.9g\n", key, pc_vr_setting_defaults[setting]);
     }
 }

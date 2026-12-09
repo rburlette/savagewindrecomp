@@ -103,6 +103,9 @@ static VrEyeTag vr_draw_eye_tag;
 static uint32_t vr_draw_layer_draw;  // The draw's layer-draw tag (nvn_layer_draw: final, placement, display, eye flag).
 static bool vr_draw_rune_test;  // This draw is the game's rune target test (its position moved onto the aim ray).
 static bool vr_draw_field_cloud;  // Current draw's program has the PC VR field-cloud vertex patch (cbuf_info).
+// Active stereo eye tag latched across an eye scene (from its opening draws through eye_final) so secondary-command-buffer
+// G-buffer and deferred lighting draws (which carry vr_draw_eye_tag == 0) inherit the active eye's FOV for radial VRS.
+static VrEyeTag vr_active_eye_tag;
 // [pc-vr-audit] SAVAGEWIND_LOG_PANES: the number of the UI pane that recorded the draw (0: none, or logging off).
 static uint32_t vr_draw_pane;
 
@@ -653,6 +656,7 @@ static void vr_pass_pipeline_adjust(PipeState *state) {
     } else if (vr_pass_to_eye >= 0) {
         state->feedback = 0;
     }
+    state->vrs = vr_pass_vrs_active ? 1 : 0;
 }
 
 // -------------------------------------------------------------------------------------- VR eye images: the layer draws
@@ -1081,6 +1085,7 @@ void vk_vr_present(uint64_t game_present_id) {
     vr_hud_backdrop_epoch = 0;
     if (game_present_id) vr_unlinked_world_present(game_present_id);
     vr_scene_depth_reset(&vr_scene_depth);
+    vr_active_eye_tag = 0;
     vr_world_hud.frame_draws = 0;
     vr_eyes_present(game_present_id, submit_seq);
     // (the late-frame trace: the pair is offered; this thread's counts so far, of which the frame's part is kept)
@@ -1221,12 +1226,46 @@ static void vr_combined_direct_guard(Prog *program) {
     }
 }
 
+// Returns the stereo eye index (0 or 1) and fills fov_out when the current draw targets a full-resolution eye scene
+// colour pass eligible for radial VRS (G-buffer, deferred lighting, forward/transparencies); -1 otherwise.
+// Returns the stereo eye index (0 or 1) and fills fov_out when the current draw targets a full-resolution eye scene
+// colour pass eligible for radial VRS (G-buffer, deferred lighting, forward/transparencies); -1 otherwise.
+static int vr_vrs_select_eye(float fov_out[4]) {
+    if (!g_vk.vrs || pc_vr_config()->settings.vrs == PC_VR_VRS_OFF) return -1;
+    const VrEyeTag tag = vr_draw_eye_tag ? vr_draw_eye_tag : vr_active_eye_tag;
+    if (!tag || vr_draw_to_hud_image || vr_draw_to_hud_mask || vr_draw_to_eye >= 0) return -1;
+    if ((vr_draw_layer_draw & (PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_UNBOUND)) != 0 ||
+        (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) != PC_VR_LAYER_DRAW_NONE)
+        return -1;
+    if (st.rt.ncolor <= 0 || !st.rt.color[0]) return -1;
+    NvnTexture *t0 = st.rt.color[0];
+    if (t0->width < 700 || t0->height < 700 || t0->samples > 1 || (t0->flags & 0x40)) return -1;
+    if (st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) && st.rt.cview[0].base_level != 0) return -1;
+    // Keep 1-target scalar passes (linearized depth R16F/R32F, single-channel masks) at full 1x1 precision.
+    if (st.rt.ncolor == 1 && t0->format <= 0x0C) return -1;
+    if (vk_texture_scale_group(t0) != 0x80) return -1;  // RS_EYE
+    const VrStereoFrame *stereo = pc_vr_stereo_frame_of(tag);
+    if (!stereo) return -1;
+    const unsigned eye = vr_eye_tag_eye(tag);
+    if (eye >= 2) return -1;
+    memcpy(fov_out, stereo->eyes[eye].fov_tangents, 4 * sizeof(float));
+    return (int)eye;
+}
+
 // Routes a draw before begin_pass(); returns false if the draw should be skipped (handled/left out).
 static bool vr_draw_route_begin(Prog *program) {
     vr_draw_field_cloud = program->vr_field_cloud;
     vr_backdrop_pictures_black = vr_backdrop_erase = vr_offscreen_capture_clear = false;
     vr_draw_to_hud_mask = false;
     vr_draw_to_eye = -1;
+    vr_draw_vrs_eye = -1;
+    // Track the active stereo eye from its first tagged draw (lens_hidden) until eye_final closes the eye.
+    if (vr_eye_layer_draw(vr_draw_layer_draw, PC_VR_LAYER_DRAW_FINAL)) {
+        vr_active_eye_tag = 0;
+    } else if (vr_draw_eye_tag && (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) == PC_VR_LAYER_DRAW_NONE &&
+               !(vr_draw_layer_draw & PC_VR_LAYER_DRAW_UNBOUND)) {
+        vr_active_eye_tag = vr_draw_eye_tag;
+    }
     // Skip non-eye 3D overlay placements (PauseMenu 3D Link layer 0xa) on live-world frames (e.g. the 1-frame
     // closing transition when layer 1 resumes before layer 0xa hides) so they never stamp flat into combined.
     if (vr_eyes.state > 0 && vr_eyes.frame.placement_seen && !vr_draw_screen && st.rt.ncolor == 1 &&
@@ -1266,6 +1305,7 @@ static bool vr_draw_route_begin(Prog *program) {
     }
     vr_hud_erase_key_sync();
     vr_audit_ui_pane_reach();
+    vr_draw_vrs_eye = vr_vrs_select_eye(vr_draw_vrs_fov);
     return true;
 }
 
@@ -1338,6 +1378,9 @@ static void vr_exec_reset(void) {
     vr_draw_to_hud_image = vr_pass_to_hud_image = false;
     vr_draw_to_hud_mask = vr_pass_to_hud_mask = false;
     vr_draw_to_eye = vr_pass_to_eye = -1;
+    vr_draw_vrs_eye = vr_pass_vrs_eye = -1;
+    vr_pass_vrs_active = false;
+    vr_active_eye_tag = 0;
     vr_hud_backdrop.drawn = 0;
     vr_hud_mask.drawn = 0;
     vr_hud_mask_apply_pending = false;
@@ -1354,4 +1397,5 @@ static void vr_exec_reset(void) {
     vr_dlaa_reset();
     vr_eye_motion_reset();
     vr_lens_mask_reset();
+    vr_vrs_reset();
 }

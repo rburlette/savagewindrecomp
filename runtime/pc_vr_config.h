@@ -58,18 +58,26 @@ typedef enum {
 } PcVrAntialiasing;
 #define PC_VR_ANTIALIASING_DEFAULT PC_VR_ANTIALIASING_DLSS
 
+// vr_vrs: fixed foveated radial Variable Rate Shading (VK_KHR_fragment_shading_rate) on full-res eye scene passes,
+// centred on each eye's optical axis (runtime/nvn/vulkan/vr_vrs.h, D151: high by default).
+typedef enum {
+    PC_VR_VRS_OFF, PC_VR_VRS_LOW, PC_VR_VRS_MEDIUM, PC_VR_VRS_HIGH, PC_VR_VRS_COUNT
+} PcVrVrs;
+#define PC_VR_VRS_DEFAULT PC_VR_VRS_HIGH
+
 // The savagewind.ini keys, in the order they are written; a bit each in PcVrConfig's settings_ignored when a value
 // was given and not taken.
 enum {
     PC_VR_SETTING_VR, PC_VR_SETTING_RESOLUTION_SCALE, PC_VR_SETTING_GAME_UNITS_PER_METER, PC_VR_SETTING_MENU_DISTANCE,
     PC_VR_SETTING_HUD_DEPTH, PC_VR_SETTING_MODEL_DISTANCE, PC_VR_SETTING_HEADSET_PACE, PC_VR_SETTING_PACE_OFFSET_MS,
     PC_VR_SETTING_POSE_WAIT_MS, PC_VR_SETTING_DESKTOP_PICTURE, PC_VR_SETTING_ANTIALIASING, PC_VR_SETTING_DLSS_RATIO,
-    PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_COUNT
+    PC_VR_SETTING_VRS, PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_COUNT
 };
-// (runtime/pc_vr_settings.inc) The keys ("vr", "vr_resolution_scale", ...) and vr_antialiasing's words, in PcVrAntialiasing
-// order ("off", "dlaa", "dlss")
+// (runtime/pc_vr_settings.inc) The keys ("vr", "vr_resolution_scale", ...) and enum words ("off", "dlaa", "dlss" /
+// "off", "low", "medium", "high")
 extern const char *const pc_vr_setting_keys[PC_VR_SETTING_COUNT];
 extern const char *const pc_vr_antialiasing_names[PC_VR_ANTIALIASING_COUNT];
+extern const char *const pc_vr_vrs_names[PC_VR_VRS_COUNT];
 
 typedef struct {
     bool enabled;  // vr = 1: PC VR, in its play configuration
@@ -96,6 +104,7 @@ typedef struct {
         PcVrAntialiasing antialiasing;  // vr_antialiasing: off, dlaa or dlss
         double dlss_ratio;        // vr_dlss_ratio, above 1 to 3: the DLSS mode's eyes rendered this many times smaller
                                   // per axis
+        PcVrVrs vrs;              // vr_vrs: off, low, medium or high radial VRS on full-res eye scene passes
         bool sound_hrtf;          // vr_sound_hrtf, on by default: each positional sound rendered binaurally at its
                                   // own position (runtime/hle/pc_vr_sound_hrtf.c; with audio_output = headphones_3d);
                                   // 0: the game's panning only

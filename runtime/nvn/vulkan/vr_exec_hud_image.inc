@@ -3,6 +3,7 @@
 #include "vr_field_cloud_shader.h"
 #include "vr_lens_program.h"
 #include "vr_eyes.h"
+#include "vr_vrs.h"
 #include "../pc_vr_command_tags.h"
 #include "../../hle/pc_vr_stereo.h"
 #include "../../xr/xr_vulkan.h"
@@ -40,6 +41,9 @@ static VrHudAuxImage vr_hud_backdrop, vr_hud_mask;
 static bool vr_draw_to_hud_image, vr_pass_to_hud_image;
 static bool vr_draw_to_hud_mask, vr_pass_to_hud_mask;
 static int vr_draw_to_eye = -1, vr_pass_to_eye = -1;
+static int vr_draw_vrs_eye = -1, vr_pass_vrs_eye = -1;
+static float vr_draw_vrs_fov[4], vr_pass_vrs_fov[4];
+static bool vr_pass_vrs_active;
 
 static bool vr_hud_alloc_image(VrHudAuxImage *target, uint32_t width, uint32_t height, VkFormat format,
                                VkImageUsageFlags usage, VkCommandBuffer commands) {
@@ -94,26 +98,57 @@ static inline void vr_screen_capture_note_clear(NvnTexture *target) {
     if (target && target->backend) ((TexBackend *)target->backend)->vr_screen_capture = false;
 }
 
+static inline bool vr_vrs_fov_matches(const float a[4], const float b[4]) {
+    return fabsf(a[0] - b[0]) <= 1e-4f && fabsf(a[1] - b[1]) <= 1e-4f &&
+           fabsf(a[2] - b[2]) <= 1e-4f && fabsf(a[3] - b[3]) <= 1e-4f;
+}
+
 static inline bool vr_hud_pass_matches(void) {
     return vr_pass_to_hud_image == vr_draw_to_hud_image && vr_pass_to_hud_mask == vr_draw_to_hud_mask &&
-           vr_pass_to_eye == vr_draw_to_eye;
+           vr_pass_to_eye == vr_draw_to_eye && vr_pass_vrs_eye == vr_draw_vrs_eye &&
+           (vr_pass_vrs_eye < 0 || vr_vrs_fov_matches(vr_pass_vrs_fov, vr_draw_vrs_fov));
 }
 
 static inline void vr_hud_pass_sync(void) {
     vr_pass_to_hud_image = vr_draw_to_hud_image;
     vr_pass_to_hud_mask = vr_draw_to_hud_mask;
     vr_pass_to_eye = vr_draw_to_eye;
+    vr_pass_vrs_eye = vr_draw_vrs_eye;
+    if (vr_pass_vrs_eye >= 0) memcpy(vr_pass_vrs_fov, vr_draw_vrs_fov, sizeof vr_pass_vrs_fov);
+    vr_pass_vrs_active = false;
 }
 
 static inline void vr_draw_route_end_pass_begin(void) {
     vr_draw_to_hud_image = false;
     vr_draw_to_hud_mask = false;
     vr_draw_to_eye = -1;
+    vr_draw_vrs_eye = -1;
 }
 
 static inline bool vr_pass_redirected(void) {
     return vr_pass_to_hud_image || vr_pass_to_hud_mask || vr_pass_to_eye >= 0;
 }
+
+#ifdef VK_KHR_fragment_shading_rate
+static void vr_vrs_pass_attach(uint32_t width, uint32_t height, uint32_t samples, int nlinear, int nblock,
+                               VkRenderingFragmentShadingRateAttachmentInfoKHR *fsr, VkRenderingInfo *ri) {
+    vr_pass_vrs_active = false;
+    if (vr_pass_vrs_eye < 0 || !g_vk.vrs || samples != 1 || nlinear || nblock || vr_pass_redirected() ||
+        !width || !height)
+        return;
+    const VkImageView view = vr_vrs_image_view((unsigned)vr_pass_vrs_eye, width, height, vr_pass_vrs_fov);
+    if (!view) return;
+    *fsr = (VkRenderingFragmentShadingRateAttachmentInfoKHR){
+        .sType = VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR,
+        .pNext = ri->pNext,
+        .imageView = view,
+        .imageLayout = VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR,
+        .shadingRateAttachmentTexelSize = g_vk.vrs_texel_size,
+    };
+    ri->pNext = fsr;
+    vr_pass_vrs_active = true;
+}
+#endif
 
 static inline bool vr_capture_needs_aspect_crop(void) {
     return output_capture_needs_aspect_crop(pc_vr_enabled(), vr_eyes.frame.placement_seen);

@@ -104,6 +104,14 @@ void pc_vr_config_parse(PcVrConfigLookup lookup, const void *context, PcVrConfig
     }
     out->settings.dlss_ratio = number_setting(lookup, context, PC_VR_SETTING_DLSS_RATIO, PC_VR_DLSS_RATIO_DEFAULT, 1,
         true, PC_VR_DLSS_RATIO_MAX, out);
+    value = lookup(context, pc_vr_setting_keys[PC_VR_SETTING_VRS]);
+    out->settings.vrs = PC_VR_VRS_DEFAULT;
+    if (value) {
+        unsigned mode = 0;
+        while (mode < PC_VR_VRS_COUNT && strcmp(value, pc_vr_vrs_names[mode])) ++mode;
+        if (mode < PC_VR_VRS_COUNT) out->settings.vrs = (PcVrVrs)mode;
+        else out->settings_ignored |= 1u << PC_VR_SETTING_VRS;
+    }
     out->settings.sound_hrtf = switch_setting(lookup, context, PC_VR_SETTING_SOUND_HRTF, true);
 
     out->display_rate_tracking = out->settings.headset_pace ||
@@ -192,6 +200,7 @@ static void setting_value(const PcVrConfig *config, unsigned setting, char *text
         snprintf(text, size, "%s", pc_vr_antialiasing_names[config->settings.antialiasing]);
         break;
     case PC_VR_SETTING_DLSS_RATIO: snprintf(text, size, "%.9g", config->settings.dlss_ratio); break;
+    case PC_VR_SETTING_VRS: snprintf(text, size, "%s", pc_vr_vrs_names[config->settings.vrs]); break;
     case PC_VR_SETTING_SOUND_HRTF: snprintf(text, size, "%d", config->settings.sound_hrtf); break;
     default: snprintf(text, size, "?"); break;
     }

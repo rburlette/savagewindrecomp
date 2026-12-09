@@ -2608,6 +2608,10 @@ static void begin_pass(void) {
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = ps.ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
+#ifdef VK_KHR_fragment_shading_rate
+    VkRenderingFragmentShadingRateAttachmentInfoKHR vr_fsr;
+    vr_vrs_pass_attach(minw, minh, ps.samples, ps.nlinear, ps.nblock, &vr_fsr, &ri);
+#endif
     rec_CmdBeginRendering(cb, &ri);
     ps.open = true;
     key_gen++;  // (the pass's formats are in the pipeline key)
@@ -3251,7 +3255,7 @@ typedef struct {
     // layout of it alone, and the stage's libraries by variant (gpl_stage_lib)
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout lib_layout;
-    _Atomic uint64_t lib[8];
+    _Atomic uint64_t lib[16];
 } StageBuild;
 #define STAGE_TAB 8192
 static StageBuild *stage_tab[STAGE_TAB];
@@ -4052,6 +4056,7 @@ typedef struct {
     uint32_t write_mask[8];
     uint8_t feedback;  // samples a color target it writes (VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
     uint8_t depth_clamp;  // nvnCommandBufferSetDepthClamp (in what was padding: older pipeline lists read it as off)
+    uint8_t vrs;  // PC VR radial VRS attachment active (in what was padding: older pipeline lists read it as off)
 } PipeState;
 typedef struct { Prog *prog; PipeState s; } PipeKey;
 
@@ -4241,11 +4246,22 @@ static VkResult create_pipeline_in(const PipeState *k, VkShaderModule vsm, VkSha
         fci.pNext = &ri;
         pnext = &fci;
     }
+    VkPipelineCreateFlags flags = k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0;
+#ifdef VK_KHR_fragment_shading_rate
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+        .fragmentSize = {1, 1},
+        .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
+    if (k->vrs) {
+        fsr.pNext = pnext;
+        pnext = &fsr;
+        flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    }
+#endif
     VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = pnext, .stageCount = 2,
                                        .pStages = stages, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs,
                                        .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds,
-                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout,
-                                       .flags = k->feedback ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0};
+                                       .pColorBlendState = &cb, .pDynamicState = &dy, .layout = layout, .flags = flags};
     *out = VK_NULL_HANDLE;
     uint64_t mlk = mvk_modules_lock(vsm, fsm);
     VkResult r = vkCreateGraphicsPipelines(g_vk.dev, cache, 1, &pi, NULL, out);
@@ -4330,20 +4346,35 @@ static void stage_layouts(StageBuild *b, int stage) {
 // alpha to coverage), into cache; lookup: only if cache has it (no compile)
 static VkPipeline gpl_shader_lib(VkShaderModule m, int stage, VkPipelineLayout layout, int variant, VkPipelineCache cache,
                                  bool lookup) {
+    const bool vrs = (variant & 8) != 0;
+    const int base = variant & 7;
     VkPipelineShaderStageCreateInfo st = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                           .stage = stage == STAGE_VERTEX ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT,
                                           .module = m, .pName = "main", .pSpecializationInfo = vk_gather_spec()};
     VkPipelineRenderingCreateInfo ri = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     VkGraphicsPipelineCreateInfo pi = {.pNext = &ri, .stageCount = 1, .pStages = &st, .layout = layout,
                                        .flags = lookup ? VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT : 0};
+#ifdef VK_KHR_fragment_shading_rate
+    VkPipelineFragmentShadingRateStateCreateInfoKHR fsr = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR,
+        .pNext = pi.pNext,
+        .fragmentSize = {1, 1},
+        .combinerOps = {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR}};
+    if (vrs) {
+        pi.pNext = &fsr;
+        pi.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+    }
+#else
+    (void)vrs;
+#endif
     VkPipeline p;
     if (stage == STAGE_VERTEX) {
         VkPipelineViewportStateCreateInfo vs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1,
                                                 .scissorCount = 1};
         VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
                                                      .pNext = vk_provoking_state(),
-                                                     .depthClampEnable = (variant & 1) && g_vk.depth_clamp,
-                                                     .polygonMode = (variant & 2) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE,
+                                                     .depthClampEnable = (base & 1) && g_vk.depth_clamp,
+                                                     .polygonMode = (base & 2) ? VK_POLYGON_MODE_FILL : VK_POLYGON_MODE_LINE,
                                                      .lineWidth = 1};
         VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                                .dynamicStateCount = sizeof DYN_PRE / sizeof DYN_PRE[0], .pDynamicStates = DYN_PRE};
@@ -4354,8 +4385,8 @@ static VkPipeline gpl_shader_lib(VkShaderModule m, int stage, VkPipelineLayout l
     }
     VkPipelineDepthStencilStateCreateInfo ds = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-                                               .rasterizationSamples = (VkSampleCountFlagBits)(1u << (variant >> 1)),
-                                               .alphaToCoverageEnable = variant & 1};
+                                               .rasterizationSamples = (VkSampleCountFlagBits)(1u << (base >> 1)),
+                                               .alphaToCoverageEnable = base & 1};
     VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
                                            .dynamicStateCount = sizeof DYN_FS / sizeof DYN_FS[0], .pDynamicStates = DYN_FS};
     pi.pDepthStencilState = &ds;
@@ -4368,12 +4399,13 @@ static int samples_log2(uint32_t n) { int l = 0; while ((1u << l) < n && l < 6) 
 
 // A stage's library for this state: made once (the first thread to make it keeps it)
 static VkPipeline gpl_stage_lib(StageBuild *b, int stage, const PipeState *s) {
-    int variant = stage == STAGE_VERTEX ? (s->depth_clamp ? 1 : 0) | (s->poly_fill ? 2 : 0)
-                                        : (samples_log2(s->samples) << 1) | (s->a2c ? 1 : 0);
-    if (variant >= 8 || !b->lib_layout) return VK_NULL_HANDLE;
+    int base = stage == STAGE_VERTEX ? (s->depth_clamp ? 1 : 0) | (s->poly_fill ? 2 : 0)
+                                     : (samples_log2(s->samples) << 1) | (s->a2c ? 1 : 0);
+    if (base >= 8 || !b->lib_layout) return VK_NULL_HANDLE;
+    int variant = base | (s->vrs ? 8 : 0);
     uint64_t have = atomic_load(&b->lib[variant]);
     if (have) return (VkPipeline)(uintptr_t)have;
-    VkPipeline p = g_vk.pcache_pre ? gpl_shader_lib(b->m, stage, b->lib_layout, variant, g_vk.pcache_pre, true) : VK_NULL_HANDLE;
+    VkPipeline p = (g_vk.pcache_pre && !s->vrs) ? gpl_shader_lib(b->m, stage, b->lib_layout, variant, g_vk.pcache_pre, true) : VK_NULL_HANDLE;
     // (testing) SAVAGEWIND_LOG_LIBS=1: each shader library the precompiled shaders' cache did not have (precompile.c)
     static int log_libs = -1;
     if (log_libs < 0) log_libs = getenv("SAVAGEWIND_LOG_LIBS") != NULL;
@@ -4419,6 +4451,7 @@ static VkPipeline gpl_state_lib(const PipeState *s, bool output) {
         k.blend_on = s->blend_on;
         k.a2c = s->a2c;
         memcpy(k.write_mask, s->write_mask, sizeof k.write_mask);
+        k.vrs = s->vrs;
     }
     uint64_t h = hash_words(output ? 0x5bd1e995u : 0x27d4eb2fu, &k, sizeof k);
     pthread_mutex_lock(&gpl_lock);
@@ -4482,6 +4515,9 @@ static VkPipeline gpl_state_lib(const PipeState *s, bool output) {
         pi.pColorBlendState = &cb;
         pi.pMultisampleState = &ms;
         pi.pDynamicState = &dy;
+#ifdef VK_KHR_fragment_shading_rate
+        if (k.vrs) pi.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+#endif
         gpl_create(&pi, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT, VK_NULL_HANDLE, &p);
     }
     if (p) {
@@ -4505,6 +4541,9 @@ static VkResult make_graphics(const PipeState *s, StageBuild *v, StageBuild *f, 
             VkPipelineLibraryCreateInfoKHR li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, .libraryCount = 4,
                                                  .pLibraries = libs};
             VkGraphicsPipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &li, .layout = layout};
+#ifdef VK_KHR_fragment_shading_rate
+            if (s->vrs) pi.flags |= VK_PIPELINE_CREATE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+#endif
             *out = VK_NULL_HANDLE;
             VkResult r = vkCreateGraphicsPipelines(g_vk.dev, VK_NULL_HANDLE, 1, &pi, NULL, out);
             if (r == VK_SUCCESS) return r;
@@ -8977,6 +9016,7 @@ bool vk_pso_add(int kind, uint64_t id0, uint64_t id1, const void *state, size_t 
 static bool pso_state_ok(const PipeState *s) {
     if (s->ncolor > 8 || s->topo_class > 2 || !s->samples || s->samples > 64 || (s->samples & (s->samples - 1))) return false;
     if (s->feedback && !g_vk.feedback_loop) return false;
+    if (s->vrs && !g_vk.vrs) return false;
     for (int i = 0; i < 17; i++)
         if (s->divisor[i] > 1 && !g_vk.divisor) return false;
     for (int i = 0; i < 32; i++)
@@ -9554,7 +9594,9 @@ static bool link_now(Pipe *pp, bool must_happen) {
     const StageBuild *v = pr->stages.v, *f = pr->stages.f;
     if (budget <= 0 || !g_vk.gpl || s->feedback || !v || !f) return false;
     int vv = (s->depth_clamp ? 1 : 0) | (s->poly_fill ? 2 : 0), fv = (samples_log2(s->samples) << 1) | (s->a2c ? 1 : 0);
-    if (vv >= 8 || fv >= 8 || !atomic_load(&v->lib[vv]) || !atomic_load(&f->lib[fv])) return false;
+    if (vv >= 8 || fv >= 8) return false;
+    if (s->vrs) { vv |= 8; fv |= 8; }
+    if (!atomic_load(&v->lib[vv]) || !atomic_load(&f->lib[fv])) return false;
     static uint64_t frame, spent;
     uint64_t now = renderer_present_count();
     if (now != frame) { frame = now; spent = 0; }

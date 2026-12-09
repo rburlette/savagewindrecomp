@@ -66,6 +66,9 @@ typedef struct {
     bool present_wait;         // VK_KHR_present_id + present_wait on (SAVAGEWIND_LOG_PRESENT: when frames are shown)
     bool hdr_metadata;         // VK_EXT_hdr_metadata: the HDR10 swapchain carries the peak/game nits
     bool fp16;                 // shaderFloat16 + 16-bit storage on (the FSR 3 upscaler's 16-bit shaders: fsr3.cpp)
+    bool vrs;                  // PC VR: VK_KHR_fragment_shading_rate attachment VRS active (vr_vrs.c)
+    VkExtent2D vrs_texel_size;
+    uint32_t vrs_rates_mask;
     // window
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
