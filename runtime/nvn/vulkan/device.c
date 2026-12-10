@@ -559,6 +559,10 @@ cleanup:
     if (buffer) vkDestroyBuffer(g_vk.dev, buffer, NULL);
 }
 
+// The graphics card the game draws with (Savage Wind Configuration's shader precompilation box: which GPU builds them,
+// on a laptop with two, #1502); NULL before the device is chosen
+const char *renderer_gpu_name(void) { return g_vk.phys && g_vk.props.deviceName[0] ? g_vk.props.deviceName : NULL; }
+
 // Video > Upscaler: NVIDIA DLSS needs an NVIDIA RTX GPU (tensor cores: GeForce / Quadro RTX, the RTX A / Ada
 // workstation cards; not the GTX 16 series)
 bool renderer_gpu_rtx(void) {
@@ -793,6 +797,26 @@ static void create_device(void) {
     g_vk.turnip = drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
     g_vk.amd_proprietary = drv.driverID == VK_DRIVER_ID_AMD_PROPRIETARY;
     g_vk.moltenvk = drv.driverID == VK_DRIVER_ID_MOLTENVK;
+    // Intel's Windows driver (integrated GPUs, and Arc per Intel's KB 000103625) faults in vkGetPipelineCacheData
+    // (igvk64.dll, reading 0x170) when another thread is making a pipeline with the same cache: the crashes in the
+    // precompilation, the pre-warm and play of #1502, #1579 and #1587, whichever compile was in flight. Making them one
+    // at a time, at most 4 at once or without pipeline libraries only ordered the makes among themselves: the cache's
+    // copy kept overlapping them. There every make with a cache holds cache_use shared and the copy holds it alone
+    // (pc_write), as TotK PC recomp does (runtime/vk_pipeline.c, MIT). SAVAGEWIND_VK_CACHE_LOCK=0 / 1 forces it.
+    // SAVAGEWIND_VK_SERIAL_PIPELINES=N: at most N makes at once (1: one at a time, 0: no limit, the default).
+    {
+        const char *e = getenv("SAVAGEWIND_VK_CACHE_LOCK");
+        g_vk.cache_lock = e && *e ? atoi(e) != 0 : drv.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
+        if (g_vk.cache_lock) LOG("[vk] pipeline cache copies wait for the pipelines being made (Intel, #1587)\n");
+        // (testing, #1554: Intel's legacy driver, API 1.3.215, faults in vkCmdBeginRendering on the terrain's 192x192 R16
+        //  pass; SAVAGEWIND_VK_RENDER_LOCK=1: no pipeline is being made on another thread while a pass begins)
+        g_vk.render_lock = getenv("SAVAGEWIND_VK_RENDER_LOCK") && atoi(getenv("SAVAGEWIND_VK_RENDER_LOCK"));
+        if (g_vk.render_lock) LOG("[vk] passes begin with no pipeline being made (SAVAGEWIND_VK_RENDER_LOCK)\n");
+        e = getenv("SAVAGEWIND_VK_SERIAL_PIPELINES");
+        g_vk.pipeline_limit = e && *e ? atoi(e) : 0;
+        if (g_vk.pipeline_limit < 0) g_vk.pipeline_limit = 0;
+        if (g_vk.pipeline_limit) LOG("[vk] pipelines made at most %d at a time\n", g_vk.pipeline_limit);
+    }
     {   // AMD's own shader compiler (its driver without "LLPC" in driverInfo: RDNA 2 and older on Windows) draws the sky
         // wrong from unoptimized SPIR-V (#359): its fragment shaders go through spirv-opt (spirv.c).
         // SAVAGEWIND_VK_OPT_FS=0 / 1 forces it off or on.
@@ -867,12 +891,24 @@ static void create_device(void) {
     // RADV from a Mesa before 26.2: the world came out white with them, correct without, whatever the chip (#291, #332:
     // Vega 8 / Renoir and RX 580 on Mesa 25.2.8, an RX 580 on 26.0.8, a Legion Go S on SteamOS). On 26.2 they draw right
     // (RX 560, Renoir, the Steam Deck, RX 7900 XTX, 890M); SAVAGEWIND_VK_GPL=1 turns them on anyway.
-    bool gpl_off = (win_legacy || radv_gfx12() || radv_before_mesa_26_2()) && !getenv("SAVAGEWIND_VK_GPL");
+    // Intel's Windows driver on its integrated GPUs crashed inside igvk64.dll with them, making pipelines in the
+    // precompilation, the pre-warm or the game's start (UHD on driver 101.7080, Iris Xe on 101.7088); without them it
+    // didn't, for both reporters, every time (#1502). SAVAGEWIND_VK_GPL=1 turns them on there anyway.
+    bool intel_igpu_win = drv.driverID == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS &&
+                          g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+    bool gpl_off = (win_legacy || radv_gfx12() || radv_before_mesa_26_2() || intel_igpu_win) && !getenv("SAVAGEWIND_VK_GPL");
     bool gpl = !getenv("SAVAGEWIND_VK_NO_GPL") && !gpl_off && has_ext(ep, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                has_ext(ep, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
     // when each frame reached the display (SAVAGEWIND_LOG_PRESENT, tests: "present timing" below)
     bool pwait = getenv("SAVAGEWIND_LOG_PRESENT") && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                  has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    // NVIDIA Reflex (reflex.c, Video > NVIDIA Reflex): enabled wherever the driver has it (unused it does nothing), so
+    // the setting can be switched in game; it names frames by their present ids
+#ifdef VK_NV_low_latency2
+    bool ll2 = has_ext(ep, ne, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+#else
+    bool ll2 = false;
+#endif
 
     // features the backend relies on (all present on current desktop drivers)
     VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbl_have = {
@@ -916,6 +952,7 @@ static void create_device(void) {
     }
     LOG("[vk] graphics pipeline libraries %s\n", g_vk.gpl ? "on (shaders compiled apart from the fixed state)"
                                                  : gpl_off && radv_before_mesa_26_2() ? "off (RADV before Mesa 26.2)"
+                                                 : gpl_off && intel_igpu_win ? "off (Intel integrated GPU on Windows, #1502)"
                                                                                       : "off");
     g_vk.feedback_loop = fbl && fbl_have.attachmentFeedbackLoopLayout && lr_have.dynamicRenderingLocalRead;
 #ifdef VK_KHR_unified_image_layouts
@@ -1154,21 +1191,28 @@ static void create_device(void) {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR};
     VkPhysicalDevicePresentIdFeaturesKHR pid_have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
                                                      .pNext = &pw_have};
-    if (pwait) {
+    if (pwait || ll2) {
         VkPhysicalDeviceFeatures2 q = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &pid_have};
         vkGetPhysicalDeviceFeatures2(g_vk.phys, &q);
-        pwait = pid_have.presentId && pw_have.presentWait;
+        pwait = pwait && pid_have.presentId && pw_have.presentWait;
+        ll2 = ll2 && pid_have.presentId;
     }
     VkPhysicalDevicePresentWaitFeaturesKHR pw_on = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .presentWait = VK_TRUE, .pNext = f.pNext};
     VkPhysicalDevicePresentIdFeaturesKHR pid_on = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
-                                                   .presentId = VK_TRUE, .pNext = &pw_on};
-    if (pwait) {
+                                                   .presentId = VK_TRUE, .pNext = pwait ? (void *)&pw_on : f.pNext};
+    if (pwait || ll2) {
         f.pNext = &pid_on;
         ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
-        ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     }
+    if (pwait) ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+#ifdef VK_NV_low_latency2
+    if (ll2) ext[n_ext++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+#endif
     g_vk.present_wait = pwait;
+    g_vk.present_id = pwait || ll2;
+    g_vk.low_latency = ll2;
+    LOG("[reflex] NVIDIA Reflex (VK_NV_low_latency2) %s\n", ll2 ? "available" : "not offered by this driver");
     // The draws' depth test enable is dynamic state (Vulkan 1.3 core). Mesa 26.3+ RADV (ccb8eb5c) then gives fragment
     // shaders that write depth a PS epilog, but only sets up its epilog cache when the EXT extendedDynamicState feature
     // is on: without it a draw crashed in radv_shader_part_cache_get (RX 9060 XT, Mesa 27.0-devel). Asked for wherever
@@ -1350,6 +1394,7 @@ static void create_device(void) {
 #endif
     VK_CHECK(vmaCreateAllocator(&ai, &g_vk.vma));
     vram_start();
+    vk_reflex_init();
 
     VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                                     .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE, .initialValue = 0};
@@ -1600,13 +1645,35 @@ void vk_pipeline_cache_note(bool hit) {
     atomic_store(&pc_new_at, SDL_GetTicks());
 }
 
-// The cache's data into the file name in the cache folder, through a temporary file
-static bool pc_write(VkPipelineCache c, const char *name, size_t *size) {
+// g_vk.cache_lock: pipelines made with a cache hold it shared, the cache's copy alone (above, Intel)
+static pthread_rwlock_t cache_use = PTHREAD_RWLOCK_INITIALIZER;
+static _Atomic int pc_postponed;
+// (testing) SAVAGEWIND_VK_CACHE_SAVE_MS=<n>: the saves along the way every n ms, the lock's test without Intel
+static int save_every_ms(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("SAVAGEWIND_VK_CACHE_SAVE_MS") ? atoi(getenv("SAVAGEWIND_VK_CACHE_SAVE_MS")) : 0;
+    return v;
+}
+
+// The cache's data into the file name in the cache folder, through a temporary file. wait = false (the saves along
+// the way): with the lock it is tried for about 2 s, and otherwise the save waits for its next round rather than
+// hold the pipelines being made back behind it (false, *size 0).
+static bool pc_write(VkPipelineCache c, const char *name, size_t *size, bool wait) {
     PcHeader h;
     pc_header(&h);
     size_t sz = 0;
     uint8_t *buf = NULL;
     VkResult r = VK_INCOMPLETE;
+    *size = 0;
+    if (g_vk.cache_lock) {
+        if (wait) pthread_rwlock_wrlock(&cache_use);
+        else {
+            for (int tries = 0; pthread_rwlock_trywrlock(&cache_use) != 0; tries++) {
+                if (tries == 1000) { atomic_fetch_add(&pc_postponed, 1); return false; }
+                SDL_Delay(2);
+            }
+        }
+    }
     for (int tries = 0; tries < 4 && r == VK_INCOMPLETE; tries++) {  // (pipelines made meanwhile make it grow)
         if (vkGetPipelineCacheData(g_vk.dev, c, &sz, NULL) != VK_SUCCESS || !sz) break;
         sz += sz / 16;
@@ -1615,6 +1682,7 @@ static bool pc_write(VkPipelineCache c, const char *name, size_t *size) {
         if (!buf) break;
         r = vkGetPipelineCacheData(g_vk.dev, c, &sz, buf + sizeof h);
     }
+    if (g_vk.cache_lock) pthread_rwlock_unlock(&cache_use);
     char path[512], tmp[540];
     vk_cache_path(path, sizeof path, name);
     snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());
@@ -1633,21 +1701,28 @@ static bool pc_write(VkPipelineCache c, const char *name, size_t *size) {
     return ok;
 }
 
-void vk_pipeline_cache_save(void) {
+static void pipeline_cache_save(bool wait) {
     vk_pipeline_cache_wait();  // (at exit: not the device torn down under the load)
     if (pc_off || !g_vk.pcache) return;
     pthread_mutex_lock(&pc_save_lock);
     int news = atomic_exchange(&pc_new, 0);
     if (!news) { pthread_mutex_unlock(&pc_save_lock); return; }
     uint64_t t0 = SDL_GetTicksNS();
+    int postponed = atomic_load(&pc_postponed);
     size_t sz;
-    bool ok = pc_write(g_vk.pcache, "vk_pipelines.bin", &sz);
+    bool ok = pc_write(g_vk.pcache, "vk_pipelines.bin", &sz, wait);
     if (!ok) atomic_fetch_add(&pc_new, news);  // (try again later)
     pc_saved_at = SDL_GetTicks();
-    LOG("[vk] pipeline cache %s: %.1f MB, %d new pipelines, %.0f ms\n", ok ? "saved" : "NOT saved", sz / 1048576.0, news,
-        (SDL_GetTicksNS() - t0) / 1e6);
+    if (!ok && atomic_load(&pc_postponed) != postponed) {
+        static int n;
+        if (n++ < 5) LOG("[vk] pipeline cache save postponed: pipelines are being made (%d so far)\n", atomic_load(&pc_postponed));
+    } else if (!save_every_ms() || !ok)
+        LOG("[vk] pipeline cache %s: %.1f MB, %d new pipelines, %.0f ms\n", ok ? "saved" : "NOT saved", sz / 1048576.0, news,
+            (SDL_GetTicksNS() - t0) / 1e6);
     pthread_mutex_unlock(&pc_save_lock);
 }
+void vk_pipeline_cache_save(void) { pipeline_cache_save(true); }
+void vk_pipeline_cache_save_try(void) { pipeline_cache_save(false); }  // (the saves along the way)
 
 // exec.c, after each library made in the precompiled shaders' cache: hit = it had it
 static _Atomic int pre_new;
@@ -1655,18 +1730,25 @@ void vk_precompiled_cache_note(bool hit) {
     if (!hit) atomic_fetch_add(&pre_new, 1);
 }
 
-// precompile.c, at its end (not written again when nothing in it is new)
-bool vk_precompiled_cache_save(void) {
+// precompile.c, at its end (not written again when nothing in it is new); _try: along the way (pc_write's wait)
+static bool precompiled_cache_save(bool wait) {
     if (pc_off || !g_vk.pcache_pre) return false;
-    if (!atomic_exchange(&pre_new, 0) && vk_precompiled_cache_ok()) return true;
+    int news = atomic_exchange(&pre_new, 0);
+    if (!news && vk_precompiled_cache_ok()) return true;
     pthread_mutex_lock(&pc_save_lock);
     uint64_t t0 = SDL_GetTicksNS();
+    int postponed = atomic_load(&pc_postponed);
     size_t sz;
-    bool ok = pc_write(g_vk.pcache_pre, "vk_precompiled.bin", &sz);
-    LOG("[vk] precompiled shaders %s: %.1f MB, %.0f ms\n", ok ? "saved" : "NOT saved", sz / 1048576.0, (SDL_GetTicksNS() - t0) / 1e6);
+    bool ok = pc_write(g_vk.pcache_pre, "vk_precompiled.bin", &sz, wait);
+    if (!ok && atomic_load(&pc_postponed) != postponed) atomic_fetch_add(&pre_new, news ? news : 1);  // (its next round)
+    else if (!save_every_ms() || !ok)
+        LOG("[vk] precompiled shaders %s: %.1f MB, %.0f ms\n", ok ? "saved" : "NOT saved", sz / 1048576.0, (SDL_GetTicksNS() - t0) / 1e6);
     pthread_mutex_unlock(&pc_save_lock);
     return ok;
 }
+bool vk_precompiled_cache_save(void) { return precompiled_cache_save(true); }
+bool vk_precompiled_cache_save_try(void) { return precompiled_cache_save(false); }
+int vk_cache_save_every_ms(void) { return save_every_ms(); }
 
 static void *pc_saver(void *arg) {
     (void)arg;
@@ -1678,7 +1760,7 @@ static void *pc_saver(void *arg) {
         vk_keylog_flush();  // (shaders.c: the shader key log's)
         if (!atomic_load(&pc_new)) continue;
         uint64_t now = SDL_GetTicks(), quiet = now - atomic_load(&pc_new_at), since = now - pc_saved_at;
-        if ((quiet >= 3000 && since >= 30000) || since >= 120000) vk_pipeline_cache_save();
+        if ((quiet >= 3000 && since >= 30000) || since >= 120000) vk_pipeline_cache_save_try();
     }
     return NULL;
 }
@@ -1689,7 +1771,7 @@ static void *pc_saver(void *arg) {
 // runtime paces the frames itself (runtime/hle/framepace.c), and with FIFO a compositor that slows down (window
 // captured, covered, busy) slows the game with it (4-21 fps with the GPU mostly idle, before the present thread).
 // With G-SYNC / FreeSync, On is the one that lets the display follow the game without tearing (framepace.c keeps the
-// frame rate a little under the refresh rate then).
+// frame rate at most the refresh rate; SAVAGEWIND_VSYNC_MARGIN=1 a little under it).
 static VkPresentModeKHR wanted_present_mode(void) {
     static const VkPresentModeKHR by_vsync[VSYNC_COUNT] = {
         VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_RELAXED_KHR,
@@ -1709,6 +1791,12 @@ static const char *present_mode_name(VkPresentModeKHR m) {
          : m == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "fifo relaxed" : m == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate"
          : "other";
 }
+
+// The swapchain's present mode is IMMEDIATE: pictures go out at once, not at a refresh. VSync Off where the surface
+// has no IMMEDIATE (Gamescope on a Steam Deck: mailbox, fifo) still shows each picture at a refresh, and the frame
+// rate is paced to the refresh rate as for Fast (framepace.c on_refresh, #1588).
+static bool g_present_tears;
+bool vk_present_tears(void) { return g_present_tears; }
 
 // The wanted mode, or what comes closest on this surface: Adaptive -> On, Off -> Fast (no waiting either), Fast -> On
 // or Immediate (surfaces without mailbox — Intel's have fifo and immediate — must not land on FIFO: it would queue
@@ -2101,6 +2189,7 @@ static void create_swapchain(void) {
     VkSwapchainKHR old = g_vk.swapchain;
     char modes[128];
     VkPresentModeKHR mode = present_mode(modes, sizeof modes);
+    g_present_tears = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
     // (MoltenVK, Fast as FIFO: the surface's fewest images - less input delay - unless frame generation queues a pair)
     if (g_vk.moltenvk && mode == VK_PRESENT_MODE_FIFO_KHR && g_settings.vsync == VSYNC_FAST && !g_settings.frame_gen &&
         !getenv("SAVAGEWIND_VK_PRESENT"))
@@ -2120,7 +2209,15 @@ static void create_swapchain(void) {
     LOG("[vk] swapchain %ux%u, %u images, present mode %s (VSync %s; surface has %s), %s, display %.2f Hz\n",
         ext.width, ext.height, count, present_mode_name(mode), present_mode_name(wanted_present_mode()), modes, kind,
         winsize_refresh_rate());
+    // NVIDIA Reflex, or its reports (reflex.c): the swapchain made for them; Off chains nothing
+    bool latency = vk_reflex_latency_wanted();
+#ifdef VK_NV_low_latency2
+    VkSwapchainLatencyCreateInfoNV lci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV, .latencyModeEnable = VK_TRUE};
+    if (latency) ci.pNext = &lci;
+#endif
+    vk_reflex_swapchain(VK_NULL_HANDLE, false);
     VK_CHECK(vkCreateSwapchainKHR(g_vk.dev, &ci, NULL, &g_vk.swapchain));
+    vk_reflex_swapchain(g_vk.swapchain, latency);
     for (uint32_t i = 0; i < g_vk.sc_count; i++) vkDestroyImageView(g_vk.dev, g_vk.sc_views[i], NULL);
     hdr_release();
     if (old) vkDestroySwapchainKHR(g_vk.dev, old, NULL);
@@ -2167,12 +2264,12 @@ static void hdr_write(VkCommandBuffer cb, uint32_t i);
 // the 99th percentile of how far one is from the median, and the share 2 ms or more off; and present to shown.
 // SAVAGEWIND_PRESENT_CSV=<file> also writes every present there (pt_report).
 #define PT_RING 2048
-static struct { uint64_t call, shown; } pt[PT_RING];
+static struct { uint64_t call, shown, id; } pt[PT_RING];  // (by the presents' count; id: the present id it was given)
 static pthread_mutex_t pt_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pt_cv = PTHREAD_COND_INITIALIZER;
-static uint64_t pt_id;           // the last present's id (1, 2, ...; one sequence across swapchains)
-static uint64_t pt_next;         // the next id the waiter waits for
-static uint64_t pt_from;         // the first id of the current report
+static uint64_t pt_n;            // the presents timed (1, 2, ...; one count across swapchains)
+static uint64_t pt_next;         // the next one the waiter waits for
+static uint64_t pt_from;         // the first one of the current report
 static VkSwapchainKHR pt_sc;     // the swapchain those presents went to (NULL while it is being made again)
 static bool pt_waiting;          // the waiter is inside vkWaitForPresentKHR
 static int pt_every = -1;
@@ -2208,8 +2305,8 @@ static void pt_report(uint64_t last) {
     int n = 0;
     double lat = 0, lat2 = 0;
     int nl = 0;
-    for (uint64_t id = pt_from; id <= last && n < PT_RING; id++, n++) {
-        call[n] = pt[id % PT_RING].call, shown[n] = pt[id % PT_RING].shown;
+    for (uint64_t k = pt_from; k <= last && n < PT_RING; k++, n++) {
+        call[n] = pt[k % PT_RING].call, shown[n] = pt[k % PT_RING].shown;
         if (shown[n] && call[n] && shown[n] >= call[n]) {
             double l = (shown[n] - call[n]) / 1e6;
             lat += l, lat2 += l * l, nl++;
@@ -2237,8 +2334,8 @@ static void *pt_waiter(void *arg) {
     int timeouts = 0;
     pthread_mutex_lock(&pt_m);
     for (;;) {
-        while (!pt_sc || pt_next > pt_id) pthread_cond_wait(&pt_cv, &pt_m);
-        uint64_t id = pt_next;
+        while (!pt_sc || pt_next > pt_n) pthread_cond_wait(&pt_cv, &pt_m);
+        uint64_t k = pt_next, id = pt[k % PT_RING].id;
         VkSwapchainKHR sc = pt_sc;
         pt_waiting = true;
         pthread_mutex_unlock(&pt_m);
@@ -2247,11 +2344,11 @@ static void *pt_waiter(void *arg) {
         pthread_mutex_lock(&pt_m);
         pt_waiting = false;
         pthread_cond_broadcast(&pt_cv);
-        if (sc != pt_sc || id != pt_next) continue;  // (the swapchain was made again meanwhile)
+        if (sc != pt_sc || k != pt_next) continue;  // (the swapchain was made again meanwhile)
         if (r == VK_SUCCESS) {
-            pt[id % PT_RING].shown = now;
+            pt[k % PT_RING].shown = now;
             pt_next++, timeouts = 0;
-            if (id - pt_from + 1 >= (uint64_t)pt_every) pt_report(id);
+            if (k - pt_from + 1 >= (uint64_t)pt_every) pt_report(k);
         } else if (r == VK_TIMEOUT && ++timeouts < 3) {
         } else {  // (a hidden window is never shown: from here on, the presents alone)
             LOG("[present] waiting for present %llu: %d; reporting the presents alone\n", (unsigned long long)id, r);
@@ -2282,8 +2379,12 @@ static void external_limiter(void) {
 // (exit) set before teardown: no present reaches the driver after it (the surface is gone; a present hook would fault)
 static _Atomic bool g_closing;
 
-// vkQueuePresentKHR, timed and given a present id for the waiter when SAVAGEWIND_LOG_PRESENT asks
-static VkResult queue_present(VkQueue q, const VkPresentInfoKHR *info) {
+// vkQueuePresentKHR, timed and given a present id for the waiter when SAVAGEWIND_LOG_PRESENT asks. rid: NVIDIA Reflex's
+// id of the game's frame presented (reflex.c; 0: none, as frame generation's frames). Present ids: Reflex's, and with
+// the present timing one for every present, for the waiter; one increasing sequence (each must be above the last the
+// swapchain had). A Reflex id not above the last one given (more presents in between than its gap of 8) goes without.
+static uint64_t present_id_last;  // (g_vk_queue_lock: every present is made under it)
+static VkResult queue_present(VkQueue q, const VkPresentInfoKHR *info, uint64_t rid) {
     if (atomic_load_explicit(&g_closing, memory_order_acquire))
         return VK_ERROR_OUT_OF_DATE_KHR;  // (exit) stale, as a closed window is
     external_limiter();
@@ -2298,21 +2399,31 @@ static VkResult queue_present(VkQueue q, const VkPresentInfoKHR *info) {
             if (g_vk.present_wait) { pthread_t t; pthread_create(&t, NULL, pt_waiter, NULL); }
         }
     }
-    if (pt_every <= 0) return vkQueuePresentKHR(q, info);
-    pthread_mutex_lock(&pt_m);
-    uint64_t id = ++pt_id;
-    if (!pt_from) pt_from = id;
-    pthread_mutex_unlock(&pt_m);
+    bool timed = pt_every > 0;
+    uint64_t id = rid > present_id_last ? rid : timed && g_vk.present_wait ? present_id_last + 1 : 0;
+    if (id) present_id_last = id;
     VkPresentIdKHR pid = {.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id};
     VkPresentInfoKHR pi = *info;
-    if (g_vk.present_wait) pi.pNext = &pid;
+    if (id) pi.pNext = &pid;
+    bool mark = id && id == rid;
+    if (mark) vk_reflex_present_marker(info->pSwapchains[0], id, false);
+    if (!timed) {
+        VkResult r = vkQueuePresentKHR(q, &pi);
+        if (mark) vk_reflex_present_marker(info->pSwapchains[0], id, true);
+        return r;
+    }
+    pthread_mutex_lock(&pt_m);
+    uint64_t k = ++pt_n;
+    if (!pt_from) pt_from = k;
+    pthread_mutex_unlock(&pt_m);
     uint64_t t = SDL_GetTicksNS();
     VkResult r = vkQueuePresentKHR(q, &pi);
+    if (mark) vk_reflex_present_marker(info->pSwapchains[0], id, true);
     pthread_mutex_lock(&pt_m);
-    pt[id % PT_RING].call = t, pt[id % PT_RING].shown = 0;
+    pt[k % PT_RING].call = t, pt[k % PT_RING].shown = 0, pt[k % PT_RING].id = id;
     pt_sc = info->pSwapchains[0];
     if (g_vk.present_wait) pthread_cond_broadcast(&pt_cv);
-    else if (id - pt_from + 1 >= (uint64_t)pt_every) pt_report(id);
+    else if (k - pt_from + 1 >= (uint64_t)pt_every) pt_report(k);
     pthread_mutex_unlock(&pt_m);
     return r;
 }
@@ -2323,7 +2434,7 @@ static void pt_retire(void) {
     pthread_mutex_lock(&pt_m);
     pt_sc = VK_NULL_HANDLE;
     while (pt_waiting) pthread_cond_wait(&pt_cv, &pt_m);
-    pt_next = pt_id + 1;
+    pt_next = pt_n + 1;
     pthread_mutex_unlock(&pt_m);
 }
 
@@ -2352,8 +2463,11 @@ pthread_mutex_t g_vk_queue_lock = PTHREAD_MUTEX_INITIALIZER;  // (vk.h)
 static pthread_mutex_t pres_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pres_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t sc_lock = PTHREAD_MUTEX_INITIALIZER;
+// (reflex.c) NVIDIA Reflex's calls name the swapchain from the game's threads while acquires and presents have it
+void vk_swapchain_lock(void) { pthread_mutex_lock(&sc_lock); }
+void vk_swapchain_unlock(void) { pthread_mutex_unlock(&sc_lock); }
 enum { PRES_Q = 8 };
-static struct { VkSwapchainKHR sc; VkSemaphore sem; uint32_t img; int kind, pos, n; uint64_t seq; } presq[PRES_Q];
+static struct { VkSwapchainKHR sc; VkSemaphore sem; uint32_t img; int kind, pos, n; uint64_t seq, rid; } presq[PRES_Q];
 static int presq_head, presq_n;  // (pres_m) queued or being presented
 static _Atomic int pres_stale;   // that present said the swapchain is out of date or suboptimal
 // Frame generation (exec.c vk_fg_generate) presents two frames for each the game draws, the generated one, then the
@@ -2417,7 +2531,7 @@ static void *present_thread(void *arg) {
         pthread_mutex_lock(&sc_lock);
         uint64_t tq = SDL_GetTicksNS();
         pthread_mutex_lock(&g_vk_queue_lock);  // (one queue: the recorder submits on it meanwhile)
-        VkResult r = queue_present(g_vk.present_queue, &pi);
+        VkResult r = queue_present(g_vk.present_queue, &pi, q.rid);
         pthread_mutex_unlock(&g_vk_queue_lock);
         tq = SDL_GetTicksNS() - tq;
         pthread_mutex_unlock(&sc_lock);
@@ -2560,8 +2674,11 @@ static VkResult acquire_image(VkSemaphore sem, uint32_t *img) {
         uint64_t tc = SDL_GetTicksNS();
         VkResult r;
         if (acquire_test_timeout()) r = VK_TIMEOUT;
-        else if (!threaded) r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, ACQUIRE_GIVE_UP_NS, sem, VK_NULL_HANDLE, img);
-        else {
+        else if (!threaded) {  // (sc_lock: Reflex's calls, reflex.c; nobody else presents meanwhile)
+            pthread_mutex_lock(&sc_lock);
+            r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, ACQUIRE_GIVE_UP_NS, sem, VK_NULL_HANDLE, img);
+            pthread_mutex_unlock(&sc_lock);
+        } else {
             pthread_mutex_lock(&sc_lock);
             r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, 2000000, sem, VK_NULL_HANDLE, img);
             pthread_mutex_unlock(&sc_lock);
@@ -2580,7 +2697,7 @@ static VkResult acquire_image(VkSemaphore sem, uint32_t *img) {
 // of date or suboptimal is seen at the next one (rec_present_stale), which makes the swapchain again.
 // SAVAGEWIND_VK_PRESENT_RECORDER=0: presents on the calling thread after its submission, as before.
 #define RECP_N 64
-static struct { VkSwapchainKHR sc; VkSemaphore sem; uint32_t img; } recp[RECP_N];
+static struct { VkSwapchainKHR sc; VkSemaphore sem; uint32_t img; uint64_t rid; } recp[RECP_N];
 static unsigned recp_n;
 static _Atomic int rec_present_stale;
 static void rec_present_run(void *arg) {
@@ -2590,7 +2707,7 @@ static void rec_present_run(void *arg) {
                            .swapchainCount = 1, .pSwapchains = &q->sc, .pImageIndices = &q->img};
     pthread_mutex_lock(&sc_lock);
     pthread_mutex_lock(&g_vk_queue_lock);
-    VkResult r = queue_present(g_vk.queue, &pi);
+    VkResult r = queue_present(g_vk.queue, &pi, q->rid);
     pthread_mutex_unlock(&g_vk_queue_lock);
     pthread_mutex_unlock(&sc_lock);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) atomic_store(&rec_present_stale, 1);
@@ -2606,8 +2723,9 @@ static bool present_on_recorder(void) {
 }
 
 // Present window image img once sem is signalled (kind, seq, pos, n: frame generation's group and the frame's
-// submission, see present_wait_turn). Returns false when the swapchain must be made again.
-static bool present_image(uint32_t img, VkSemaphore sem, int kind, uint64_t seq, int pos, int n) {
+// submission, see present_wait_turn; rid: NVIDIA Reflex's id of the game's frame, queue_present). Returns false when
+// the swapchain must be made again.
+static bool present_image(uint32_t img, VkSemaphore sem, int kind, uint64_t seq, int pos, int n, uint64_t rid) {
     if (atomic_load_explicit(&g_closing, memory_order_acquire)) return true;  // (exit) no present after the close
     bool threaded = present_threaded();
     if (!threaded) {
@@ -2618,7 +2736,7 @@ static bool present_image(uint32_t img, VkSemaphore sem, int kind, uint64_t seq,
     }
     if (!threaded && kind == PRES_PLAIN && present_on_recorder()) {
         __typeof__(recp[0]) *q = &recp[recp_n++ % RECP_N];
-        *q = (__typeof__(recp[0])){g_vk.swapchain, sem, img};
+        *q = (__typeof__(recp[0])){g_vk.swapchain, sem, img, rid};
         rec_custom(rec_present_run, q);
         return !atomic_exchange(&rec_present_stale, 0);
     }
@@ -2627,9 +2745,11 @@ static bool present_image(uint32_t img, VkSemaphore sem, int kind, uint64_t seq,
                                .swapchainCount = 1, .pSwapchains = &g_vk.swapchain, .pImageIndices = &img};
         rec_wait_submitted(seq);  // (as present_thread)
         present_wait_turn(kind, seq, pos, n);
+        pthread_mutex_lock(&sc_lock);  // (Reflex's calls, reflex.c)
         pthread_mutex_lock(&g_vk_queue_lock);
-        VkResult r = queue_present(g_vk.queue, &pi);
+        VkResult r = queue_present(g_vk.queue, &pi, rid);
         pthread_mutex_unlock(&g_vk_queue_lock);
+        pthread_mutex_unlock(&sc_lock);
         if (atomic_load_explicit(&g_closing, memory_order_acquire)) return true;  // (exit) the gate's OUT_OF_DATE is not a stale swapchain
         return !(r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR);
     }
@@ -2638,7 +2758,7 @@ static bool present_image(uint32_t img, VkSemaphore sem, int kind, uint64_t seq,
     // (exit) the thread has left, or the gate landed since the check above: nothing would consume it
     if (presq_n == PRES_Q || atomic_load_explicit(&pres_stopping, memory_order_acquire) ||
         atomic_load_explicit(&g_closing, memory_order_acquire)) { pthread_mutex_unlock(&pres_m); return true; }
-    presq[(presq_head + presq_n) % PRES_Q] = (__typeof__(presq[0])){g_vk.swapchain, sem, img, kind, pos, n, seq};
+    presq[(presq_head + presq_n) % PRES_Q] = (__typeof__(presq[0])){g_vk.swapchain, sem, img, kind, pos, n, seq, rid};
     presq_n++;
     pthread_cond_broadcast(&pres_cv);
     pthread_mutex_unlock(&pres_m);
@@ -2951,7 +3071,7 @@ static bool frame_begin(const float clear[4], bool hdr_game) {
     bool hdr_signal = fabsf(g_hdr_headroom - sc_hdr_headroom) > 0.01f || (g_hdr_display ? 1 : 0) != sc_hdr_display;
     if (!g_vk.swapchain || (uint32_t)w != g_vk.sc_extent.width || (uint32_t)h != g_vk.sc_extent.height ||
         atomic_exchange(&pres_stale, 0) || g_vk.sc_mode != wanted_present_mode() || hdr != (g_hdr || hdr_failed) ||
-        (hdr && hdr_signal))
+        (hdr && hdr_signal) || vk_reflex_swapchain_stale())
         recreate_swapchain();
     if (!g_vk.swapchain) return false;
     static int trace = -1;
@@ -3090,6 +3210,7 @@ static void save_hdr_game_image(VkCommandBuffer cb, VkSpan *out) {
 // End rendering into the window image and present it. shot_path: also save the window image as PNG.
 static int frame_kind;  // (frame generation: PRES_GEN / PRES_AFTER_GEN for the next vk_frame_end's present,
 static int frame_pos = 1, frame_n = 1;  // its place in the group: present_wait_turn)
+static uint64_t frame_rid;  // (NVIDIA Reflex: the game's frame the next vk_frame_end presents, reflex.c; 0: none)
 void vk_frame_end(const char *shot_path) {
     if (!cur_frame.ok) return;
     VkCommandBuffer cb = vk_cmd();
@@ -3108,12 +3229,14 @@ void vk_frame_end(const char *shot_path) {
     uint64_t seq = vk_pending_seq();
     uint64_t ts = SDL_GetTicksNS();
     { SW_ZONE("present/submit"); vk_submit_extra(cur_frame.acquired, done_sem[img], VK_NULL_HANDLE); }
+    if (frame_rid) vk_reflex_submit_end(frame_rid);
     g_present_split[3] += SDL_GetTicksNS() - ts;
     ts = SDL_GetTicksNS();
     bool presented_ok;
-    { SW_ZONE("present/queue_present"); presented_ok = present_image(img, done_sem[img], frame_kind, seq, frame_pos, frame_n); }
+    { SW_ZONE("present/queue_present"); presented_ok = present_image(img, done_sem[img], frame_kind, seq, frame_pos, frame_n, frame_rid); }
     if (!presented_ok) recreate_swapchain();
     frame_kind = PRES_PLAIN, frame_pos = frame_n = 1;
+    frame_rid = 0;
     g_present_split[4] += SDL_GetTicksNS() - ts;
     cur_frame.ok = false;
     cur_frame.menu = false;
@@ -3525,7 +3648,7 @@ static void collect_ground_copy(TexBackend *b) {
     seq = vk_pending_seq(), pending = true;
 }
 
-static void present_locked(NvnTexture *t) {
+static void present_locked(NvnTexture *t, uint64_t rid) {
     g_last_presented = t;
     TexBackend *b = vk_tex(t, true);
     ctl_present_tex = b;
@@ -3668,6 +3791,7 @@ static void present_locked(NvnTexture *t) {
             cb = vk_cmd();
         }
         { SW_ZONE("present/draw"); vk_present_draw(cb, src, (float)vx, (float)vy, (float)vw, (float)vh, pv); }
+        frame_rid = rid;  // (this vk_frame_end presents the game's frame: Reflex's id, reflex.c)
         if (held)  // (fading into the game's title screen: the boot picture over it, less each frame)
             boot_splash_draw(vk_frame_cmd(), g_vk.sc_extent.width, g_vk.sc_extent.height, boot_alpha);
         static long menu_at = -1;
@@ -3880,8 +4004,8 @@ presented:
             g_window_shot_request[0] = 0;
         }
     }
-    {   // F12 (runtime/hle/input.c): every other game image -> build/frames/rec_N.png until F12 again (catches flicker
-        // too short to see; the saves slow the game down meanwhile)
+    {   // Ctrl+F12 (runtime/hle/input.c): every other game image -> build/frames/rec_N.png until Ctrl+F12 again
+        // (catches flicker too short to see; the saves slow the game down meanwhile)
         extern volatile int g_record_frames;
         static int recording;
         if (g_record_frames != recording) {
@@ -3970,7 +4094,12 @@ static void quick_exit_handler(void) {
         rec_drain();
         rec_stop();  // recorder gone before the device-wide wait
         vkDeviceWaitIdle(g_vk.dev);
+#ifndef __linux__
+        // (Linux: not at exit. NVIDIA's NGX library is torn down by then, its own exit handlers having run first, and
+        //  releasing the DLSS feature read a null pointer in NVSDK_NGX_VULKAN_ReleaseFeature: a crash at every quit to
+        //  desktop with DLSS on, #1589. The process ends anyway; the driver frees it.)
         vk_dlss_shutdown();
+#endif
         if (trace) LOG("[vk] exit: saving the pipeline cache\n");
         vk_pipeline_cache_save();
         extern void vk_pso_flush(void);
@@ -4206,11 +4335,56 @@ int ui_run(void) {
 }
 
 // (game threads present while others submit; the window loop re-presents)
-void backend_present(NvnTexture *t) {
+void backend_present(NvnTexture *t) { backend_present_frame(t, 0); }
+// (frame: NVIDIA Reflex's id of the game's frame, reflex.c; 0: none)
+void backend_present_frame(NvnTexture *t, uint64_t frame) {
     const uint64_t game_present_id = vr_present_begin();
     gpu_lock();
-    present_locked(t);
+    present_locked(t, frame);
     vr_present_offer(game_present_id);
     gpu_unlock();
     vr_present_end(game_present_id);
+}
+
+// (g_vk.pipeline_limit: how many vkCreate*Pipelines calls run at once, 0 no limit)
+static pthread_mutex_t pipe_create_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pipe_create_cond = PTHREAD_COND_INITIALIZER;
+static int pipe_creating;
+static void pipe_create_enter(void) {
+    pthread_mutex_lock(&pipe_create_lock);
+    while (pipe_creating >= g_vk.pipeline_limit) pthread_cond_wait(&pipe_create_cond, &pipe_create_lock);
+    pipe_creating++;
+    pthread_mutex_unlock(&pipe_create_lock);
+}
+static void pipe_create_leave(void) {
+    pthread_mutex_lock(&pipe_create_lock);
+    pipe_creating--;
+    pthread_cond_signal(&pipe_create_cond);
+    pthread_mutex_unlock(&pipe_create_lock);
+}
+
+VkResult vk_create_graphics_pipelines(VkPipelineCache cache, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, VkPipeline *out) {
+    bool shared = (g_vk.cache_lock && cache) || g_vk.render_lock;
+    if (shared) pthread_rwlock_rdlock(&cache_use);
+    if (g_vk.pipeline_limit) pipe_create_enter();
+    VkResult r = vkCreateGraphicsPipelines(g_vk.dev, cache, n, ci, NULL, out);
+    if (g_vk.pipeline_limit) pipe_create_leave();
+    if (shared) pthread_rwlock_unlock(&cache_use);
+    return r;
+}
+
+VkResult vk_create_compute_pipelines(VkPipelineCache cache, uint32_t n, const VkComputePipelineCreateInfo *ci, VkPipeline *out) {
+    bool shared = (g_vk.cache_lock && cache) || g_vk.render_lock;
+    if (shared) pthread_rwlock_rdlock(&cache_use);
+    if (g_vk.pipeline_limit) pipe_create_enter();
+    VkResult r = vkCreateComputePipelines(g_vk.dev, cache, n, ci, NULL, out);
+    if (g_vk.pipeline_limit) pipe_create_leave();
+    if (shared) pthread_rwlock_unlock(&cache_use);
+    return r;
+}
+
+// g_vk.render_lock (record.c): no pipeline is being made while a pass begins
+void vk_render_lock(bool on) {
+    if (on) pthread_rwlock_wrlock(&cache_use);
+    else pthread_rwlock_unlock(&cache_use);
 }

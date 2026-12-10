@@ -413,6 +413,12 @@ int main(int argc, char **argv) {
     // every log starts with which Savage Wind made it: the version and the source it was built from (Makefile SW_SOURCE)
     extern const char *rt_version(void);  // (runtime/ui/launcher.mm)
     fprintf(stderr, "[savagewind] Savage Wind %s (%s)\n", rt_version(), SW_SOURCE);
+#ifdef _WIN32
+    // A crash's report from the start, not from the game's: setup and the start screen crashed in drivers (Intel's,
+    // #1502) with nothing in the log to say where (kernel.c installs it again, a no-op)
+    extern void crash_handler_install(void);
+    crash_handler_install();
+#endif
     if (cli_applies_launch_options(cmd)) launch_flags_boot(argc, argv);  // the saved launch options (runtime/launch_flags.h): in the environment before anything reads it
     // -dev (or --dev; a Steam launch option too): the console's developer commands and cheats, as SAVAGEWIND_DEV=1
     for (int i = 1; i < argc; i++)
@@ -599,6 +605,7 @@ int main(int argc, char **argv) {
         { extern void save_backup_at_start(void); save_backup_at_start(); }
         if (sc_lock_take(sp_session_save_dir(), &save_lock) == SC_LOCK_BUSY)
             fprintf(stderr, "[saves] another Savage Wind is running with this save folder; saving from both can overwrite saves\n");
+        { extern void fs_manual_history_start(bool); fs_manual_history_start(save_lock != NULL); }
 #ifndef SW_METAL
         // the start screen's picture, moving, until the game's title screen is up (vulkan/device.c; a window made
         // already: Windows, or back from the start screen)

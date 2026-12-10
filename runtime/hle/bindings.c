@@ -211,6 +211,30 @@ void bind_reset(int dev) {
     result(5, dev, -1, -1);
 }
 
+void bind_clear_keyboard(void) {
+    for (int i = 0; i < BIND_KEY_COUNT; i++) {
+        if (i == BIND_CONSOLE) continue;
+        g_bind_key[i] = 0;
+        g_bind_key2[i] = 0;
+    }
+    for (int id = 0; id < ACT_COUNT; id++) {
+        act_set(BIND_DEV_KEY, id, ACT_NONE);
+        act_set2(BIND_DEV_KEY, id, ACT_NONE);
+    }
+    LOG("[input] keyboard bindings cleared\n");
+    result(7, BIND_DEV_KEY, -1, -1);
+}
+
+bool bind_keyboard_cleared(void) {
+    for (int i = 0; i < BIND_KEY_COUNT; i++) {
+        if (i == BIND_CONSOLE) continue;
+        if (g_bind_key[i] != 0 || g_bind_key2[i] != 0) return false;
+    }
+    for (int id = 0; id < ACT_COUNT; id++)
+        if (!act_hidden(id) && (g_act_key[id] != ACT_NONE || g_act_key2[id] != ACT_NONE)) return false;
+    return true;
+}
+
 void bind_reset_slot(int slot) {
     if (bind_slot_is_action(slot)) {
         act_set(BIND_DEV_PAD, slot - BIND_ACTION, ACT_FOLLOW);
@@ -996,6 +1020,9 @@ static uint64_t focus_press(FocusPress *press, uint64_t buttons, unsigned bit,
 void act_jump_swap(bool on) { a_jump_swap = on; }
 bool act_sprint_custom(void) { return a_custom >> ACT_SPRINT & 1; }  // (Sprint bound elsewhere than B: input.c)
 
+static bool a_moving;  // the left stick (or the keys that move Link) out of its rest: act_moving, before act_poll
+void act_moving(bool on) { a_moving = on; }
+
 uint64_t act_poll(bool live, uint64_t buttons, int crouch_mode, int scope_mode) {
     static bool was_live;
     uint64_t custom = a_custom;
@@ -1003,6 +1030,19 @@ uint64_t act_poll(bool live, uint64_t buttons, int crouch_mode, int scope_mode) 
     uint64_t now = SDL_GetTicks();
     if (!live) crouch_mode = scope_mode = GUARD_ACTION_ON;
     bool guarding = (buttons >> BIND_ZL & 1) != 0;
+    // Sprint's press is also that of the actions that share B with it: Lower shield (9), which puts the weapon away
+    // before Link runs, and Cancel. The game's own answer reads B, which Sprint sets (act_gameplay_buttons), but one
+    // answered here (its key changed, e.g. act_key_9 = none) saw only its own bindings: Sprint moved to L3 left the
+    // weapon out, and the L3 press crouched instead (#1468)
+    if (live && (cur >> ACT_SPRINT & 1)) cur |= custom & (1ull << ACT_LOWER_SHIELD | 1ull << ACT_CANCEL);
+    // One press that is both Sprint and Crouch (Sprint moved to L3, Crouch left on it) while Link moves is Sprint's:
+    // the game took it as Crouch as well, and Link crouched for a moment before he put the weapon away and ran (#1468).
+    // Standing still it stays Crouch's, as the game has it (Sprint does nothing then).
+    uint64_t held = live ? a_keys | a_pads : 0;
+    if (a_moving && (held >> ACT_SPRINT & 1) && (custom >> ACT_SPRINT & 1)) {
+        if ((held >> ACT_CROUCH & 1) && (custom >> ACT_CROUCH & 1)) cur &= ~(1ull << ACT_CROUCH);
+        if (!(custom >> ACT_CROUCH & 1)) buttons &= ~(1ull << BIND_LSTICK);  // (Crouch unchanged: the game reads L3 itself)
+    }
     buttons = focus_press(&focus_presses[0], buttons, BIND_LSTICK, crouch_mode, guarding, now);
     buttons = focus_press(&focus_presses[1], buttons, BIND_RSTICK, scope_mode, guarding, now);
     // (Accessibility > Toggle sprint with Sprint bound elsewhere, #1251: the game asks for the action, not for B, so the

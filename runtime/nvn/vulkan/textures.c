@@ -719,6 +719,17 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
         r = vmaCreateImage(g_vk.vma, &ci, &retry_ai, &b->image, &b->mem, NULL);
     }
+    // (still out of memory: any memory the image may live in, system memory included. An AMD APU with 256 MB set aside
+    // for video in its BIOS has 512 MB of device-local memory in all: a 1024x1024x83 texture array ended the game ~50 s
+    // in, "the GPU ran out of memory", #1592.)
+    if (image_out_of_memory(r)) {
+        VmaAllocationCreateInfo host_ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST};
+        r = vmaCreateImage(g_vk.vma, &ci, &host_ai, &b->image, &b->mem, NULL);
+        static int nlog;
+        if (nlog++ < 8)
+            LOG("[vk] video memory full: %ux%ux%u image (%u layers) put in system memory: %s\n", tw, th, depth, layers,
+                r == VK_SUCCESS ? "done" : "failed too");
+    }
     if ((sparse ? image_format_fallback_error(r) : r != VK_SUCCESS) && b->feedback_ok) {
         b->feedback_ok = false;
         ci.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -2215,11 +2226,15 @@ bool renderer_texture_scalable(NvnTexture *t) { return tex_backend(t)->scalable;
 // at the guest size, are dropped: the pass about to run writes it).
 void renderer_make_scalable(NvnTexture *t) { vk_make_scalable_like(t, NULL); }
 
-// ... at the scale of `like` (another attachment of the same pass; NULL: the scene's)
+// ... at the scale of `like` (another attachment of the same pass; NULL: the scene's). Never the shadow maps' scale:
+// BOTW copies each terrain tile it streams in into its layer of the terrain's arrays in a pass with a 512x512 depth
+// target, which the shadow rule takes. The array was made again at that scale (8192x8192x8 at Extreme) with the tiles
+// copied so far lost: after loading a save, the sand around was dark and without grass until a fast travel (#1574,
+// #1470). A colour target in such a pass keeps its size; the pass draws at it (the depth target is the bigger one).
 void vk_make_scalable_like(NvnTexture *t, NvnTexture *like) {
     TexBackend *b = tex_backend(t);
     uint8_t g = like ? tex_backend(like)->rs_group : RS_SCENE;
-    if (b->native_post || b->rs_group || !g || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
+    if (b->native_post || b->rs_group || !g || g == RS_SHADOW || (t->target != 1 && t->target != 4) || t->samples > 1) return;  // (a group stays)
     b->rs_group = g;
     destroy_image(b);
     create_image(t, b);
