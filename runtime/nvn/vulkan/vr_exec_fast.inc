@@ -106,7 +106,7 @@ static struct {
     const void *tpool, *spool;
     uint64_t tgen, sgen, pass_serial, list_gen;
     uint32_t vgen;
-    bool has_eye, valid;
+    bool has_eye, blended, valid;
     struct { uint32_t gw, gh; float s; } sdw_fix;
 } vr_ftex_memo;
 
@@ -118,7 +118,8 @@ static inline bool vr_ftex_memo_try(const ShaderInfo *fi) {
     if (vr_ftex_memo.fi == fi && vr_ftex_memo.pass_serial == ps.serial && vr_ftex_memo.list_gen == vr_list_gen &&
         vr_ftex_memo.tgen == tex_gen[1] && vr_ftex_memo.sgen == spool_gen && vr_ftex_memo.tpool == st.tpool &&
         vr_ftex_memo.spool == st.spool && vr_ftex_memo.vgen == vk_view_gen &&
-        vr_ftex_memo.has_eye == (vr_draw_eye_tag != 0)) {
+        vr_ftex_memo.has_eye == (vr_draw_eye_tag != 0) &&
+        vr_ftex_memo.blended == ((st.color_state[0] & 1) != 0)) {
         drw.sdw_fix.gw = vr_ftex_memo.sdw_fix.gw;
         drw.sdw_fix.gh = vr_ftex_memo.sdw_fix.gh;
         drw.sdw_fix.s = vr_ftex_memo.sdw_fix.s;
@@ -144,6 +145,7 @@ static inline void vr_ftex_memo_store(const ShaderInfo *fi) {
     vr_ftex_memo.list_gen = vr_list_gen;
     vr_ftex_memo.vgen = vk_view_gen;
     vr_ftex_memo.has_eye = vr_draw_eye_tag != 0;
+    vr_ftex_memo.blended = (st.color_state[0] & 1) != 0;
     vr_ftex_memo.sdw_fix.gw = drw.sdw_fix.gw;
     vr_ftex_memo.sdw_fix.gh = drw.sdw_fix.gh;
     vr_ftex_memo.sdw_fix.s = drw.sdw_fix.s;
@@ -178,7 +180,7 @@ static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layou
     if (off < 0) off = getenv("SAVAGEWIND_VK_NO_SET_CACHE") != NULL || getenv("SAVAGEWIND_PC_VR_NO_STAGE_CACHE") != NULL;
     if (!pc_vr_enabled() || off || !p->reuse_stage[0] || vi->uses_gmem || vi->writes_gmem ||
         vi->ntex < 0 || vi->ntex > 8 || !st.program || vr_world_hud.active || vr_draw_field_cloud ||
-        vr_draw_rune_test || drw.up_fix.sx > 0 || ps.out || vr_draw_to_hud_image || vr_draw_screen ||
+        vr_draw_rune_test || drw.up_fix.sx > 0 || drw.capture_tex || ps.out || vr_draw_to_hud_image || vr_draw_screen ||
         hud_scope.kind || fbk.n || rtr_on())
         return stage_set(p, layout, 0, 0, vi, NULL, NULL, 0, 0, 0, NULL, dyn, ndyn);
     stat_vr_stage0_calls++;
@@ -451,7 +453,8 @@ static inline bool vr_vbuf_res_lookup(int slot, uint64_t addr, uint64_t size, Vk
 }
 
 static inline void vr_vbuf_res_store(int slot, uint64_t addr, uint64_t size, VkBuffer buf, VkDeviceSize off) {
-    if (!pc_vr_enabled() || ps.out || barr.chunk_hold || (unsigned)slot >= 16) return;
+    if (!pc_vr_enabled() || ps.out || barr.chunk_hold || (unsigned)slot >= 16 ||
+        (size <= VDYN_COPY_MAX && vdyn_hit(addr, size))) return;
     vr_vbuf_res[slot] = (__typeof__(vr_vbuf_res[0])){
         .slot_gen = vbuf_slot_gen[slot],
         .hc_gen = hc_list_gen,

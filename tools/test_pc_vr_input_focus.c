@@ -77,6 +77,7 @@ uint64_t act_poll(bool live, uint64_t buttons, int crouch_mode, int scope_mode) 
 bool act_cycle_live(void) { return false; }
 bool act_sprint_custom(void) { return false; }
 void act_jump_swap(bool on) { (void)on; }
+void act_moving(bool on) { (void)on; }
 bool bench_active(void) { return false; }
 void motion_script(float p, float r, float ps, float ys) { (void)p; (void)r; (void)ps; (void)ys; unexpected_helper(); }
 bool control_enabled(void) { return false; }

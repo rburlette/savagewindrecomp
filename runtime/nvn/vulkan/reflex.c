@@ -35,6 +35,7 @@
 #include "../../framepace.h"
 #include "../../settings.h"
 #include "../output_scale.h"
+#include "../../pc_vr.h"
 
 #ifdef VK_NV_low_latency2
 static PFN_vkSetLatencySleepModeNV set_sleep_mode;
@@ -55,10 +56,11 @@ static uint64_t frame_id;      // (render thread) the last frame's id
 static bool paced;             // (render thread) the sleep held its start: present_pace leaves the wait to it
 static _Atomic uint64_t submit_id;  // (queue thread) the frame its submissions belong to
 
-bool reflex_available(void) { return g_vk.low_latency; }
+bool reflex_available(void) { return g_vk.low_latency && !pc_vr_enabled(); }
 
-// REFLEX_*: the setting, or SAVAGEWIND_REFLEX; Off where the driver has no VK_NV_low_latency2
+// REFLEX_*: the setting, or SAVAGEWIND_REFLEX; Off where the driver has no VK_NV_low_latency2 (or in PC VR, where OpenXR paces frames)
 int vk_reflex_mode(void) {
+    if (pc_vr_enabled()) return REFLEX_OFF;
     static int forced = -2;
     if (forced == -2) forced = getenv("SAVAGEWIND_REFLEX") ? atoi(getenv("SAVAGEWIND_REFLEX")) : -1;
     int m = forced >= 0 ? forced : g_settings.reflex;
@@ -72,7 +74,7 @@ static int stats_every(void) {
     return g_vk.low_latency ? n : 0;
 }
 
-bool vk_reflex_latency_wanted(void) { return vk_reflex_mode() || stats_every(); }
+bool vk_reflex_latency_wanted(void) { return !pc_vr_enabled() && (vk_reflex_mode() || stats_every()); }
 bool vk_reflex_swapchain_stale(void) { return g_vk.swapchain && sc_latency != vk_reflex_latency_wanted(); }
 
 void vk_reflex_init(void) {

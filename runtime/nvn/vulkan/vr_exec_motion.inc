@@ -178,7 +178,7 @@ static VkPipeline vr_post_pipeline_mrt2(VkFormat format0, VkFormat format1) {
         .pDepthStencilState = &depth_stencil, .pColorBlendState = &color_blend, .pDynamicState = &dynamic_info,
         .layout = post_layout};
     VkPipeline pipeline = VK_NULL_HANDLE;
-    VK_CHECK(vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 1, &pipeline_info, NULL, &pipeline));
+    VK_CHECK(vk_create_graphics_pipelines(g_vk.pcache, 1, &pipeline_info, &pipeline));
     for (int i = 0; i < 4; ++i)
         if (!cache[i].pipeline) { cache[i] = (__typeof__(cache[0])){format0, format1, pipeline}; break; }
     return pipeline;

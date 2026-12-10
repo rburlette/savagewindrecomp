@@ -411,7 +411,7 @@ static bool vr_hud_restore_pipelines_ready(void) {
             .pDynamicState = &dynamic_info, .layout = vr_hud_restore.pipe_layout};
     }
     VkPipeline pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-    const VkResult res = vkCreateGraphicsPipelines(g_vk.dev, g_vk.pcache, 2, pipe_infos, NULL, pipes);
+    const VkResult res = vk_create_graphics_pipelines(g_vk.pcache, 2, pipe_infos, pipes);
     vkDestroyShaderModule(g_vk.dev, mul_mod, NULL);
     vkDestroyShaderModule(g_vk.dev, add_mod, NULL);
     if (res != VK_SUCCESS) {

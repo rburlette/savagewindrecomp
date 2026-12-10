@@ -425,7 +425,7 @@ static bool vr_sgsr2_make_pass(VrSgsr2Pass *pass, uint32_t n_sampled, uint32_t n
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = mod, .pName = "main"},
         .layout = pass->layout,
     };
-    const VkResult res = vkCreateComputePipelines(g_vk.dev, g_vk.pcache, 1, &ci, NULL, &pass->pipeline);
+    const VkResult res = vk_create_compute_pipelines(g_vk.pcache, 1, &ci, &pass->pipeline);
     vkDestroyShaderModule(g_vk.dev, mod, NULL);
     if (res != VK_SUCCESS) {
         LOG("[pc-vr-sgsr2] compute pipeline %s creation failed (%d)\n", name, (int)res);
