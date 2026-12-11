@@ -13,7 +13,6 @@
 
 #include "../shaders.h"
 #include "../vk.h"
-#include "../vr_vertex_bindings.h"
 
 // (an environment switch read once: the debug logs that would otherwise call getenv per command)
 #define ENV_ONCE(name) ({ static int env_once_ = -1; if (env_once_ < 0) env_once_ = getenv(name) != NULL; env_once_; })
@@ -199,11 +198,10 @@ enum { DEDUPE_RSCALE_V, DEDUPE_RSCALE_F, DEDUPE_TINT, DEDUPE_DRV_V, DEDUPE_DRV_F
 extern uint64_t stat_sets, stat_sets_reused;
 
 // ---- entry points of the descriptor path split out of exec.c
-VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz);
 VkDescriptorSet vk_exec_stage_set(const VkBindingInfo *binds, const uint8_t *idxs, int nb, bool has_rscale, bool has_tint,
                                   VkDescriptorSetLayout layout, int stage, ShaderInfo *si,
                                   const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
-                                  const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, int *ndyn, VrVertexBindings *vertex);
+                                  const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, int *ndyn);
 
 // ---- state exec.c shares with exec_memory.c
 // Ranges UpdateUniformBuffer wrote (exec.c uub_note), with the last update's count.

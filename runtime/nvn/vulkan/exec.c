@@ -150,9 +150,10 @@ static struct {
     uint64_t eye_tag, active_eye_tag;
 } fast_draw;
 static uint64_t stat_fast_draws;
-static uint64_t stat_vr_stage0_hits, stat_vr_stage0_calls, stat_vr_stage0_rebinds;
+static uint64_t stat_vr_stage0_hits, stat_vr_stage0_calls;
 static uint64_t stat_vr_stage1_hits, stat_vr_stage1_calls;
 static uint64_t stat_vr_ftex_hits, stat_vr_vbuf_hits;
+static uint64_t stat_fast_draws_prev;
 
 void vk_dyn_forget(void) { dyn_epoch++; fast_draw.valid = false; }
 // Bumped by every command that changes what goes into the program and pipeline keys (exec_list) and by passes
@@ -1534,14 +1535,15 @@ const char *renderer_stats(void) {
                  atomic_exchange(&prof_c_pipe, 0) / 1e6, (unsigned long long)atomic_exchange(&prof_c_npipe, 0),
                  atomic_exchange(&prof_c_comp, 0) / 1e6);
         if (pc_vr_enabled()) {
+            const uint64_t fd = stat_fast_draws - stat_fast_draws_prev;
+            stat_fast_draws_prev = stat_fast_draws;
             n = strlen(stats_text);
             snprintf(stats_text + n, sizeof stats_text - n,
-                     " | vr-fast: draw %llu s0 %llu/%llu s1 %llu/%llu ftex %llu vbuf %llu rebind %llu",
-                     (unsigned long long)stat_fast_draws, (unsigned long long)stat_vr_stage0_hits,
+                     " | vr-fast: draw %llu s0 %llu/%llu s1 %llu/%llu ftex %llu vbuf %llu",
+                     (unsigned long long)fd, (unsigned long long)stat_vr_stage0_hits,
                      (unsigned long long)stat_vr_stage0_calls, (unsigned long long)stat_vr_stage1_hits,
                      (unsigned long long)stat_vr_stage1_calls, (unsigned long long)stat_vr_ftex_hits,
-                     (unsigned long long)stat_vr_vbuf_hits, (unsigned long long)stat_vr_stage0_rebinds);
-            stat_fast_draws = stat_vr_stage0_rebinds = 0;
+                     (unsigned long long)stat_vr_vbuf_hits);
             stat_vr_stage0_hits = stat_vr_stage0_calls = stat_vr_stage1_hits = stat_vr_stage1_calls = 0;
             stat_vr_ftex_hits = stat_vr_vbuf_hits = 0;
         }
@@ -6301,7 +6303,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, int *ndyn) {
     return vk_exec_stage_set(p->binds, p->set_idx[set], p->set_n[set], p->has_rscale[set], p->has_tint[set], layout,
-                             stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn, NULL);
+                             stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
 }
 
 // STAGE_REUSE_TEST_BEGIN
