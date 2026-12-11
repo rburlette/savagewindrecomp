@@ -442,7 +442,7 @@ static inline bool vr_vbuf_res_lookup(int slot, uint64_t addr, uint64_t size, Vk
     if (!pc_vr_enabled() || ps.out || barr.chunk_hold || (unsigned)slot >= 16) return false;
     const __typeof__(vr_vbuf_res[0]) *e = &vr_vbuf_res[slot];
     if (e->buf && e->slot_gen == vbuf_slot_gen[slot] && e->hc_gen == hc_list_gen && e->gw_gen == gw_gen &&
-        e->vdyn_marked == atomic_load_explicit(&vdyn_marked, memory_order_relaxed) &&
+        e->vdyn_marked == vdyn_marked_count() &&
         e->addr == addr && e->size == size) {
         *buf = e->buf;
         *off = e->off;
@@ -454,14 +454,14 @@ static inline bool vr_vbuf_res_lookup(int slot, uint64_t addr, uint64_t size, Vk
 
 static inline void vr_vbuf_res_store(int slot, uint64_t addr, uint64_t size, VkBuffer buf, VkDeviceSize off) {
     if (!pc_vr_enabled() || ps.out || barr.chunk_hold || (unsigned)slot >= 16 ||
-        (size <= VDYN_COPY_MAX && vdyn_hit(addr, size))) return;
+        vdyn_may_copy(addr, size)) return;
     vr_vbuf_res[slot] = (__typeof__(vr_vbuf_res[0])){
         .slot_gen = vbuf_slot_gen[slot],
         .hc_gen = hc_list_gen,
         .addr = addr,
         .size = size,
         .gw_gen = gw_gen,
-        .vdyn_marked = atomic_load_explicit(&vdyn_marked, memory_order_relaxed),
+        .vdyn_marked = vdyn_marked_count(),
         .buf = buf,
         .off = off,
     };
