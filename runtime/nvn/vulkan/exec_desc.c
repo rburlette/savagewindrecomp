@@ -157,7 +157,7 @@ typedef struct {
 static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_in(PrepScratch *scratch, const VkBindingInfo *binds, const uint8_t *idxs, int nb,
                                  bool has_rscale, bool has_tint, VkDescriptorSetLayout layout, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
-                                 uint32_t *dyn, int *ndyn) {
+                                 uint32_t *dyn, int *ndyn, VrVertexBindings *vertex) {
     vk_exec_gmem_stage_prepare(stage, si);
     struct { uint32_t binding, off; } dv[32];
     int nd = 0;
@@ -193,6 +193,7 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && nd < 32) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            if (vertex) vr_vertex_binding_store(vertex, b->binding, bi[n]);
             int dk = nd++;  // (by binding: the order vkCmdBindDescriptorSets takes them in)
             while (dk > 0 && dv[dk - 1].binding > b->binding) { dv[dk] = dv[dk - 1]; dk--; }
             dv[dk].binding = b->binding;
@@ -266,22 +267,22 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
 static __attribute__((noinline)) VkDescriptorSet stage_set_prepare_stack(const VkBindingInfo *binds, const uint8_t *idxs, int nb,
                                  bool has_rscale, bool has_tint, VkDescriptorSetLayout layout, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
-                                 uint32_t *dyn, int *ndyn) {
+                                 uint32_t *dyn, int *ndyn, VrVertexBindings *vertex) {
     PrepScratch scratch;
-    return stage_set_prepare_in(&scratch, binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
+    return stage_set_prepare_in(&scratch, binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn, vertex);
 }
 
 VkDescriptorSet vk_exec_stage_set(const VkBindingInfo *binds, const uint8_t *idxs, int nb, bool has_rscale, bool has_tint,
                                   VkDescriptorSetLayout layout, int stage, ShaderInfo *si,
                                   const float *rscale_row0, const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz,
-                                  const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, int *ndyn) {
+                                  const VkDescriptorImageInfo *pre_ii, uint32_t *dyn, int *ndyn, VrVertexBindings *vertex) {
     static PrepScratch shared __attribute__((aligned(64)));
     static bool busy;
     if ((vk_cpu_opts() & 128) && !busy) {
         busy = true;
-        VkDescriptorSet d = stage_set_prepare_in(&shared, binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
+        VkDescriptorSet d = stage_set_prepare_in(&shared, binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn, vertex);
         busy = false;
         return d;
     }
-    return stage_set_prepare_stack(binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn);
+    return stage_set_prepare_stack(binds, idxs, nb, has_rscale, has_tint, layout, stage, si, rscale_row0, tint, gx, gy, gz, pre_ii, dyn, ndyn, vertex);
 }

@@ -3,12 +3,11 @@
 //
 // Components:
 //  1. Consecutive-identical-state indexed draw fast path (BOTW sub-cell grass, flower, shadow, and model splits).
-//  2. Frame-scoped 64-entry Stage 0 (vertex) and Stage 1 (fragment) descriptor-set caches with an O(1) generation-equality
-//     fast path and cross-draw / cross-eye material reuse.
+//  2. Frame-scoped vertex and fragment set caches with dynamic vertex offsets and cross-draw material reuse.
 //  3. Same-pass fragment texture_info() memo avoiding redundant texture/sampler resolution across identical draws.
 //  4. Per-slot vertex stream guest_fetch() memo avoiding repeated vdyn/gw/hc_ok page loops on unchanged vertex buffers.
 
-// Stats counters declared near fast_draw in exec.c so vk_prof_stats() can report them.
+// Only collect these counters for the Vulkan profiler's interval report.
 
 // ------------------------------------------------------------------------------------ 1. Consecutive-draw fast path
 // Re-registering a sampler changes resolved descriptors without rebinding the pool.
@@ -60,10 +59,7 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     draws_total++;
     barr.chunk_draws++;
     cum_draws++;
-    if (++stat_fast_draws == 100000 || (stat_fast_draws % 1000000) == 0)
-        LOG("[pc-vr] consecutive fast-draw hits: %llu / %llu draws (%.1f%%)\n",
-            (unsigned long long)stat_fast_draws, (unsigned long long)draws_total,
-            draws_total ? 100.0 * (double)stat_fast_draws / (double)draws_total : 0.0);
+    if (prof) stat_fast_draws++;
     return true;
 }
 
@@ -132,7 +128,7 @@ static inline bool vr_ftex_memo_try(const ShaderInfo *fi) {
         drw.sdw_fix.gw = vr_ftex_memo.sdw_fix.gw;
         drw.sdw_fix.gh = vr_ftex_memo.sdw_fix.gh;
         drw.sdw_fix.s = vr_ftex_memo.sdw_fix.s;
-        stat_vr_ftex_hits++;
+        if (prof) stat_vr_ftex_hits++;
         return true;
     }
     return false;
@@ -166,145 +162,7 @@ static inline void vr_ftex_memo_store(const ShaderInfo *fi) {
 #define VR_STAGE_CACHE_SETS 64
 #define VR_STAGE_CACHE_WAYS 2
 
-typedef struct {
-    const ShaderInfo *vi;
-    VkDescriptorSetLayout layout;
-    VkBuffer mvec_buf;
-    uint32_t sampler_gen;
-    bool blended;
-    const void *tpool, *spool;
-    uint64_t epoch, sets, guest, serial, gpu, list_gen;
-    uint64_t ugen, sbgen, tgen, sgen;
-    uint64_t code;
-    uint32_t vgen, const_offset, const_size, mask;
-    int ntex, n;
-    Range ubuf[18], sbuf[16];
-    uint64_t tex_h[8];
-    VkDescriptorSet descriptor;
-    uint32_t offsets[32];
-} VrStage0Ent;
-static VrStage0Ent vr_stage0_tab[VR_STAGE_CACHE_SETS][VR_STAGE_CACHE_WAYS];
-static uint8_t vr_stage0_rr[VR_STAGE_CACHE_SETS];
-
-static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layout, ShaderInfo *vi,
-                                            uint32_t *dyn, int *ndyn) {
-    static int off = -1;
-    if (off < 0) off = getenv("SAVAGEWIND_VK_NO_SET_CACHE") != NULL || getenv("SAVAGEWIND_PC_VR_NO_STAGE_CACHE") != NULL;
-    if (!pc_vr_enabled() || off || !p->reuse_stage[0] || vi->uses_gmem || vi->writes_gmem ||
-        vi->ntex < 0 || vi->ntex > 8 || !st.program || vr_world_hud.active || vr_draw_field_cloud ||
-        vr_draw_rune_test || drw.up_fix.sx > 0 || drw.capture_tex || ps.out || vr_draw_to_hud_image || vr_draw_screen ||
-        hud_scope.kind || fbk.n || rtr_on())
-        return stage_set(p, layout, 0, 0, vi, NULL, NULL, 0, 0, 0, NULL, dyn, ndyn);
-    stat_vr_stage0_calls++;
-    extern uint32_t vk_view_gen;
-    const uint64_t epoch = fpool_cur()->epoch;
-    const uint64_t guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
-    const uint32_t mask = p->reuse_mask[0];
-    const uint32_t sampler_gen = vi->ntex ? vr_sampler_generation() : 0;
-    const bool blended = (st.color_state[0] & 1) != 0;
-    const VkBuffer mv_buf = p->reuse_mvec[0] ? mvec_history_info().buffer : VK_NULL_HANDLE;
-    const NvnShaderStage *ss = &st.program->stages[0];
-    const unsigned set = (unsigned)(((uintptr_t)vi >> 4) ^ ((uintptr_t)vi >> 12)) & (VR_STAGE_CACHE_SETS - 1);
-    VrStage0Ent *ways = vr_stage0_tab[set];
-    int victim = -1;
-    for (int w = 0; w < VR_STAGE_CACHE_WAYS; w++) {
-        VrStage0Ent *e = &ways[w];
-        if (e->epoch != epoch) {
-            if (victim < 0) victim = w;
-            continue;
-        }
-        if (e->vi == vi && e->layout == layout && e->sets == setc_gen && e->vgen == vk_view_gen &&
-            e->guest == guest && e->serial == uub_serial && e->gpu == gw_gen &&
-            (!vi->ntex || (e->list_gen == vr_list_gen && e->sampler_gen == sampler_gen && e->blended == blended)) &&
-            e->mask == mask && e->ntex == vi->ntex && e->mvec_buf == mv_buf) {
-            bool same = true;
-            if (e->ugen == ubuf_gen[0] && e->sbgen == sbuf_gen[0] &&
-                (!vi->ntex || (e->tgen == tex_gen[0] && e->sgen == spool_gen && e->tpool == st.tpool && e->spool == st.spool)) &&
-                (!(mask & 2) || (e->code == ss->code_addr && e->const_offset == ss->const_offset && e->const_size == ss->const_size))) {
-                // O(1) generation-equality hit: zero buffer/texture comparisons needed.
-            } else {
-                if (mask & 1) same = !memcmp(e->sbuf, st.sbuf[0], sizeof e->sbuf);
-                if (same && (mask & 2))
-                    same = e->code == ss->code_addr && e->const_offset == ss->const_offset && e->const_size == ss->const_size;
-                for (uint32_t m = mask >> 3; same && m; m &= m - 1) {
-                    const unsigned i = (unsigned)__builtin_ctz(m);
-                    same = e->ubuf[i].addr == st.ubuf[0][i].addr && e->ubuf[i].size == st.ubuf[0][i].size;
-                }
-                if (same && vi->ntex > 0) {
-                    same = e->tpool == st.tpool && e->spool == st.spool;
-                    for (int i = 0; same && i < vi->ntex; i++) {
-                        const int tslot = ((int)vi->tex[i].handle_offset - 0x20) / 8;
-                        const uint64_t h = (tslot >= 0 && tslot < 32) ? st.tex[0][tslot] : 0;
-                        same = e->tex_h[i] == h;
-                    }
-                }
-                if (same) {
-                    e->ugen = ubuf_gen[0];
-                    e->sbgen = sbuf_gen[0];
-                    if (vi->ntex > 0) { e->tgen = tex_gen[0]; e->sgen = spool_gen; }
-                }
-            }
-            if (same) {
-                stat_vr_stage0_hits++;
-                if (dyn && ndyn && e->n) {
-                    memcpy(dyn + *ndyn, e->offsets, sizeof e->offsets[0] * (size_t)e->n);
-                    *ndyn += e->n;
-                }
-                return e->descriptor;
-            }
-        }
-    }
-    if (victim < 0) {
-        victim = vr_stage0_rr[set];
-        vr_stage0_rr[set] = (uint8_t)((victim + 1) & (VR_STAGE_CACHE_WAYS - 1));
-    }
-    VrStage0Ent *e = &ways[victim];
-    uint32_t offsets[32];
-    int n = 0;
-    VkDescriptorSet ds = stage_set(p, layout, 0, 0, vi, NULL, NULL, 0, 0, 0, NULL, offsets, &n);
-    e->vi = vi;
-    e->sampler_gen = sampler_gen;
-    e->blended = blended;
-    e->layout = layout;
-    e->mvec_buf = mv_buf;
-    e->tpool = st.tpool;
-    e->spool = st.spool;
-    e->epoch = fpool_cur()->epoch;
-    e->sets = setc_gen;
-    e->vgen = vk_view_gen;
-    e->guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
-    e->serial = uub_serial;
-    e->gpu = gw_gen;
-    e->list_gen = vr_list_gen;
-    e->ugen = ubuf_gen[0];
-    e->sbgen = sbuf_gen[0];
-    e->tgen = tex_gen[0];
-    e->sgen = spool_gen;
-    e->mask = mask;
-    e->ntex = vi->ntex;
-    e->code = ss->code_addr;
-    e->const_offset = ss->const_offset;
-    e->const_size = ss->const_size;
-    if (mask & 1) memcpy(e->sbuf, st.sbuf[0], sizeof e->sbuf);
-    for (uint32_t m = mask >> 3; m; m &= m - 1) {
-        const unsigned i = (unsigned)__builtin_ctz(m);
-        e->ubuf[i] = st.ubuf[0][i];
-    }
-    for (int i = 0; i < vi->ntex; i++) {
-        const int tslot = ((int)vi->tex[i].handle_offset - 0x20) / 8;
-        e->tex_h[i] = (tslot >= 0 && tslot < 32) ? st.tex[0][tslot] : 0;
-    }
-    e->descriptor = ds;
-    e->n = n;
-    if (n) {
-        memcpy(e->offsets, offsets, sizeof offsets[0] * (size_t)n);
-        if (dyn && ndyn) {
-            memcpy(dyn + *ndyn, offsets, sizeof offsets[0] * (size_t)n);
-            *ndyn += n;
-        }
-    }
-    return ds;
-}
+#include "vr_vertex_set.inc"
 
 typedef struct {
     const ShaderInfo *si;
@@ -332,7 +190,7 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
         si->ntex < 0 || si->ntex > 64 || !pre_ii || !rscale_row0 || !tint || !st.program ||
         drw.sdw_fix.s > 1 || drw.up_fix.sx > 0 || drw.fxaa_off || vr_draw_rune_test || fbk.n)
         return stage_set_reuse(p, layout, 1, 1, si, rscale_row0, tint, 0, 0, 0, pre_ii, dyn, ndyn);
-    stat_vr_stage1_calls++;
+    if (prof) stat_vr_stage1_calls++;
     extern uint32_t vk_view_gen;
     const uint64_t epoch = fpool_cur()->epoch;
     const uint64_t guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
@@ -368,7 +226,7 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
                 }
             }
             if (same) {
-                stat_vr_stage1_hits++;
+                if (prof) stat_vr_stage1_hits++;
                 if (dyn && ndyn && e->n) {
                     memcpy(dyn + *ndyn, e->offsets, sizeof e->offsets[0] * (size_t)e->n);
                     *ndyn += e->n;
@@ -440,7 +298,7 @@ static inline bool vr_vbuf_res_lookup(int slot, uint64_t addr, uint64_t size, Vk
         e->addr == addr && e->size == size) {
         *buf = e->buf;
         *off = e->off;
-        stat_vr_vbuf_hits++;
+        if (prof) stat_vr_vbuf_hits++;
         return true;
     }
     return false;
