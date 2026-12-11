@@ -127,6 +127,20 @@ uint64_t xr_runtime_pose_clock_ns(void);
 // returned) and the display period the runtime reported with it. Kept as last seen when the frame loop stops. False
 // before the first display frame and in an OpenXR-disabled build. No XR call or lock is performed.
 bool xr_runtime_display_clock(uint64_t *frame_start_ns, uint64_t *period_ns);
+// Lock-free per-delivery pacing feedback from the XR owner thread (pc_vr_pace.c), updated on every submitted display
+// frame regardless of SAVAGEWIND_PC_VR_PERF. False before the first promoted eye pair or in an OpenXR-disabled build.
+typedef struct {
+    uint64_t delivery_seq;         // increments each time a new eye pair is promoted
+    uint64_t pending_count;        // display beats where an offered pair's GPU work was not finished yet
+    uint64_t skipped_count;        // finished pairs skipped because a newer finished pair superseded them
+    uint64_t repeated_count;       // display beats that re-submitted the previous image
+    uint64_t late_copy_count;      // eye copies that outlasted their bounded wait or found all slots busy
+    uint64_t last_offer_spare_ns;  // display_frame_start_ns - offered_ns of the latest promoted pair (0 if late)
+    uint64_t last_pose_age_ns;     // end-of-frame now - layer_published_ns of the latest promoted pair
+    uint32_t last_unfinished;      // display beats the latest promoted pair waited on its producer
+    bool last_is_panel;            // true when the latest promoted pair is a 2D menu/loading panel
+} XrPaceFeedback;
+bool xr_runtime_pace_feedback(XrPaceFeedback *out);
 // Called after stopping guest threads; drops old notifications and calibration.
 void xr_runtime_reset_game(void);
 // Joins the sole frame owner, then releases XR before Vulkan may be destroyed.

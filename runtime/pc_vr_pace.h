@@ -118,6 +118,414 @@ void pc_vr_pace_pose_wait(void);
 // at 72 Hz, 2026-11-23).
 uint64_t pc_vr_pace_game_period_ns(void);
 
+// ---- Opt-in adaptive headset pacing (vr_pace_adaptive = 1). Pure controller math here so asset-free C fixtures
+// (tools/test_pc_vr_pace.c) verify all transitions, slew continuity, circular phase wrap, anti-seesaw bounce memory,
+// and coupled pose-wait budget adaptation without OpenXR or Vulkan.
+//
+// Policy (per 24-game-frame decision window, slewed smoothly per frame):
+//  - Menu / loading guard: pause whenever >50% of the window is 2D panels or fewer than half the frames delivered.
+//  - Throughput-bound guard: hold steady when genuinely slower than pace (late on >25% of frames, or <75% deliveries
+//    with zero skips); shifting grid phase cannot fix a frame that takes longer than its display budget.
+//  - Fast retreat earlier (-1.5 ms on beat collisions: pending >= 2, skipped >= 2, or late_copies >= 1; -0.5 ms when
+//    p10 offer-to-beat spare < 2.5 ms), slewed at -0.10 ms/frame (<= 0.9% of 90 Hz / 0.72% of 72 Hz). At 1:1 cadence
+//    (display_frames == 1), phase wraps seamlessly modulo period_ns with a 1-period continuous-retreat cap so an
+//    un-paceable scene stops retreating instead of spinning. At display_frames >= 2, offset stays bounded around the
+//    alternate-refresh target [-period/2, +period/4].
+//  - Conservative advance later (+0.5 ms after 3 clean headroom windows with p10 offer spare > 5.5 ms + learned bounce
+//    margin; +1.0 ms after 2 clean windows when 1:1 offer spare >= period_ns, smoothly draining an extra beat of
+//    mailbox latency without crossing the prior beat), slewed at +0.05 ms/frame. Bouncing from advance straight into
+//    retreat doubles cooldown and adds +1.0 ms (up to +4.0 ms) to the spare threshold, fading after 60 calm windows.
+//  - Adaptive pose-wait budget (when vr_pose_wait_ms > 0, active at both 1:1 and multi-beat cadences): fast +1.0 ms
+//    backoff when the presenting thread waits on the camera thread (p90 cpu_busy > 3.5 ms or late frame after waits),
+//    gentle -0.25 ms tightening after 6 clean low-busy windows (< 2.0 ms) down to 5.5 ms.
+
+enum {
+    PC_VR_PACE_ADAPT_WINDOW = 24,
+    PC_VR_PACE_ADAPT_SETTLE_FRAMES = 8,
+    PC_VR_PACE_ADAPT_MILD_PRESSURE_STREAK = 2,
+    PC_VR_PACE_ADAPT_ADVANCE_STREAK = 3,
+    PC_VR_PACE_ADAPT_FAST_ADVANCE_STREAK = 2,
+    PC_VR_PACE_ADAPT_COOLDOWN_BASE = 6,
+    PC_VR_PACE_ADAPT_COOLDOWN_MAX = 24,
+    PC_VR_PACE_ADAPT_BOUNCE_DECAY = 60,
+    PC_VR_PACE_ADAPT_POSE_LATE_STREAK = 2,
+    PC_VR_PACE_ADAPT_POSE_TIGHTEN_STREAK = 4,
+    PC_VR_PACE_ADAPT_POSE_COOLDOWN_BASE = 6,
+    PC_VR_PACE_ADAPT_POSE_COOLDOWN_MAX = 24,
+};
+
+#define PC_VR_PACE_SLEW_RETREAT_NS        INT64_C(100000)
+#define PC_VR_PACE_SLEW_ADVANCE_NS        INT64_C(50000)
+#define PC_VR_PACE_RETREAT_STEP_NS        INT64_C(1500000)
+#define PC_VR_PACE_TIGHT_RETREAT_STEP_NS  INT64_C(500000)
+#define PC_VR_PACE_ADVANCE_STEP_NS        INT64_C(500000)
+#define PC_VR_PACE_ADVANCE_FAST_STEP_NS   INT64_C(1000000)
+#define PC_VR_PACE_SPARE_LOW_NS           UINT64_C(2500000)
+#define PC_VR_PACE_SPARE_HIGH_BASE_NS     UINT64_C(5500000)
+#define PC_VR_PACE_SPARE_WIDE_EXTRA_NS    UINT64_C(3000000)
+#define PC_VR_PACE_SPARE_BOUNCE_STEP_NS   UINT64_C(1000000)
+#define PC_VR_PACE_SPARE_EXTRA_MAX_NS     UINT64_C(4000000)
+#define PC_VR_PACE_POSE_WAIT_MIN_NS       UINT64_C(5500000)
+#define PC_VR_PACE_POSE_WAIT_MAX_NS       UINT64_C(11000000)
+#define PC_VR_PACE_POSE_BACKOFF_STEP_NS   UINT64_C(1000000)
+#define PC_VR_PACE_POSE_TIGHTEN_STEP_NS   UINT64_C(500000)
+#define PC_VR_PACE_CPU_BUSY_HIGH_NS       UINT64_C(2500000)
+#define PC_VR_PACE_CPU_BUSY_LOW_NS        UINT64_C(1500000)
+#define PC_VR_PACE_PERIOD_CHANGE_NS       UINT64_C(200000)
+
+typedef enum {
+    PC_VR_PACE_ACTION_HOLD = 0,
+    PC_VR_PACE_ACTION_RETREAT = 1,
+    PC_VR_PACE_ACTION_ADVANCE = 2,
+    PC_VR_PACE_ACTION_POSE_ONLY = 3,
+} PcVrPaceAction;
+
+typedef struct {
+    unsigned frames;
+    unsigned on_grid_frames;
+    unsigned panel_frames;
+    unsigned deliveries;
+    unsigned pending;
+    unsigned skipped;
+    unsigned late_copies;
+    unsigned pose_waits;
+    uint64_t p10_offer_spare_ns;
+    uint64_t p50_cpu_busy_ns;
+    uint64_t mean_pose_age_ns;
+    uint64_t display_period_ns;
+    unsigned display_frames;
+} PcVrPaceWindow;
+
+typedef struct {
+    PcVrPaceAction action;
+    int64_t old_offset_ns;
+    int64_t new_offset_ns;
+    uint64_t old_pose_wait_ns;
+    uint64_t new_pose_wait_ns;
+} PcVrPaceDecision;
+
+typedef struct {
+    bool initialized;
+    int64_t base_offset_ns;
+    int64_t active_offset_ns;
+    int64_t target_offset_ns;
+    uint64_t base_pose_wait_ns;
+    uint64_t active_pose_wait_ns;
+    uint64_t last_period_ns;
+    unsigned last_display_frames;
+    unsigned settle_frames;
+    unsigned pressure_windows;
+    unsigned clean_windows;
+    unsigned cooldown_windows;
+    int last_advance_age;        // windows since last advance (-1 = none)
+    unsigned bounce_level;       // 0..2: doubles cooldown on advance->retreat bounce
+    uint64_t extra_spare_ns;     // learned GPU-tail headroom added to SPARE_HIGH_BASE_NS
+    unsigned calm_windows;       // post-cooldown calm windows fading bounce_level & extra_spare_ns
+    uint64_t retreat_budget_ns;  // cumulative retreat since last clean window (capped at 1 period at 1:1)
+    unsigned pose_late_windows;
+    unsigned pose_clean_windows;
+    unsigned pose_cooldown_windows;
+    int last_pose_tighten_age;
+    unsigned pose_bounce_level;
+} PcVrPaceAdaptive;
+
+// Wraps an offset onto (-period/2, +period/2] for human-readable logging and circular 1:1 phase normalization.
+static inline int64_t pc_vr_pace_wrap_offset_ns(int64_t offset_ns, int64_t period_ns) {
+    if (period_ns <= 0) return offset_ns;
+    int64_t wrapped = offset_ns % period_ns;
+    const int64_t half = period_ns / 2;
+    if (wrapped > half) wrapped -= period_ns;
+    else if (wrapped <= -half) wrapped += period_ns;
+    return wrapped;
+}
+
+// Insertion-sorts up to PC_VR_PACE_ADAPT_WINDOW samples on stack and returns the (numerator / denominator) quantile.
+static inline uint64_t pc_vr_pace_quantile_u64(const uint64_t *samples, unsigned count,
+                                               unsigned numerator, unsigned denominator) {
+    if (!samples || !count || !denominator) return 0;
+    if (count > PC_VR_PACE_ADAPT_WINDOW) count = PC_VR_PACE_ADAPT_WINDOW;
+    uint64_t sorted[PC_VR_PACE_ADAPT_WINDOW];
+    for (unsigned i = 0; i < count; ++i) {
+        const uint64_t value = samples[i];
+        unsigned j = i;
+        while (j > 0 && sorted[j - 1] > value) {
+            sorted[j] = sorted[j - 1];
+            --j;
+        }
+        sorted[j] = value;
+    }
+    unsigned index = (unsigned)(((uint64_t)(count - 1u) * numerator) / denominator);
+    if (index >= count) index = count - 1u;
+    return sorted[index];
+}
+
+static inline void pc_vr_pace_adaptive_reset_hysteresis(PcVrPaceAdaptive *st) {
+    st->pressure_windows = 0;
+    st->clean_windows = 0;
+    st->cooldown_windows = 0;
+    st->last_advance_age = -1;
+    st->bounce_level = 0;
+    st->extra_spare_ns = 0;
+    st->calm_windows = 0;
+    st->retreat_budget_ns = 0;
+    st->pose_late_windows = 0;
+    st->pose_clean_windows = 0;
+    st->pose_cooldown_windows = 0;
+    st->last_pose_tighten_age = -1;
+    st->pose_bounce_level = 0;
+}
+
+static inline void pc_vr_pace_adaptive_init(PcVrPaceAdaptive *st, int64_t base_offset_ns, uint64_t base_pose_wait_ns) {
+    if (!st) return;
+    *st = (PcVrPaceAdaptive){
+        .initialized = true,
+        .base_offset_ns = base_offset_ns,
+        .active_offset_ns = base_offset_ns,
+        .target_offset_ns = base_offset_ns,
+        .base_pose_wait_ns = base_pose_wait_ns,
+        .active_pose_wait_ns = base_pose_wait_ns,
+        .last_advance_age = -1,
+        .last_pose_tighten_age = -1,
+    };
+}
+
+// Clamps a multi-beat target offset around the alternate-refresh target; 1:1 mode is circular (unclamped here).
+static inline int64_t pc_vr_pace_clamp_multibeat_offset(const PcVrPaceAdaptive *st, int64_t candidate_ns,
+                                                        uint64_t period_ns) {
+    const int64_t p = (int64_t)period_ns;
+    int64_t lo = -(p / 2);
+    int64_t hi = p / 4;
+    if (st->base_offset_ns < lo) lo = st->base_offset_ns;
+    if (st->base_offset_ns > hi) hi = st->base_offset_ns;
+    if (candidate_ns < lo) return lo;
+    if (candidate_ns > hi) return hi;
+    return candidate_ns;
+}
+
+// Advances active_offset_ns one frame toward target_offset_ns within slew limits; returns true while slewing or
+// settling so the outer window only measures steady-state frames.
+static inline bool pc_vr_pace_adaptive_step_slew(PcVrPaceAdaptive *st, uint64_t period_ns, unsigned display_frames) {
+    if (!st || !st->initialized) return false;
+    const int64_t delta = st->target_offset_ns - st->active_offset_ns;
+    if (delta != 0) {
+        if (delta < 0) {
+            const int64_t step = -delta > PC_VR_PACE_SLEW_RETREAT_NS ? PC_VR_PACE_SLEW_RETREAT_NS : -delta;
+            st->active_offset_ns -= step;
+        } else {
+            const int64_t step = delta > PC_VR_PACE_SLEW_ADVANCE_NS ? PC_VR_PACE_SLEW_ADVANCE_NS : delta;
+            st->active_offset_ns += step;
+        }
+        // Shift active and target together modulo period_ns at 1:1 so they stay bounded near (-period/2, +period/2]
+        // without changing target - active or introducing any grid discontinuity in pc_vr_pace_frame_start().
+        if (display_frames <= 1u && period_ns > 0) {
+            const int64_t p = (int64_t)period_ns;
+            const int64_t half = p / 2;
+            while (st->active_offset_ns > half) {
+                st->active_offset_ns -= p;
+                st->target_offset_ns -= p;
+            }
+            while (st->active_offset_ns <= -half) {
+                st->active_offset_ns += p;
+                st->target_offset_ns += p;
+            }
+        }
+        if (st->active_offset_ns == st->target_offset_ns) st->settle_frames = PC_VR_PACE_ADAPT_SETTLE_FRAMES;
+        return true;
+    }
+    if (st->settle_frames > 0) {
+        --st->settle_frames;
+        return true;
+    }
+    return false;
+}
+
+// Evaluates one completed steady-state window and updates target_offset_ns and active_pose_wait_ns.
+static inline PcVrPaceDecision pc_vr_pace_adaptive_update(PcVrPaceAdaptive *st, const PcVrPaceWindow *w) {
+    PcVrPaceDecision out = {0};
+    if (!st || !st->initialized || !w || !w->frames || !w->display_period_ns || !w->display_frames) return out;
+
+    out.old_offset_ns = st->target_offset_ns;
+    out.new_offset_ns = st->target_offset_ns;
+    out.old_pose_wait_ns = st->active_pose_wait_ns;
+    out.new_pose_wait_ns = st->active_pose_wait_ns;
+
+    // Reset hysteresis when display cadence or refresh rate changes (e.g. 30 FPS event -> 72 FPS play).
+    const uint64_t period_diff = st->last_period_ns > w->display_period_ns
+        ? st->last_period_ns - w->display_period_ns : w->display_period_ns - st->last_period_ns;
+    if ((st->last_display_frames && st->last_display_frames != w->display_frames) ||
+        (st->last_period_ns && period_diff > PC_VR_PACE_PERIOD_CHANGE_NS)) {
+        pc_vr_pace_adaptive_reset_hysteresis(st);
+        if (w->display_frames >= 2u) {
+            st->target_offset_ns = pc_vr_pace_clamp_multibeat_offset(st, st->active_offset_ns, w->display_period_ns);
+            out.new_offset_ns = st->target_offset_ns;
+        }
+    }
+    st->last_period_ns = w->display_period_ns;
+    st->last_display_frames = w->display_frames;
+
+    // Menu / loading guard: pause adaptation without burning cooldown when panels dominate or deliveries dry up.
+    if (w->panel_frames * 2u > w->frames || w->deliveries * 2u < w->frames) {
+        st->pressure_windows = 0;
+        st->clean_windows = 0;
+        st->pose_late_windows = 0;
+        st->pose_clean_windows = 0;
+        return out;
+    }
+
+    // Genuine throughput-bound guard: if the game is not keeping pace and not merely skipping beat-edge collisions,
+    // shifting grid phase cannot fix throughput (nor should an external hitch ratchet pose_wait up); hold steady.
+    const bool keeping_pace = w->on_grid_frames * 4u >= w->frames * 3u &&
+                              (w->deliveries * 4u >= w->frames * 3u || w->skipped >= 2u);
+    if (!keeping_pace) {
+        st->pressure_windows = 0;
+        st->clean_windows = 0;
+        st->calm_windows = 0;
+        st->pose_late_windows = 0;
+        st->pose_clean_windows = 0;
+        return out;
+    }
+
+    // ---- 1. Adaptive pose_wait work budget (when configured > 0).
+    // Only back off on sustained median presenting-thread blocking while pose_wait actually waited on >= half the
+    // window, so 1-window external hitches (save loads, rune opens, screenshot dumps) never ratchet pose_wait up.
+    bool pose_changed = false;
+    if (st->base_pose_wait_ns > 0) {
+        const uint64_t min_wait = st->base_pose_wait_ns < PC_VR_PACE_POSE_WAIT_MIN_NS
+            ? st->base_pose_wait_ns : PC_VR_PACE_POSE_WAIT_MIN_NS;
+        const uint64_t max_wait = st->base_pose_wait_ns > PC_VR_PACE_POSE_WAIT_MAX_NS
+            ? st->base_pose_wait_ns : PC_VR_PACE_POSE_WAIT_MAX_NS;
+        if (st->last_pose_tighten_age >= 0 && ++st->last_pose_tighten_age > PC_VR_PACE_ADAPT_POSE_TIGHTEN_STREAK + 4) {
+            st->pose_bounce_level = 0;
+            st->last_pose_tighten_age = -1;
+        }
+        const bool pose_cooling = st->pose_cooldown_windows > 0;
+        if (pose_cooling) --st->pose_cooldown_windows;
+
+        const bool camera_late = w->pose_waits * 2u >= w->frames && w->p50_cpu_busy_ns > PC_VR_PACE_CPU_BUSY_HIGH_NS;
+        if (camera_late) {
+            st->pose_clean_windows = 0;
+            if (++st->pose_late_windows >= PC_VR_PACE_ADAPT_POSE_LATE_STREAK && st->active_pose_wait_ns < max_wait) {
+                if (st->last_pose_tighten_age >= 0 && st->pose_bounce_level < 2u) ++st->pose_bounce_level;
+                const uint64_t next = st->active_pose_wait_ns + PC_VR_PACE_POSE_BACKOFF_STEP_NS;
+                st->active_pose_wait_ns = next > max_wait ? max_wait : next;
+                const unsigned cd = PC_VR_PACE_ADAPT_POSE_COOLDOWN_BASE << st->pose_bounce_level;
+                st->pose_cooldown_windows = cd > PC_VR_PACE_ADAPT_POSE_COOLDOWN_MAX
+                    ? PC_VR_PACE_ADAPT_POSE_COOLDOWN_MAX : cd;
+                st->pose_late_windows = 0;
+                st->last_pose_tighten_age = -1;
+                pose_changed = true;
+            }
+        } else {
+            st->pose_late_windows = 0;
+            if (!pose_cooling && w->on_grid_frames == w->frames &&
+                w->pending == 0 && w->skipped == 0 && w->late_copies == 0 &&
+                w->p50_cpu_busy_ns < PC_VR_PACE_CPU_BUSY_LOW_NS && st->active_pose_wait_ns > min_wait) {
+                if (++st->pose_clean_windows >= PC_VR_PACE_ADAPT_POSE_TIGHTEN_STREAK) {
+                    const uint64_t next = st->active_pose_wait_ns > min_wait + PC_VR_PACE_POSE_TIGHTEN_STEP_NS
+                        ? st->active_pose_wait_ns - PC_VR_PACE_POSE_TIGHTEN_STEP_NS : min_wait;
+                    st->active_pose_wait_ns = next;
+                    st->pose_clean_windows = 0;
+                    st->last_pose_tighten_age = 0;
+                    pose_changed = true;
+                }
+            } else {
+                st->pose_clean_windows = 0;
+            }
+        }
+        out.new_pose_wait_ns = st->active_pose_wait_ns;
+    }
+
+    // ---- 2. Adaptive grid offset phase.
+    if (st->last_advance_age >= 0 && ++st->last_advance_age > PC_VR_PACE_ADAPT_ADVANCE_STREAK + 4) {
+        st->last_advance_age = -1;
+    }
+    const bool cooling = st->cooldown_windows > 0;
+    if (cooling) --st->cooldown_windows;
+
+    const bool severe_collision = w->pending >= 4u || w->skipped >= 4u || w->late_copies >= 1u;
+    const bool mild_collision = w->pending >= 2u || w->skipped >= 2u;
+    const bool tight_spare = w->p10_offer_spare_ns < PC_VR_PACE_SPARE_LOW_NS;
+    const bool clean_window = w->pending == 0 && w->skipped == 0 && w->late_copies == 0;
+
+    if (severe_collision || mild_collision || tight_spare) {
+        st->clean_windows = 0;
+        st->calm_windows = 0;
+        ++st->pressure_windows;
+        // Immediate retreat on severe beat collisions (or bounce right after an advance); require 2 consecutive
+        // pressured windows for mild/tight-spare glitches so single menu/shot transitions don't over-retreat.
+        const bool bounce_retreat = (mild_collision || tight_spare) && st->last_advance_age >= 0;
+        if (severe_collision || bounce_retreat || st->pressure_windows >= PC_VR_PACE_ADAPT_MILD_PRESSURE_STREAK) {
+            st->pressure_windows = 0;
+            const int64_t step = (severe_collision || mild_collision)
+                ? PC_VR_PACE_RETREAT_STEP_NS : PC_VR_PACE_TIGHT_RETREAT_STEP_NS;
+            // At 1:1, stop retreating if we already swept a full display period without finding a clean phase.
+            const bool retreat_capped = w->display_frames <= 1u && st->retreat_budget_ns >= w->display_period_ns;
+            int64_t next = st->target_offset_ns - step;
+            if (w->display_frames >= 2u) next = pc_vr_pace_clamp_multibeat_offset(st, next, w->display_period_ns);
+            if (!retreat_capped && next != st->target_offset_ns) {
+                if (st->last_advance_age >= 0) {
+                    if (st->bounce_level < 2u) ++st->bounce_level;
+                    const uint64_t extra = st->extra_spare_ns + PC_VR_PACE_SPARE_BOUNCE_STEP_NS;
+                    st->extra_spare_ns = extra > PC_VR_PACE_SPARE_EXTRA_MAX_NS ? PC_VR_PACE_SPARE_EXTRA_MAX_NS : extra;
+                }
+                const unsigned cd = PC_VR_PACE_ADAPT_COOLDOWN_BASE << st->bounce_level;
+                st->cooldown_windows = cd > PC_VR_PACE_ADAPT_COOLDOWN_MAX ? PC_VR_PACE_ADAPT_COOLDOWN_MAX : cd;
+                st->last_advance_age = -1;
+                st->retreat_budget_ns += (uint64_t)(st->target_offset_ns - next);
+                st->target_offset_ns = next;
+                out.action = PC_VR_PACE_ACTION_RETREAT;
+                out.new_offset_ns = next;
+                return out;
+            }
+            if (st->cooldown_windows < PC_VR_PACE_ADAPT_COOLDOWN_BASE)
+                st->cooldown_windows = PC_VR_PACE_ADAPT_COOLDOWN_BASE;
+        }
+        if (pose_changed) out.action = PC_VR_PACE_ACTION_POSE_ONLY;
+        return out;
+    }
+    st->pressure_windows = 0;
+
+    if (clean_window) {
+        st->retreat_budget_ns = 0;
+        if (!cooling && (st->bounce_level > 0 || st->extra_spare_ns > 0)) {
+            if (++st->calm_windows >= PC_VR_PACE_ADAPT_BOUNCE_DECAY) {
+                st->calm_windows = 0;
+                if (st->bounce_level > 0) --st->bounce_level;
+                if (st->extra_spare_ns >= PC_VR_PACE_SPARE_BOUNCE_STEP_NS)
+                    st->extra_spare_ns -= PC_VR_PACE_SPARE_BOUNCE_STEP_NS;
+                else st->extra_spare_ns = 0;
+            }
+        }
+    }
+
+    // Advance later when consistently clean and offer-to-beat spare exceeds threshold (+ bounce-learned GPU tail).
+    // Use coarse +1.0 ms steps while >= 3.0 ms above the threshold so large scene transitions settle in seconds,
+    // then switch to fine +0.5 ms steps as we approach the deadband.
+    const uint64_t spare_high = PC_VR_PACE_SPARE_HIGH_BASE_NS + st->extra_spare_ns;
+    const bool wide_slack = w->p10_offer_spare_ns >= spare_high + PC_VR_PACE_SPARE_WIDE_EXTRA_NS;
+    const unsigned need_streak = wide_slack ? PC_VR_PACE_ADAPT_FAST_ADVANCE_STREAK : PC_VR_PACE_ADAPT_ADVANCE_STREAK;
+    if (!cooling && clean_window && w->p10_offer_spare_ns > spare_high) {
+        if (++st->clean_windows >= need_streak) {
+            const int64_t step = wide_slack ? PC_VR_PACE_ADVANCE_FAST_STEP_NS : PC_VR_PACE_ADVANCE_STEP_NS;
+            int64_t next = st->target_offset_ns + step;
+            if (w->display_frames >= 2u) next = pc_vr_pace_clamp_multibeat_offset(st, next, w->display_period_ns);
+            st->clean_windows = 0;
+            if (next != st->target_offset_ns) {
+                st->target_offset_ns = next;
+                st->last_advance_age = 0;
+                out.action = PC_VR_PACE_ACTION_ADVANCE;
+                out.new_offset_ns = next;
+                return out;
+            }
+        }
+    } else {
+        st->clean_windows = 0;
+    }
+
+    if (pose_changed) out.action = PC_VR_PACE_ACTION_POSE_ONLY;
+    return out;
+}
+
 #ifdef __cplusplus
 }
 #endif

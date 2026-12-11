@@ -72,7 +72,7 @@ enum {
     PC_VR_SETTING_VR, PC_VR_SETTING_RESOLUTION_SCALE, PC_VR_SETTING_GAME_UNITS_PER_METER, PC_VR_SETTING_MENU_DISTANCE,
     PC_VR_SETTING_HUD_DEPTH, PC_VR_SETTING_MODEL_DISTANCE, PC_VR_SETTING_HEADSET_PACE, PC_VR_SETTING_PACE_OFFSET_MS,
     PC_VR_SETTING_POSE_WAIT_MS, PC_VR_SETTING_DESKTOP_PICTURE, PC_VR_SETTING_ANTIALIASING, PC_VR_SETTING_DLSS_RATIO,
-    PC_VR_SETTING_VRS, PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_DRS, PC_VR_SETTING_COUNT
+    PC_VR_SETTING_VRS, PC_VR_SETTING_SOUND_HRTF, PC_VR_SETTING_DRS, PC_VR_SETTING_PACE_ADAPTIVE, PC_VR_SETTING_COUNT
 };
 // (runtime/pc_vr_settings.inc) The keys ("vr", "vr_resolution_scale", ...) and enum words ("off", "dlaa", "dlss" /
 // "off", "low", "medium", "high")
@@ -111,6 +111,8 @@ typedef struct {
                                   // 0: the game's panning only
         bool drs;                 // vr_drs, off by default (opt-in): GPU-time-driven anti-seesaw dynamic resolution
                                   // scaling over SGSR 2 (runtime/nvn/vulkan/vr_drs.h)
+        bool pace_adaptive;       // vr_pace_adaptive, off by default (opt-in): adapts vr_pace_offset_ms and
+                                  // vr_pose_wait_ms from live XR delivery feedback (runtime/pc_vr_pace.h)
     } settings;
     // Not settings of their own: the head pose reaches the game every display frame with the pace (or, without it, by
     // SAVAGEWIND_PC_VR_DISPLAY_RATE_TRACKING=1), and pace 2 with it targets alternate refreshes (D128).

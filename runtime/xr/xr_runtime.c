@@ -250,9 +250,56 @@ uint64_t xr_runtime_pose_clock_ns(void) { return SDL_GetTicksNS(); }
 // The display clock (xr_runtime_display_clock): written by the frame owner after each xrWaitFrame, read by the game's
 // presenting thread. Store frame_start_ns before releasing a positive period_ns so readers never observe a zero start.
 static _Atomic uint64_t display_frame_start_ns, display_period_ns;
+// Lock-free seqlock snapshot of XR delivery feedback (xr_runtime_pace_feedback), written solely by the frame owner.
+static _Atomic uint64_t pace_feedback_seq;
+static struct {
+    _Atomic uint64_t delivery_seq, pending_count, skipped_count, repeated_count, late_copy_count;
+    _Atomic uint64_t last_offer_spare_ns, last_pose_age_ns;
+    _Atomic uint32_t last_unfinished;
+    _Atomic bool last_is_panel;
+} pace_feedback;
 // Discovered per-view recommendation and maximum: kept outside xr so shutdown memset never races with lock-free readers.
 static _Atomic uint32_t recommended_eye_width, recommended_eye_height;
 static _Atomic uint32_t max_eye_width, max_eye_height;
+
+static void pace_feedback_publish(bool new_image, uint64_t pending_count, uint64_t skipped_count,
+                                  uint64_t late_copy_count, uint64_t offer_spare_ns, uint64_t pose_age_ns,
+                                  uint32_t unfinished, bool is_panel) {
+    const uint64_t seq = atomic_load_explicit(&pace_feedback_seq, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback_seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    if (new_image) {
+        atomic_store_explicit(&pace_feedback.delivery_seq,
+            atomic_load_explicit(&pace_feedback.delivery_seq, memory_order_relaxed) + 1u, memory_order_relaxed);
+        atomic_store_explicit(&pace_feedback.last_offer_spare_ns, offer_spare_ns, memory_order_relaxed);
+        atomic_store_explicit(&pace_feedback.last_pose_age_ns, pose_age_ns, memory_order_relaxed);
+        atomic_store_explicit(&pace_feedback.last_unfinished, unfinished, memory_order_relaxed);
+        atomic_store_explicit(&pace_feedback.last_is_panel, is_panel, memory_order_relaxed);
+    } else {
+        atomic_store_explicit(&pace_feedback.repeated_count,
+            atomic_load_explicit(&pace_feedback.repeated_count, memory_order_relaxed) + 1u, memory_order_relaxed);
+    }
+    atomic_store_explicit(&pace_feedback.pending_count, pending_count, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.skipped_count, skipped_count, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.late_copy_count, late_copy_count, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback_seq, seq + 2u, memory_order_release);
+}
+
+static void pace_feedback_clear(void) {
+    const uint64_t seq = atomic_load_explicit(&pace_feedback_seq, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback_seq, seq + 1u, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&pace_feedback.delivery_seq, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.pending_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.skipped_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.repeated_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.late_copy_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.last_offer_spare_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.last_pose_age_ns, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.last_unfinished, 0, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback.last_is_panel, false, memory_order_relaxed);
+    atomic_store_explicit(&pace_feedback_seq, seq + 2u, memory_order_release);
+}
 
 bool xr_runtime_display_clock(uint64_t *frame_start_ns, uint64_t *period_ns) {
     const uint64_t period = atomic_load_explicit(&display_period_ns, memory_order_acquire);
@@ -264,6 +311,33 @@ bool xr_runtime_display_clock(uint64_t *frame_start_ns, uint64_t *period_ns) {
     *frame_start_ns = atomic_load_explicit(&display_frame_start_ns, memory_order_relaxed);
     *period_ns = period;
     return true;
+}
+
+bool xr_runtime_pace_feedback(XrPaceFeedback *out) {
+    if (!out) return false;
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        const uint64_t before = atomic_load_explicit(&pace_feedback_seq, memory_order_acquire);
+        if (before & 1u) continue;
+        const XrPaceFeedback snap = {
+            .delivery_seq = atomic_load_explicit(&pace_feedback.delivery_seq, memory_order_relaxed),
+            .pending_count = atomic_load_explicit(&pace_feedback.pending_count, memory_order_relaxed),
+            .skipped_count = atomic_load_explicit(&pace_feedback.skipped_count, memory_order_relaxed),
+            .repeated_count = atomic_load_explicit(&pace_feedback.repeated_count, memory_order_relaxed),
+            .late_copy_count = atomic_load_explicit(&pace_feedback.late_copy_count, memory_order_relaxed),
+            .last_offer_spare_ns = atomic_load_explicit(&pace_feedback.last_offer_spare_ns, memory_order_relaxed),
+            .last_pose_age_ns = atomic_load_explicit(&pace_feedback.last_pose_age_ns, memory_order_relaxed),
+            .last_unfinished = atomic_load_explicit(&pace_feedback.last_unfinished, memory_order_relaxed),
+            .last_is_panel = atomic_load_explicit(&pace_feedback.last_is_panel, memory_order_relaxed),
+        };
+        atomic_thread_fence(memory_order_acquire);
+        const uint64_t after = atomic_load_explicit(&pace_feedback_seq, memory_order_relaxed);
+        if (before == after) {
+            *out = snap;
+            return snap.delivery_seq > 0;
+        }
+    }
+    memset(out, 0, sizeof *out);
+    return false;
 }
 
 const char *xr_runtime_current_call(void) {
@@ -944,7 +1018,14 @@ static void run_frame(const XrFrameState *waited, uint64_t game_present_id) {
     }
     ++xr.outcomes[outcome];
     if (image_submitted && xr.state == XR_SESSION_STATE_VISIBLE) ++xr.visible_images;
-    if (image_submitted) ++eye_gpu.submitted;
+    if (image_submitted) {
+        ++eye_gpu.submitted;
+        const bool new_image = eye_gpu.copied != copied_before;
+        const uint64_t now = new_image ? xr_runtime_pose_clock_ns() : 0;
+        const uint64_t pose_age_ns = new_image && now >= eye_gpu.layer_published_ns ? now - eye_gpu.layer_published_ns : 0;
+        pace_feedback_publish(new_image, eye_gpu.pending_beats, eye_gpu.skipped, eye_gpu.late_copies,
+                              eye_copied_pair.spare_ns, pose_age_ns, eye_copied_pair.unfinished, eye_gpu.layer_panel);
+    }
     if (xr_perf.enabled) {
         ++xr_perf.frames;
         if (game_present_id) {
@@ -1369,6 +1450,7 @@ bool xr_runtime_shutdown_checked(void) {
         pthread_mutex_unlock(&shutdown_lock);
         return false;
     }
+    pace_feedback_clear();
 #define DESTROY_XR(handle, phase, call) do { \
     lifecycle_marker(phase, "begin", 0); \
     const XrResult destroyed = XR_CALL(phase, call); \
@@ -1456,6 +1538,10 @@ void xr_runtime_reset_game(void) {}
 uint64_t xr_runtime_pose_clock_ns(void) { return 0; }
 bool xr_runtime_display_clock(uint64_t *frame_start_ns, uint64_t *period_ns) {
     *frame_start_ns = *period_ns = 0;
+    return false;
+}
+bool xr_runtime_pace_feedback(XrPaceFeedback *out) {
+    if (out) memset(out, 0, sizeof *out);
     return false;
 }
 void xr_runtime_shutdown(void) {}

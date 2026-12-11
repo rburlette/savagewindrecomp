@@ -1182,6 +1182,47 @@ static void test_async_two_slot_copy(void) {
     eye_force_sync_copy = true;
 }
 
+static void test_pace_feedback(void) {
+    XrPaceFeedback fb = {0};
+    CHECK(!xr_runtime_pace_feedback(&fb));
+
+    XrOwnedEyePair pair = image_prepare();
+    gpu_mock.allow_async_release = !eye_force_sync_copy;
+    target_clock_ns = 1000000000ull;
+    pair.render_pose.published_monotonic_ns = target_clock_ns - 15000000ull;
+    CHECK(xr_runtime_offer_eye_pair(&pair));
+    target_clock_ns += 4000000ull;  // offered 4 ms before display beat
+    mock.expected_layers = 1;
+    ++mock.predicted;
+    tracking_frame(2);
+    CHECK(xr_runtime_pace_feedback(&fb));
+    CHECK(fb.delivery_seq == 1 && fb.pending_count == 0 && fb.repeated_count == 0 && fb.skipped_count == 0);
+    CHECK(fb.last_offer_spare_ns == 4000000ull && fb.last_unfinished == 0 && !fb.last_is_panel);
+    CHECK(fb.last_pose_age_ns == 19000000ull);
+
+    // Next pair offered with unfinished GPU on beat 1 -> pending_count & repeated_count increment; finishes beat 2.
+    gpu_mock.producer_result = VK_TIMEOUT;
+    pair.game_present_id = 3;
+    CHECK(xr_runtime_offer_eye_pair(&pair));
+    target_clock_ns += 3000000ull;
+    ++mock.predicted;
+    tracking_frame(3);
+    CHECK(xr_runtime_pace_feedback(&fb));
+    CHECK(fb.delivery_seq == 1 && fb.pending_count == 1 && fb.repeated_count == 1);
+
+    gpu_mock.producer_result = VK_SUCCESS;
+    target_clock_ns += 13888889ull;
+    ++mock.predicted;
+    tracking_frame(0);
+    CHECK(xr_runtime_pace_feedback(&fb));
+    CHECK(fb.delivery_seq == 2 && fb.pending_count == 1 && fb.last_unfinished == 1);
+    CHECK(fb.last_offer_spare_ns == 16888889ull);
+
+    target_clock_ns = 0;
+    image_close();
+    CHECK(!xr_runtime_pace_feedback(&fb));
+}
+
 int main(void) {
     // Exercise the default async 2-slot copy path across the full layer/queue/transition contract.
     eye_force_sync_copy = false;
@@ -1193,6 +1234,7 @@ int main(void) {
     test_image_queue();
     test_offer_refusals();
     test_async_two_slot_copy();
+    test_pace_feedback();
 
     // Also verify the synchronous fallback contract (Oculus 1.208.0 / SAVAGEWIND_PC_VR_SYNC_COPY=1).
     eye_force_sync_copy = true;

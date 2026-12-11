@@ -68,7 +68,7 @@ static struct {
     uint64_t layer_epoch, layer_local;
     uint64_t layer_published_ns;  // when its pose was located: only the perf report's age, never a limit
     bool layer_valid, layer_panel, layer_hud;
-    uint64_t submitted, copied, skipped;
+    uint64_t submitted, copied, skipped, pending_beats;
     FrameOutcome zero_outcome;
     // The copy in flight (copy_pending): what its completion needs once the pair itself has gone back to its producer.
     // The swapchain images 0 to images - 1 are acquired and waited for it, and released when it completes. It stays in
@@ -236,6 +236,7 @@ static bool eye_wait_producer(uint64_t timeout, bool at_target) {
         const uint64_t waited_ns = xr_runtime_pose_clock_ns() - eye_gpu.current_taken_ns;
         if (waited_ns < EYE_COPY_STALL_NS) {
             ++eye_gpu.current_unfinished;
+            ++eye_gpu.pending_beats;
             if (xr_perf.enabled) ++xr_perf.pending;
             if (timeout && (eye_gpu.late_producers++ < 8 || !(eye_gpu.late_producers % 64)))
                 XRLOG("eye producer not finished %llu ms after its pair was taken; the pair waits (late producers: %llu)\n",
@@ -636,14 +637,13 @@ static void eye_copy_pair(bool may_render) {
     if (!eye_wait_producer(0, at_target)) return;
     if (target_world && xr_refresh_target_hold_ready(&eye_gpu.target, pair->game_present_id))
         return;  // Retain the source pair before acquiring any swapchain image.
-    if (xr_perf.enabled) {
-        // The pair's spare time: how long before this display frame started it was offered (0 when offered after;
-        // over a display period when its producer had not finished at an earlier display frame).
-        const uint64_t frame_start_ns = atomic_load(&display_frame_start_ns);
-        const uint64_t spare_ns = frame_start_ns > eye_gpu.current_offered_ns ? frame_start_ns - eye_gpu.current_offered_ns : 0;
-        eye_copied_pair.spare_ns = spare_ns;  // (the late-frame trace: of the pair about to be copied)
-        eye_copied_pair.unfinished = eye_gpu.current_unfinished;
-    }
+    // The pair's spare time: how long before this display frame started it was offered (0 when offered after;
+    // over a display period when its producer had not finished at an earlier display frame). Used by both the
+    // late-frame trace and adaptive headset pacing (pc_vr_pace.c).
+    const uint64_t frame_start_ns = atomic_load(&display_frame_start_ns);
+    const uint64_t spare_ns = frame_start_ns > eye_gpu.current_offered_ns ? frame_start_ns - eye_gpu.current_offered_ns : 0;
+    eye_copied_pair.spare_ns = spare_ns;
+    eye_copied_pair.unfinished = eye_gpu.current_unfinished;
     XrCompositionLayerProjectionView views[2];
     XrCompositionLayerQuad quad = {.type = XR_TYPE_COMPOSITION_LAYER_QUAD};
     bool panel = false, hud = false;
