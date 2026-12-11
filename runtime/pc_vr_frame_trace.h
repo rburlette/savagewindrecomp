@@ -1,5 +1,5 @@
 // PC VR experiment (headset pace): where a late game frame's time went. The XR owner knows which images came late: one
-// that follows an image shown for three display frames or more missed its own display frame. This keeps each game
+// that follows an image held beyond its pace. Late two-beat holds are sampled at 1:1. This keeps each game
 // frame's stage times, by its present, and writes the late frame's and the three before it when the XR owner names
 // one. With the timing windows only (SAVAGEWIND_PC_VR_PERF).
 //

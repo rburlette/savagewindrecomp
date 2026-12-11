@@ -4,15 +4,22 @@
 // Components:
 //  1. Consecutive-identical-state indexed draw fast path (BOTW sub-cell grass, flower, shadow, and model splits).
 //  2. Frame-scoped 64-entry Stage 0 (vertex) and Stage 1 (fragment) descriptor-set caches with an O(1) generation-equality
-//     fast path and cross-draw / cross-eye material reuse (zero atomics).
+//     fast path and cross-draw / cross-eye material reuse.
 //  3. Same-pass fragment texture_info() memo avoiding redundant texture/sampler resolution across identical draws.
 //  4. Per-slot vertex stream guest_fetch() memo avoiding repeated vdyn/gw/hc_ok page loops on unchanged vertex buffers.
 
 // Stats counters declared near fast_draw in exec.c so vk_prof_stats() can report them.
 
 // ------------------------------------------------------------------------------------ 1. Consecutive-draw fast path
+// Re-registering a sampler changes resolved descriptors without rebinding the pool.
+static inline uint32_t vr_sampler_generation(void) {
+    return st.spool ? __atomic_load_n(&st.spool->sampler_gen, __ATOMIC_ACQUIRE) : 0;
+}
+
+static uint32_t vr_fast_sampler_gen;
 static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
-    if (!indexed || !fast_draw.valid || (uint32_t)r->x[0] != fast_draw.mode || (uint32_t)r->x[1] != fast_draw.itype ||
+    if (!indexed || !fast_draw.valid || vr_fast_sampler_gen != vr_sampler_generation() ||
+        (uint32_t)r->x[0] != fast_draw.mode || (uint32_t)r->x[1] != fast_draw.itype ||
         r->x[2] <= 6 || vr_draw_screen || vr_draw_marker || vr_draw_role || vr_draw_rune_test ||
         vr_draw_layer_draw != fast_draw.layer_draw || vr_draw_eye_tag != fast_draw.eye_tag ||
         vr_active_eye_tag != fast_draw.active_eye_tag || !ps.open || st.rt_dirty ||
@@ -90,6 +97,7 @@ static inline void vr_fast_draw_arm(CmdRec *r, Prog *pr, bool indexed, bool nati
         fast_draw.valid = false;
         return;
     }
+    vr_fast_sampler_gen = vr_sampler_generation();
     fast_draw.valid = true;
     fast_draw.mode = mode;
     fast_draw.itype = it;
@@ -105,7 +113,7 @@ static struct {
     const ShaderInfo *fi;
     const void *tpool, *spool;
     uint64_t tgen, sgen, pass_serial, list_gen;
-    uint32_t vgen;
+    uint32_t vgen, sampler_gen;
     bool has_eye, blended, valid;
     struct { uint32_t gw, gh; float s; } sdw_fix;
 } vr_ftex_memo;
@@ -117,7 +125,8 @@ static inline bool vr_ftex_memo_try(const ShaderInfo *fi) {
     extern uint32_t vk_view_gen;
     if (vr_ftex_memo.fi == fi && vr_ftex_memo.pass_serial == ps.serial && vr_ftex_memo.list_gen == vr_list_gen &&
         vr_ftex_memo.tgen == tex_gen[1] && vr_ftex_memo.sgen == spool_gen && vr_ftex_memo.tpool == st.tpool &&
-        vr_ftex_memo.spool == st.spool && vr_ftex_memo.vgen == vk_view_gen &&
+        vr_ftex_memo.spool == st.spool && vr_ftex_memo.sampler_gen == vr_sampler_generation() &&
+        vr_ftex_memo.vgen == vk_view_gen &&
         vr_ftex_memo.has_eye == (vr_draw_eye_tag != 0) &&
         vr_ftex_memo.blended == ((st.color_state[0] & 1) != 0)) {
         drw.sdw_fix.gw = vr_ftex_memo.sdw_fix.gw;
@@ -139,6 +148,7 @@ static inline void vr_ftex_memo_store(const ShaderInfo *fi) {
     vr_ftex_memo.fi = fi;
     vr_ftex_memo.tpool = st.tpool;
     vr_ftex_memo.spool = st.spool;
+    vr_ftex_memo.sampler_gen = vr_sampler_generation();
     vr_ftex_memo.tgen = tex_gen[1];
     vr_ftex_memo.sgen = spool_gen;
     vr_ftex_memo.pass_serial = ps.serial;
@@ -160,6 +170,8 @@ typedef struct {
     const ShaderInfo *vi;
     VkDescriptorSetLayout layout;
     VkBuffer mvec_buf;
+    uint32_t sampler_gen;
+    bool blended;
     const void *tpool, *spool;
     uint64_t epoch, sets, guest, serial, gpu, list_gen;
     uint64_t ugen, sbgen, tgen, sgen;
@@ -188,6 +200,8 @@ static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layou
     const uint64_t epoch = fpool_cur()->epoch;
     const uint64_t guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
     const uint32_t mask = p->reuse_mask[0];
+    const uint32_t sampler_gen = vi->ntex ? vr_sampler_generation() : 0;
+    const bool blended = (st.color_state[0] & 1) != 0;
     const VkBuffer mv_buf = p->reuse_mvec[0] ? mvec_history_info().buffer : VK_NULL_HANDLE;
     const NvnShaderStage *ss = &st.program->stages[0];
     const unsigned set = (unsigned)(((uintptr_t)vi >> 4) ^ ((uintptr_t)vi >> 12)) & (VR_STAGE_CACHE_SETS - 1);
@@ -200,7 +214,8 @@ static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layou
             continue;
         }
         if (e->vi == vi && e->layout == layout && e->sets == setc_gen && e->vgen == vk_view_gen &&
-            e->guest == guest && e->serial == uub_serial && e->gpu == gw_gen && (!vi->ntex || e->list_gen == vr_list_gen) &&
+            e->guest == guest && e->serial == uub_serial && e->gpu == gw_gen &&
+            (!vi->ntex || (e->list_gen == vr_list_gen && e->sampler_gen == sampler_gen && e->blended == blended)) &&
             e->mask == mask && e->ntex == vi->ntex && e->mvec_buf == mv_buf) {
             bool same = true;
             if (e->ugen == ubuf_gen[0] && e->sbgen == sbuf_gen[0] &&
@@ -248,6 +263,8 @@ static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layou
     int n = 0;
     VkDescriptorSet ds = stage_set(p, layout, 0, 0, vi, NULL, NULL, 0, 0, 0, NULL, offsets, &n);
     e->vi = vi;
+    e->sampler_gen = sampler_gen;
+    e->blended = blended;
     e->layout = layout;
     e->mvec_buf = mv_buf;
     e->tpool = st.tpool;
@@ -292,13 +309,11 @@ static inline VkDescriptorSet vr_stage0_set(Prog *p, VkDescriptorSetLayout layou
 typedef struct {
     const ShaderInfo *si;
     VkDescriptorSetLayout layout;
-    const void *tpool, *spool;
-    uint64_t epoch, sets, guest, serial, gpu, pass_serial, list_gen;
-    uint64_t ugen, sbgen, tgen, sgen;
+    uint64_t epoch, sets, guest, serial, gpu;
+    uint64_t ugen, sbgen;
     uint64_t code;
     uint32_t vgen, const_offset, const_size, mask;
     int ntex, n;
-    bool has_eye;
     Range ubuf[18], sbuf[16];
     float row[4], tint[8], scales[64][2];
     VkDescriptorImageInfo images[64];
@@ -323,7 +338,6 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
     const uint64_t guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
     const uint32_t mask = p->reuse_mask[1];
     const NvnShaderStage *ss = &st.program->stages[1];
-    const bool has_eye = vr_draw_eye_tag != 0;
     const unsigned set = (unsigned)(((uintptr_t)si >> 4) ^ ((uintptr_t)si >> 12)) & (VR_STAGE_CACHE_SETS - 1);
     VrStage1Ent *ways = vr_stage1_tab[set];
     int victim = -1;
@@ -336,34 +350,21 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
         if (e->si == si && e->layout == layout && e->sets == setc_gen && e->vgen == vk_view_gen &&
             e->guest == guest && e->serial == uub_serial && e->gpu == gw_gen && e->mask == mask && e->ntex == si->ntex &&
             !memcmp(e->row, rscale_row0, sizeof e->row) && !memcmp(e->tint, tint, sizeof e->tint)) {
-            bool same = true;
-            if (e->pass_serial == ps.serial && e->list_gen == vr_list_gen && e->has_eye == has_eye &&
-                e->ugen == ubuf_gen[1] && e->sbgen == sbuf_gen[1] && e->tgen == tex_gen[1] && e->sgen == spool_gen &&
-                e->tpool == st.tpool && e->spool == st.spool &&
-                (!(mask & 2) || (e->code == ss->code_addr && e->const_offset == ss->const_offset && e->const_size == ss->const_size))) {
-                // O(1) same-pass generation-equality hit: zero image/scale/UBO memcmp needed.
-            } else {
+            // Blend state and sampler registration can change the resolved image even with identical handles.
+            if (si->ntex && (memcmp(e->images, pre_ii, sizeof *pre_ii * (size_t)si->ntex) ||
+                             memcmp(e->scales, drw.tex_sc[1], sizeof e->scales[0] * (size_t)si->ntex)))
+                continue;
+            bool same = !(mask & 2) || (e->code == ss->code_addr && e->const_offset == ss->const_offset &&
+                                        e->const_size == ss->const_size);
+            if (same && (e->ugen != ubuf_gen[1] || e->sbgen != sbuf_gen[1])) {
                 if (mask & 1) same = !memcmp(e->sbuf, st.sbuf[1], sizeof e->sbuf);
-                if (same && (mask & 2))
-                    same = e->code == ss->code_addr && e->const_offset == ss->const_offset && e->const_size == ss->const_size;
                 for (uint32_t m = mask >> 3; same && m; m &= m - 1) {
                     const unsigned i = (unsigned)__builtin_ctz(m);
                     same = e->ubuf[i].addr == st.ubuf[1][i].addr && e->ubuf[i].size == st.ubuf[1][i].size;
                 }
-                if (same && si->ntex > 0) {
-                    same = !memcmp(e->images, pre_ii, sizeof *pre_ii * (size_t)si->ntex) &&
-                           !memcmp(e->scales, drw.tex_sc[1], sizeof e->scales[0] * (size_t)si->ntex);
-                }
                 if (same) {
-                    e->pass_serial = ps.serial;
-                    e->list_gen = vr_list_gen;
-                    e->has_eye = has_eye;
                     e->ugen = ubuf_gen[1];
                     e->sbgen = sbuf_gen[1];
-                    e->tgen = tex_gen[1];
-                    e->sgen = spool_gen;
-                    e->tpool = st.tpool;
-                    e->spool = st.spool;
                 }
             }
             if (same) {
@@ -386,21 +387,14 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
     VkDescriptorSet ds = stage_set(p, layout, 1, 1, si, rscale_row0, tint, 0, 0, 0, pre_ii, offsets, &n);
     e->si = si;
     e->layout = layout;
-    e->tpool = st.tpool;
-    e->spool = st.spool;
     e->epoch = fpool_cur()->epoch;
     e->sets = setc_gen;
     e->vgen = vk_view_gen;
     e->guest = __atomic_load_n(&gcopy_gen, __ATOMIC_RELAXED);
     e->serial = uub_serial;
     e->gpu = gw_gen;
-    e->pass_serial = ps.serial;
-    e->list_gen = vr_list_gen;
-    e->has_eye = has_eye;
     e->ugen = ubuf_gen[1];
     e->sbgen = sbuf_gen[1];
-    e->tgen = tex_gen[1];
-    e->sgen = spool_gen;
     e->mask = mask;
     e->ntex = si->ntex;
     e->code = ss->code_addr;

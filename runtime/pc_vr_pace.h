@@ -1,5 +1,5 @@
-// PC VR: the game's frames paced by the headset. Since 2026-11-15, the play setting since D130 (vr_headset_pace = 2
-// in savagewind.ini); with 0 the frame limiter (runtime/nvn/objects.c present_pace) is as upstream has it.
+// PC VR: headset-paced game frames. The 72 Hz play profile targets one display beat per frame.
+// With pace off the upstream frame limiter applies.
 //
 // Why. The frame limiter keeps a grid of its own, a frame every 1 / frame rate from wherever the first one fell, and
 // waits at the present, before the frame's image is offered to the headset. With the headset at 90 Hz and the game at
@@ -110,8 +110,7 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced);
 bool pc_vr_pace_pose_wait_on(void);
 void pc_vr_pace_pose_wait(void);
 
-// One paced game frame's length in nanoseconds (two display frames at the play settings: 22.2 ms at 90 Hz, 27.8 ms at
-// 72 Hz); 0 without the pace or before its first frame. For the game's clock (hle/framepace.c rt_vfr_update), on the
+// One paced game frame's length in nanoseconds (13.89 ms at the 72 Hz play settings); 0 without the pace or before its first frame. For the game's clock (hle/framepace.c rt_vfr_update), on the
 // thread that runs the game's update: a frame that keeps the pace is this long, not the frame limiter's period. With
 // the limiter's 60 frames a second in its place the game's time ran at about 94% of real time at 45 frames a second
 // and about 73% at 36, since the clock makes up only what it owes below a quarter second (the user saw slow motion
@@ -126,18 +125,18 @@ uint64_t pc_vr_pace_game_period_ns(void);
 //  - Menu / loading guard: pause whenever >50% of the window is 2D panels or fewer than half the frames delivered.
 //  - Throughput-bound guard: hold steady when genuinely slower than pace (late on >25% of frames, or <75% deliveries
 //    with zero skips); shifting grid phase cannot fix a frame that takes longer than its display budget.
-//  - Fast retreat earlier (-1.5 ms on beat collisions: pending >= 2, skipped >= 2, or late_copies >= 1; -0.5 ms when
+//  - Fast retreat earlier (-1.5 ms on beat collisions: pending/skips >= 4 or late copies, or sustained >= 2; -0.5 ms when
 //    p10 offer-to-beat spare < 2.5 ms), slewed at -0.10 ms/frame (<= 0.9% of 90 Hz / 0.72% of 72 Hz). At 1:1 cadence
 //    (display_frames == 1), phase wraps seamlessly modulo period_ns with a 1-period continuous-retreat cap so an
 //    un-paceable scene stops retreating instead of spinning. At display_frames >= 2, offset stays bounded around the
 //    alternate-refresh target [-period/2, +period/4].
 //  - Conservative advance later (+0.5 ms after 3 clean headroom windows with p10 offer spare > 5.5 ms + learned bounce
-//    margin; +1.0 ms after 2 clean windows when 1:1 offer spare >= period_ns, smoothly draining an extra beat of
+//    margin; +1.0 ms after 2 clean windows when spare exceeds the threshold by >= 3 ms, smoothly draining an extra beat of
 //    mailbox latency without crossing the prior beat), slewed at +0.05 ms/frame. Bouncing from advance straight into
 //    retreat doubles cooldown and adds +1.0 ms (up to +4.0 ms) to the spare threshold, fading after 60 calm windows.
 //  - Adaptive pose-wait budget (when vr_pose_wait_ms > 0, active at both 1:1 and multi-beat cadences): fast +1.0 ms
-//    backoff when the presenting thread waits on the camera thread (p90 cpu_busy > 3.5 ms or late frame after waits),
-//    gentle -0.25 ms tightening after 6 clean low-busy windows (< 2.0 ms) down to 5.5 ms.
+//    backoff when the presenting thread waits on the camera thread (median CPU busy > 2.5 ms for two windows with waits),
+//    gentle -0.5 ms tightening after 4 clean low-busy windows (< 1.5 ms) down to 5.5 ms.
 
 enum {
     PC_VR_PACE_ADAPT_WINDOW = 24,
@@ -185,6 +184,9 @@ typedef struct {
     unsigned on_grid_frames;
     unsigned panel_frames;
     unsigned deliveries;
+    unsigned repeats;
+    unsigned mailbox_rejections;
+    bool spare_unavailable;
     unsigned pending;
     unsigned skipped;
     unsigned late_copies;
@@ -385,6 +387,11 @@ static inline PcVrPaceDecision pc_vr_pace_adaptive_update(PcVrPaceAdaptive *st, 
         return out;
     }
 
+    // A refused pair never reaches the pending/skipped counters. Allow one delivery straddling
+    // a sample boundary, and only the repeats inherent in the selected cadence.
+    const bool clean_window = !w->pending && !w->skipped && !w->late_copies && !w->mailbox_rejections &&
+        !w->spare_unavailable && w->deliveries + 1 >= w->frames && w->repeats <= (w->display_frames - 1) * w->frames;
+
     // ---- 1. Adaptive pose_wait work budget (when configured > 0).
     // Only back off on sustained median presenting-thread blocking while pose_wait actually waited on >= half the
     // window, so 1-window external hitches (save loads, rune opens, screenshot dumps) never ratchet pose_wait up.
@@ -418,7 +425,7 @@ static inline PcVrPaceDecision pc_vr_pace_adaptive_update(PcVrPaceAdaptive *st, 
         } else {
             st->pose_late_windows = 0;
             if (!pose_cooling && w->on_grid_frames == w->frames &&
-                w->pending == 0 && w->skipped == 0 && w->late_copies == 0 &&
+                clean_window &&
                 w->p50_cpu_busy_ns < PC_VR_PACE_CPU_BUSY_LOW_NS && st->active_pose_wait_ns > min_wait) {
                 if (++st->pose_clean_windows >= PC_VR_PACE_ADAPT_POSE_TIGHTEN_STREAK) {
                     const uint64_t next = st->active_pose_wait_ns > min_wait + PC_VR_PACE_POSE_TIGHTEN_STEP_NS
@@ -444,8 +451,7 @@ static inline PcVrPaceDecision pc_vr_pace_adaptive_update(PcVrPaceAdaptive *st, 
 
     const bool severe_collision = w->pending >= 4u || w->skipped >= 4u || w->late_copies >= 1u;
     const bool mild_collision = w->pending >= 2u || w->skipped >= 2u;
-    const bool tight_spare = w->p10_offer_spare_ns < PC_VR_PACE_SPARE_LOW_NS;
-    const bool clean_window = w->pending == 0 && w->skipped == 0 && w->late_copies == 0;
+    const bool tight_spare = !w->spare_unavailable && w->p10_offer_spare_ns < PC_VR_PACE_SPARE_LOW_NS;
 
     if (severe_collision || mild_collision || tight_spare) {
         st->clean_windows = 0;

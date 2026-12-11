@@ -252,8 +252,9 @@ uint64_t xr_runtime_pose_clock_ns(void) { return SDL_GetTicksNS(); }
 static _Atomic uint64_t display_frame_start_ns, display_period_ns;
 // Lock-free seqlock snapshot of XR delivery feedback (xr_runtime_pace_feedback), written solely by the frame owner.
 static _Atomic uint64_t pace_feedback_seq;
+static _Atomic uint64_t mailbox_rejections;  // producer writes independently of the owner snapshot
 static struct {
-    _Atomic uint64_t delivery_seq, pending_count, skipped_count, repeated_count, late_copy_count;
+    _Atomic uint64_t generation, delivery_seq, pending_count, skipped_count, repeated_count, late_copy_count;
     _Atomic uint64_t last_offer_spare_ns, last_pose_age_ns;
     _Atomic uint32_t last_unfinished;
     _Atomic bool last_is_panel;
@@ -279,6 +280,7 @@ static void pace_feedback_publish(bool new_image, uint64_t pending_count, uint64
         atomic_store_explicit(&pace_feedback.repeated_count,
             atomic_load_explicit(&pace_feedback.repeated_count, memory_order_relaxed) + 1u, memory_order_relaxed);
     }
+    atomic_store_explicit(&pace_feedback.generation, atomic_load(&reference_generation), memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.pending_count, pending_count, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.skipped_count, skipped_count, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.late_copy_count, late_copy_count, memory_order_relaxed);
@@ -289,6 +291,7 @@ static void pace_feedback_clear(void) {
     const uint64_t seq = atomic_load_explicit(&pace_feedback_seq, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback_seq, seq + 1u, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&mailbox_rejections, 0, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.delivery_seq, 0, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.pending_count, 0, memory_order_relaxed);
     atomic_store_explicit(&pace_feedback.skipped_count, 0, memory_order_relaxed);
@@ -319,6 +322,8 @@ bool xr_runtime_pace_feedback(XrPaceFeedback *out) {
         const uint64_t before = atomic_load_explicit(&pace_feedback_seq, memory_order_acquire);
         if (before & 1u) continue;
         const XrPaceFeedback snap = {
+            .generation = atomic_load_explicit(&pace_feedback.generation, memory_order_relaxed),
+            .mailbox_rejections = atomic_load_explicit(&mailbox_rejections, memory_order_relaxed),
             .delivery_seq = atomic_load_explicit(&pace_feedback.delivery_seq, memory_order_relaxed),
             .pending_count = atomic_load_explicit(&pace_feedback.pending_count, memory_order_relaxed),
             .skipped_count = atomic_load_explicit(&pace_feedback.skipped_count, memory_order_relaxed),
@@ -421,6 +426,7 @@ static inline unsigned xr_perf_p95(const XrPerfMetric *metric) { (void)metric; r
 #endif
 static struct {
     bool enabled;
+    uint64_t mailbox_before;
     uint64_t frames, first_game, last_game, new_images, repeated_images, pending;
     uint64_t missed;  // display periods xrWaitFrame's predicted times skipped (frames this loop lost)
     uint64_t shown[4];  // images that were shown for 1, 2, 3, 4 or more display frames in a row (the cadence)
@@ -433,12 +439,14 @@ static XrTime xr_perf_last_predicted;  // (kept across reports)
 static unsigned xr_perf_showing;       // display frames the current image has been shown (kept across reports)
 static void xr_perf_report(void) {
     if (!xr_perf.enabled || !xr_perf.frames) return;
-    XRLOG("perf frames=%llu game=%llu:%llu new=%llu repeated=%llu pending=%llu missed=%llu shown=%llu/%llu/%llu/%llu skipped=%llu\n",
+    const uint64_t rejected = atomic_load_explicit(&mailbox_rejections, memory_order_relaxed);
+    XRLOG("perf frames=%llu game=%llu:%llu new=%llu repeated=%llu pending=%llu missed=%llu shown=%llu/%llu/%llu/%llu skipped=%llu mailbox=%llu\n",
         (unsigned long long)xr_perf.frames, (unsigned long long)xr_perf.first_game,
         (unsigned long long)xr_perf.last_game, (unsigned long long)xr_perf.new_images,
         (unsigned long long)xr_perf.repeated_images, (unsigned long long)xr_perf.pending,
         (unsigned long long)xr_perf.missed, (unsigned long long)xr_perf.shown[0], (unsigned long long)xr_perf.shown[1],
-        (unsigned long long)xr_perf.shown[2], (unsigned long long)xr_perf.shown[3], (unsigned long long)xr_perf.skipped);
+        (unsigned long long)xr_perf.shown[2], (unsigned long long)xr_perf.shown[3], (unsigned long long)xr_perf.skipped,
+        (unsigned long long)(rejected >= xr_perf.mailbox_before ? rejected - xr_perf.mailbox_before : 0));
 #define XR_PERF_REPORT(field) do { \
     const XrPerfMetric *metric = &xr_perf.field; \
     XRLOG("perf " #field " n=%llu mean-ms=%.4f p95-bin-ms=%u p95-saturated=%d max-ms=%.4f\n", \
@@ -449,6 +457,7 @@ static void xr_perf_report(void) {
 #undef XR_PERF_REPORT
     memset(&xr_perf, 0, sizeof xr_perf);
     xr_perf.enabled = true;
+    xr_perf.mailbox_before = rejected;
 }
 
 #include "xr_images_internal.h"
@@ -1040,9 +1049,8 @@ static void run_frame(const XrFrameState *waited, uint64_t game_present_id) {
             if (eye_gpu.copied != copied_before) {
                 ++xr_perf.new_images;
                 if (xr_perf_showing) ++xr_perf.shown[(xr_perf_showing < 4 ? xr_perf_showing : 4) - 1];
-                // The image before stayed up three display frames or more: this one came late. Where its game frame's
-                // time went is the late-frame trace's to write (pc_vr_frame_trace.h).
-                if (xr_perf_showing >= 3)
+                // A two-beat hold is late at 1:1. The trace checks the actual pace of that frame.
+                if (xr_perf_showing >= 2)
                     pc_vr_frame_trace_late(eye_copied_pair.game_present_id, xr_perf_showing, eye_copied_pair.unfinished,
                                            eye_gpu.copy.waited, eye_copied_pair.spare_ns);
                 // A scene image's pose against the image before it and against the head now (asked by the user, who

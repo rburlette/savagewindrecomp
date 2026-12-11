@@ -133,6 +133,8 @@ typedef struct {
     uint64_t delivery_seq;         // increments each time a new eye pair is promoted
     uint64_t pending_count;        // display beats where an offered pair's GPU work was not finished yet
     uint64_t skipped_count;        // finished pairs skipped because a newer finished pair superseded them
+    uint64_t generation;           // reference generation of this feedback
+    uint64_t mailbox_rejections;   // refused at the producer before the XR owner could see the pair
     uint64_t repeated_count;       // display beats that re-submitted the previous image
     uint64_t late_copy_count;      // eye copies that outlasted their bounded wait or found all slots busy
     uint64_t last_offer_spare_ns;  // display_frame_start_ns - offered_ns of the latest promoted pair (0 if late)

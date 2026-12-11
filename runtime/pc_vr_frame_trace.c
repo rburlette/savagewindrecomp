@@ -15,7 +15,7 @@
 static pthread_mutex_t trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static PcVrFrameRecord trace_ring[PC_VR_FRAME_TRACE_RING];
 static uint64_t last_written_present;
-static unsigned late_images_written;
+static unsigned late_images_written, two_beat_holds;
 
 // The game's thread only: the frame being made, and when the present before it went to the queue.
 static struct {
@@ -39,7 +39,7 @@ RT_ON_RESET(pc_vr_frame_trace_reset) {
     pthread_mutex_lock(&trace_lock);
     memset(trace_ring, 0, sizeof trace_ring);
     last_written_present = 0;
-    late_images_written = 0;
+    late_images_written = two_beat_holds = 0;
     pthread_mutex_unlock(&trace_lock);
 }
 
@@ -174,7 +174,10 @@ void pc_vr_frame_trace_late(uint64_t present_id, unsigned shown, unsigned unfini
     const PcVrFrameRecord *late_frame = record_of(present_id);
     // (on its pace: the image before it was meant to stay up that long)
     const bool on_pace = late_frame && late_frame->pace_frames && shown <= late_frame->pace_frames;
-    if (on_pace || late_images_written >= PC_VR_FRAME_TRACE_CAP) {
+    // Keep the first eight late two-beat holds, then one in sixteen. Preserve capacity for long stalls.
+    const bool omit_two = shown == 2 && (!late_frame || late_frame->pace_frames != 1 ||
+        (++two_beat_holds > 8 && two_beat_holds % 16 != 0));
+    if (on_pace || omit_two || late_images_written >= PC_VR_FRAME_TRACE_CAP) {
         pthread_mutex_unlock(&trace_lock);
         return;
     }

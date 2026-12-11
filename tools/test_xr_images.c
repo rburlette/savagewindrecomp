@@ -1199,11 +1199,15 @@ static void test_pace_feedback(void) {
     CHECK(fb.delivery_seq == 1 && fb.pending_count == 0 && fb.repeated_count == 0 && fb.skipped_count == 0);
     CHECK(fb.last_offer_spare_ns == 4000000ull && fb.last_unfinished == 0 && !fb.last_is_panel);
     CHECK(fb.last_pose_age_ns == 19000000ull);
+    CHECK(fb.generation == atomic_load(&reference_generation));
+    const uint64_t rejected = fb.mailbox_rejections;
 
     // Next pair offered with unfinished GPU on beat 1 -> pending_count & repeated_count increment; finishes beat 2.
     gpu_mock.producer_result = VK_TIMEOUT;
     pair.game_present_id = 3;
     CHECK(xr_runtime_offer_eye_pair(&pair));
+    CHECK(!xr_runtime_offer_eye_pair(&pair));  // already queued
+    CHECK(xr_runtime_pace_feedback(&fb) && fb.mailbox_rejections == rejected + 1);
     target_clock_ns += 3000000ull;
     ++mock.predicted;
     tracking_frame(3);

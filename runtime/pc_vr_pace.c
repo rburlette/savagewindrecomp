@@ -25,9 +25,12 @@ static _Atomic uint64_t paced_game_period_ns;
 
 // Presenting-thread-only state for opt-in adaptive pacing (vr_pace_adaptive = 1).
 static PcVrPaceAdaptive adapt_state;
+static unsigned logged_frames;
+static uint64_t logged_period;
 static struct {
     bool baseline_valid;
     uint64_t start_delivery, start_pending, start_skipped, start_late_copies, start_pose_waits;
+    uint64_t generation, start_repeated, start_mailbox;
     uint64_t last_seen_delivery;
     unsigned frames, on_grid_frames, panel_frames;
     unsigned spare_count, busy_count, age_count;
@@ -43,6 +46,9 @@ static void adapt_win_clear(void) {
 
 static void adapt_win_seed(const XrPaceFeedback *fb) {
     adapt_win.baseline_valid = true;
+    adapt_win.generation = fb->generation;
+    adapt_win.start_repeated = fb->repeated_count;
+    adapt_win.start_mailbox = fb->mailbox_rejections;
     adapt_win.start_delivery = fb->delivery_seq;
     adapt_win.start_pending = fb->pending_count;
     adapt_win.start_skipped = fb->skipped_count;
@@ -66,6 +72,7 @@ static const char *adapt_action_name(PcVrPaceAction action) {
 RT_ON_RESET(pc_vr_pace_reset) {
     previous_start_ns = 0;
     previous_awake_xr_ns = 0;
+    logged_frames = 0;
     memset(&adapt_state, 0, sizeof adapt_state);
     adapt_win_clear();
     atomic_store(&shared_start_ns, 0);
@@ -119,9 +126,13 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
 
     const uint64_t start_xr_ns = pc_vr_pace_frame_start(&clock, offset_ns,
         display_frames * clock.period_ns, previous_start_ns, now_xr_ns);
-    static bool logged;
-    if (!logged) {
-        logged = true;
+    if (display_frames != logged_frames || clock.period_ns > logged_period + PC_VR_PACE_PERIOD_CHANGE_NS ||
+        logged_period > clock.period_ns + PC_VR_PACE_PERIOD_CHANGE_NS) {
+        // Even a short event can change cadence and return before a full window completes.
+        if (logged_frames && adapt_state.initialized) pc_vr_pace_adaptive_reset_hysteresis(&adapt_state);
+        logged_frames = display_frames;
+        logged_period = clock.period_ns;
+        adapt_win.baseline_valid = false;
         LOG("[pc-vr] headset pace: a game frame every %u display frames of %.3f ms, starting %+.3f ms from one's start%s\n",
             display_frames, clock.period_ns / 1e6, offset_ns / 1e6,
             config->settings.pace_adaptive ? " (adaptive)" : "");
@@ -131,7 +142,10 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
         XrPaceFeedback fb;
         if (slewing || !xr_runtime_pace_feedback(&fb)) {
             adapt_win.baseline_valid = false;
-        } else if (!adapt_win.baseline_valid || fb.delivery_seq < adapt_win.start_delivery) {
+        } else if (!adapt_win.baseline_valid || fb.generation != adapt_win.generation ||
+                   fb.delivery_seq < adapt_win.last_seen_delivery || fb.repeated_count < adapt_win.start_repeated ||
+                   fb.mailbox_rejections < adapt_win.start_mailbox) {
+            if (fb.generation != adapt_win.generation) pc_vr_pace_adaptive_reset_hysteresis(&adapt_state);
             adapt_win_seed(&fb);
         } else {
             ++adapt_win.frames;
@@ -141,7 +155,8 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
                 adapt_win.busy_samples[adapt_win.busy_count++] = cpu_busy_ns;
             if (fb.delivery_seq != adapt_win.last_seen_delivery) {
                 adapt_win.last_seen_delivery = fb.delivery_seq;
-                if (adapt_win.spare_count < PC_VR_PACE_ADAPT_WINDOW)
+                // Spare on a carried pair includes the beat it missed.
+                if (!fb.last_unfinished && adapt_win.spare_count < PC_VR_PACE_ADAPT_WINDOW)
                     adapt_win.spare_samples[adapt_win.spare_count++] = fb.last_offer_spare_ns;
                 if (fb.last_pose_age_ns) {
                     adapt_win.pose_age_sum_ns += fb.last_pose_age_ns;
@@ -155,6 +170,9 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
                     .on_grid_frames = adapt_win.on_grid_frames,
                     .panel_frames = adapt_win.panel_frames,
                     .deliveries = (unsigned)(fb.delivery_seq - adapt_win.start_delivery),
+                    .repeats = (unsigned)(fb.repeated_count - adapt_win.start_repeated),
+                    .mailbox_rejections = (unsigned)(fb.mailbox_rejections - adapt_win.start_mailbox),
+                    .spare_unavailable = !adapt_win.spare_count,
                     .pending = (unsigned)(fb.pending_count >= adapt_win.start_pending
                         ? fb.pending_count - adapt_win.start_pending : 0),
                     .skipped = (unsigned)(fb.skipped_count >= adapt_win.start_skipped
@@ -179,12 +197,13 @@ bool pc_vr_pace_frame(uint64_t limit_period_ns, PcVrPacedFrame *paced) {
                     const int64_t new_disp = display_frames <= 1u
                         ? pc_vr_pace_wrap_offset_ns(dec.new_offset_ns, (int64_t)clock.period_ns) : dec.new_offset_ns;
                     LOG("[pc-vr-pace] %s: offset %+.2f->%+.2f ms pose-wait %.2f->%.2f ms "
-                        "(p10-spare %.2f ms, pend %u, skip %u, busy %.2f ms, age %.1f ms, grid %u/%u, deliv %u, bounce %u)\n",
+                        "(p10-spare %.2f ms, pend %u, skip %u, busy %.2f ms, age %.1f ms, grid %u/%u, deliv %u, bounce %u) "
+                        "repeat %u mailbox %u spare-samples %u\n",
                         adapt_action_name(dec.action), old_disp / 1e6, new_disp / 1e6,
                         dec.old_pose_wait_ns / 1e6, dec.new_pose_wait_ns / 1e6,
                         win.p10_offer_spare_ns / 1e6, win.pending, win.skipped, win.p50_cpu_busy_ns / 1e6,
                         win.mean_pose_age_ns / 1e6, win.on_grid_frames, win.frames, win.deliveries,
-                        adapt_state.bounce_level);
+                        adapt_state.bounce_level, win.repeats, win.mailbox_rejections, adapt_win.spare_count);
                 }
                 adapt_win_seed(&fb);
             }

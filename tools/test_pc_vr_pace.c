@@ -371,7 +371,28 @@ static void adaptive_pose_wait_budget(void) {
     CHECK(st_off.active_pose_wait_ns == 0);
 }
 
+static void adaptive_delivery_guards(void) {
+    PcVrPaceAdaptive st;
+    for (unsigned i = 0; i < 4; ++i) {
+        pc_vr_pace_adaptive_init(&st, -2500000, 7500000);
+        PcVrPaceWindow w = make_window(period_72hz, 1, 11000000);
+        if (i == 0) w.deliveries = 18;
+        if (i == 1) w.repeats = 1;
+        if (i == 2) w.mailbox_rejections = 1;
+        if (i == 3) { w.spare_unavailable = true; w.p10_offer_spare_ns = 0; }
+        for (unsigned j = 0; j < 6; ++j)
+            CHECK(pc_vr_pace_adaptive_update(&st, &w).action == PC_VR_PACE_ACTION_HOLD);
+        CHECK(st.clean_windows == 0 && st.pose_clean_windows == 0);
+    }
+    pc_vr_pace_adaptive_init(&st, -2500000, 0);
+    PcVrPaceWindow w = make_window(period_72hz, 2, 11000000);
+    w.repeats = w.frames;
+    CHECK(pc_vr_pace_adaptive_update(&st, &w).action == PC_VR_PACE_ACTION_HOLD);
+    CHECK(pc_vr_pace_adaptive_update(&st, &w).action == PC_VR_PACE_ACTION_ADVANCE);
+}
+
 int main(void) {
+    adaptive_delivery_guards();
     the_pose_wait();
     display_frames_for_a_limit();
     a_fast_game_keeps_the_grid();

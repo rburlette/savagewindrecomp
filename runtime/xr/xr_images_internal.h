@@ -165,6 +165,7 @@ _Static_assert(PC_VR_GUARD_OFFER_CONTRACT + OFFER_REASON_COUNT == PC_VR_GUARD_OF
                "pc_vr_guards.h lists the offer reasons in EyeOfferReject's order");
 
 static bool eye_offer_reject(EyeOfferReject reason) {
+    if (reason == OFFER_MAILBOX) atomic_fetch_add_explicit(&mailbox_rejections, 1, memory_order_relaxed);
     pc_vr_guard_count(PC_VR_GUARD_OFFER_CONTRACT + reason);
     return false;
 }
