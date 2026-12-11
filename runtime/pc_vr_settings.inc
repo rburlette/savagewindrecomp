@@ -30,7 +30,7 @@ static const double pc_vr_setting_defaults[PC_VR_SETTING_COUNT] = {
     [PC_VR_SETTING_VRS] = PC_VR_VRS_DEFAULT,
     [PC_VR_SETTING_SOUND_HRTF] = 1,
     [PC_VR_SETTING_DRS] = 0,
-    [PC_VR_SETTING_PACE_ADAPTIVE] = 0,
+    [PC_VR_SETTING_PACE_ADAPTIVE] = PC_VR_PACE_ADAPTIVE_DEFAULT,
 };
 
 // The values read, a slot per key; written by settings_load before the process's configuration is read

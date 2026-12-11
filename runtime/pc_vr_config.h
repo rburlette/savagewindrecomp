@@ -37,17 +37,17 @@ extern "C" {
 #define PC_VR_MODEL_DISTANCE_DEFAULT 0.8  // times a model's distance, for its level of detail
 #define PC_VR_MODEL_DISTANCE_MIN 0.25
 #define PC_VR_MODEL_DISTANCE_MAX 2.0
-// The headset pace (runtime/pc_vr_pace.h, D130, D143): a game frame every 2 display frames (45 a second at 90 Hz),
-// starting 2.5 ms before a display frame's start, its first eye call waiting with a 7.5 ms work budget for the next
-// display frame's head pose.
-#define PC_VR_HEADSET_PACE_DEFAULT 2
+// The headset pace (runtime/pc_vr_pace.h, D130, D143, D153): a game frame every 1 display frame (72 a second at
+// 72 Hz), starting 2.5 ms before a display frame's start with adaptive offset & pose-wait budgeting (starting at 7.5 ms).
+#define PC_VR_HEADSET_PACE_DEFAULT 1
 #define PC_VR_HEADSET_PACE_MAX 6
 #define PC_VR_PACE_OFFSET_MS_DEFAULT -2.5
 #define PC_VR_PACE_OFFSET_MS_LIMIT 50.0  // either way
 #define PC_VR_POSE_WAIT_MS_DEFAULT 7.5
 #define PC_VR_POSE_WAIT_MS_MAX 20.0
-// DLSS on each eye (D132): rendered vr_dlss_ratio times smaller each way and brought up to the eye output size.
-#define PC_VR_DLSS_RATIO_DEFAULT 1.5
+#define PC_VR_PACE_ADAPTIVE_DEFAULT 1
+// DLSS on each eye (D132, D153): rendered vr_dlss_ratio times smaller each way and brought up to the eye output size.
+#define PC_VR_DLSS_RATIO_DEFAULT 1.3
 #define PC_VR_DLSS_RATIO_MAX 3.0
 #define PC_VR_SHOT_PRESENTS 8
 
@@ -111,7 +111,7 @@ typedef struct {
                                   // 0: the game's panning only
         bool drs;                 // vr_drs, off by default (opt-in): GPU-time-driven anti-seesaw dynamic resolution
                                   // scaling over SGSR 2 (runtime/nvn/vulkan/vr_drs.h)
-        bool pace_adaptive;       // vr_pace_adaptive, off by default (opt-in): adapts vr_pace_offset_ms and
+        bool pace_adaptive;       // vr_pace_adaptive, on by default (D153): adapts vr_pace_offset_ms and
                                   // vr_pose_wait_ms from live XR delivery feedback (runtime/pc_vr_pace.h)
     } settings;
     // Not settings of their own: the head pose reaches the game every display frame with the pace (or, without it, by

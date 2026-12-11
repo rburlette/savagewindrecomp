@@ -114,7 +114,8 @@ void pc_vr_config_parse(PcVrConfigLookup lookup, const void *context, PcVrConfig
     }
     out->settings.sound_hrtf = switch_setting(lookup, context, PC_VR_SETTING_SOUND_HRTF, true);
     out->settings.drs = switch_setting(lookup, context, PC_VR_SETTING_DRS, false);
-    out->settings.pace_adaptive = switch_setting(lookup, context, PC_VR_SETTING_PACE_ADAPTIVE, false);
+    out->settings.pace_adaptive = switch_setting(lookup, context, PC_VR_SETTING_PACE_ADAPTIVE,
+                                                 PC_VR_PACE_ADAPTIVE_DEFAULT != 0);
 
     out->display_rate_tracking = out->settings.headset_pace ||
                                  exactly_one(lookup(context, "SAVAGEWIND_PC_VR_DISPLAY_RATE_TRACKING"));

@@ -143,14 +143,14 @@ static void test_defaults(void) {
     CHECK(config.settings.resolution_scale == 1.0 && config.settings.native_view_units_per_meter == 14.53);
     CHECK(config.settings.menu_distance == 0.77 && config.settings.hud_depth == 0.9);
     CHECK(config.settings.model_distance == 0.8);
-    CHECK(config.settings.headset_pace == 2 && config.settings.headset_pace_offset_ns == -2500000);
+    CHECK(config.settings.headset_pace == 1 && config.settings.headset_pace_offset_ns == -2500000);
     CHECK(config.settings.pose_wait_budget_ns == 7500000 && !config.settings.desktop_picture);
     CHECK(config.settings.antialiasing == PC_VR_ANTIALIASING_DLSS);
-    CHECK(config.settings.dlss_ratio == 1.5);
+    CHECK(config.settings.dlss_ratio == 1.3);
     CHECK(config.settings.vrs == PC_VR_VRS_HIGH);
     CHECK(!config.settings.drs);
-    CHECK(!config.settings.pace_adaptive);
-    CHECK(config.display_rate_tracking && config.target_refresh);
+    CHECK(config.settings.pace_adaptive);
+    CHECK(config.display_rate_tracking && !config.target_refresh);
     CHECK(!config.diagnostics.perf && !config.diagnostics.shot_count);
     CHECK(!config.diagnostics.bench_head_requested && !config.diagnostics.log_panes && !config.diagnostics.log_screens);
     CHECK(!config.settings_ignored);
@@ -181,9 +181,9 @@ static void test_ini_lines(void) {
     fclose(file);
     remove("test_pc_vr_config.ini");
     const char *expected = "vr = 1\nvr_resolution_scale = 1\nvr_game_units_per_meter = 14.53\nvr_menu_distance = 30\n"
-        "vr_hud_depth = 0.9\nvr_model_distance = 0.8\nvr_headset_pace = 2\nvr_pace_offset_ms = -2.5\n"
-        "vr_pose_wait_ms = 7.5\nvr_desktop_picture = 0\nvr_antialiasing = dlss\nvr_dlss_ratio = 1.5\n"
-        "vr_vrs = high\nvr_sound_hrtf = 1\nvr_drs = 0\nvr_pace_adaptive = 0\n";
+        "vr_hud_depth = 0.9\nvr_model_distance = 0.8\nvr_headset_pace = 1\nvr_pace_offset_ms = -2.5\n"
+        "vr_pose_wait_ms = 7.5\nvr_desktop_picture = 0\nvr_antialiasing = dlss\nvr_dlss_ratio = 1.3\n"
+        "vr_vrs = high\nvr_sound_hrtf = 1\nvr_drs = 0\nvr_pace_adaptive = 1\n";
     CHECK(!strcmp(written, expected));
     // (each line back through the settings file's own reading: the parse of every default is the play configuration)
     const char *lines[2 * PC_VR_SETTING_COUNT + 1];
@@ -284,7 +284,7 @@ static void test_settings(void) {
     check_numbers("vr_model_distance", PC_VR_SETTING_MODEL_DISTANCE, CASES(model), model_of);
     // (the pace: whole display frames, 0 to 6)
     const NumberCase pace[] = {{"0", 0, false}, {"1", 1, false}, {"6", 6, false}, {"2", 2, false},
-        {"7", 2, true}, {"-2", 2, true}, {"2.5", 2, true}, {"abc", 2, true}, {"", 2, true}};
+        {"7", 1, true}, {"-2", 1, true}, {"2.5", 1, true}, {"abc", 1, true}, {"", 1, true}};
     check_numbers("vr_headset_pace", PC_VR_SETTING_HEADSET_PACE, CASES(pace), pace_of);
     const NumberCase offsets[] = {
         {"4.25", 4250000, false}, {"2.5", 2500000, false}, {"50", 50000000, false}, {"-3", -3000000, false},
@@ -295,9 +295,9 @@ static void test_settings(void) {
         {"20.5", 7500000, true}, {"-1", 7500000, true}, {"abc", 7500000, true}};
     check_numbers("vr_pose_wait_ms", PC_VR_SETTING_POSE_WAIT_MS, CASES(waits), wait_of);
     // (DLSS's render ratio, above 1 to 3)
-    const NumberCase ratios[] = {{"1.5", 1.5, false}, {"3", 3, false}, {"2", 2, false}, {"1", 1.5, true},
-        {"0.5", 1.5, true}, {"3.01", 1.5, true}, {"-2", 1.5, true}, {"abc", 1.5, true}, {"", 1.5, true},
-        {"1.5x", 1.5, true}};
+    const NumberCase ratios[] = {{"1.5", 1.5, false}, {"3", 3, false}, {"2", 2, false}, {"1.3", 1.3, false},
+        {"1", 1.3, true}, {"0.5", 1.3, true}, {"3.01", 1.3, true}, {"-2", 1.3, true}, {"abc", 1.3, true},
+        {"", 1.3, true}, {"1.5x", 1.3, true}};
     check_numbers("vr_dlss_ratio", PC_VR_SETTING_DLSS_RATIO, CASES(ratios), ratio_of);
     // vr_antialiasing: its four words, anything else ignored
     const struct { const char *value; PcVrAntialiasing mode; bool ignored; } modes[] = {
@@ -335,8 +335,8 @@ static void test_settings(void) {
     CHECK(with_setting("vr_drs", "1").settings.drs);
     CHECK(!with_setting("vr_drs", "0").settings.drs);
     CHECK(!with_setting("vr_drs", "yes").settings.drs);
-    // vr_pace_adaptive: a switch, off by default (opt-in)
-    CHECK(!with_setting("vr_desktop_picture", "0").settings.pace_adaptive);
+    // vr_pace_adaptive: a switch, on by default (D153)
+    CHECK(with_setting("vr_desktop_picture", "0").settings.pace_adaptive);
     CHECK(with_setting("vr_pace_adaptive", "1").settings.pace_adaptive);
     CHECK(!with_setting("vr_pace_adaptive", "0").settings.pace_adaptive);
     CHECK(!with_setting("vr_pace_adaptive", "yes").settings.pace_adaptive);
@@ -409,9 +409,9 @@ static void test_describe(void) {
     test_pc_vr_parse((const char *const[]){"vr", "1", NULL}, &config);
     char text[1024];
     const char *play = "vr_resolution_scale=1 vr_game_units_per_meter=14.53 vr_menu_distance=0.77 vr_hud_depth=0.9 "
-        "vr_model_distance=0.8 vr_headset_pace=2 vr_pace_offset_ms=-2.5 vr_pose_wait_ms=7.5 vr_desktop_picture=0 "
-        "vr_antialiasing=dlss vr_dlss_ratio=1.5 vr_vrs=high vr_sound_hrtf=1 vr_drs=0 vr_pace_adaptive=0; head pose every display frame, "
-        "alternate refreshes targeted; diagnostics: none; ignored: none";
+        "vr_model_distance=0.8 vr_headset_pace=1 vr_pace_offset_ms=-2.5 vr_pose_wait_ms=7.5 vr_desktop_picture=0 "
+        "vr_antialiasing=dlss vr_dlss_ratio=1.3 vr_vrs=high vr_sound_hrtf=1 vr_drs=0 vr_pace_adaptive=1; head pose every display frame; "
+        "diagnostics: none; ignored: none";
     CHECK(pc_vr_config_describe(&config, text, sizeof text) == strlen(play) && !strcmp(text, play));
     printf("[pc-vr] configuration: %s\n", text);
     test_pc_vr_parse((const char *const[]){"vr", "1", "vr_menu_distance", "30", "vr_headset_pace", "0",
