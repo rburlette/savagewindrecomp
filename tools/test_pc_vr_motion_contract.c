@@ -89,7 +89,8 @@ void guest_call(Cpu *cpu, uint64_t address) {
     cpu->x[30] = return_address;
 }
 
-void rt_fatal_trace(void) {
+void rt_fatal(const char *fmt, ...) {
+    (void)fmt;
     if (!expect_fatal) abort();
     ++fatal_count;
     longjmp(fatal_jump, 1);

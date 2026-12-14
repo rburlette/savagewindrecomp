@@ -84,7 +84,8 @@ void guest_call(Cpu *c, uint64_t address) {
     call_x1[call_count++] = c->x[1];
     c->x[0] = UINT64_MAX; // startup must restore the intercepted guest CPU.
 }
-void rt_fatal_trace(void) {
+void rt_fatal(const char *fmt, ...) {
+    (void)fmt;
     ++fatal_count;
     longjmp(fatal_jump, 1);
 }

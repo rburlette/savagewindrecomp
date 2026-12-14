@@ -46,7 +46,7 @@ Cpu *kernel_current_cpu(void) { abort(); }
 void guest_call(Cpu *cpu, uint64_t address) { (void)cpu; (void)address; abort(); }
 uint64_t plat_now_ns(void) { return 1000000000ull; }
 bool labo_motion_active(void) { abort(); }
-void rt_fatal_trace(void) { abort(); }
+void rt_fatal(const char *fmt, ...) { (void)fmt; abort(); }
 void pc_vr_motion_contract_timestamp_reset(void) { abort(); }
 // (what an eye shot's request reads and marks, runtime/pc_vr.c: nothing here asks for one)
 bool control_place_line(char *line, size_t size) { (void)line; (void)size; abort(); }
