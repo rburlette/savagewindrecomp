@@ -161,22 +161,25 @@ static void pc_vr_pin_performance_cores(PcVrThreadRole role) {
     }
     if (!pcore_count || !set_fn) return;
     HANDLE thread = GetCurrentThread();
-    BOOL selected = set_fn(thread, pcore_ids, pcore_count);
-    if (role == PC_VR_OTHER || ideal.translator == ideal.recorder) return;
-
-    // Keep the entire P-core set available to both threads. Only their preferred LPs differ.
+    bool hint = role != PC_VR_OTHER && ideal.translator != ideal.recorder;
     const bool producer = role == PC_VR_TRANSLATOR;
     const char *name = producer ? "translator" : "recorder";
     unsigned lp = producer ? ideal.translator : ideal.recorder;
-    GROUP_AFFINITY allowed;
-    if (!selected || !GetThreadGroupAffinity(thread, &allowed) || allowed.Group || !(allowed.Mask & (1ull << lp))) {
-        fprintf(stderr, "[pc-vr] renderer ideal %s unavailable, check CPU sets and affinity\n", name);
-        return;
+    DWORD previous = (DWORD)-1;
+    if (hint) {
+        // With the CPU sets already selected, Windows can leave the previous ideal unchanged.
+        GROUP_AFFINITY allowed;
+        if (GetThreadGroupAffinity(thread, &allowed) && !allowed.Group && (allowed.Mask & (1ull << lp)))
+            previous = SetThreadIdealProcessor(thread, lp);
+        if (previous == (DWORD)-1)
+            fprintf(stderr, "[pc-vr] renderer ideal %s unavailable, keeping default preference\n", name);
     }
-    DWORD previous = SetThreadIdealProcessor(thread, lp);
+    // Keep the full P-core set even if the hint was unavailable. Verify the final preference.
+    BOOL selected = set_fn(thread, pcore_ids, pcore_count);
+    if (previous == (DWORD)-1) return;
     PROCESSOR_NUMBER actual;
-    if (previous == (DWORD)-1 || !GetThreadIdealProcessorEx(thread, &actual)) {
-        fprintf(stderr, "[pc-vr] renderer ideal %s request or query failed (error %lu)\n", name, GetLastError());
+    if (!selected || !GetThreadIdealProcessorEx(thread, &actual)) {
+        fprintf(stderr, "[pc-vr] renderer ideal %s CPU sets or query failed (error %lu)\n", name, GetLastError());
         return;
     }
     fprintf(stderr, "[pc-vr] renderer ideal %s target=%u previous=%lu readback=%u:%u P-set=%lu\n",
