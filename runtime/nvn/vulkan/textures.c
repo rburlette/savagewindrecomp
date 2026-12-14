@@ -266,8 +266,10 @@ static uint8_t tex_scale_group(const NvnTexture *t) {
     // screen: about 40, from 23x15 to 940x180; the map screen draws text into several), RGBA8 render targets of the
     // pane's size at 1080p. At their guest size their text was drawn at 1080p and stretched, soft next to the text
     // drawn straight onto the screen at the window's resolution (#1316).
+    // Not the square ones: those hold no text but the stamina wheel's pieces (48x48 and 24x24), cut into halves that
+    // meet between two texels of the pane's own size only; larger, a light line ran down the wheel (#1695, #1552).
     if (g_settings.sharper_text && t->target == 1 && t->format == 0x25 && t->flags == 8 && t->depth <= 1 &&
-        t->layout.levels == 1 && (a < 1.74f || a > 1.81f))
+        t->layout.levels == 1 && t->width != t->height && (a < 1.74f || a > 1.81f))
         return RS_MAP;
     if (a < 1.74f || a > 1.81f) return RS_NONE;
     if (t->flags & 1) return vr_display_unscaled() ? RS_NONE : RS_OUT;  // NVN_TEXTURE_FLAGS_DISPLAY: the images the game presents
@@ -2554,7 +2556,7 @@ static bool bc4d_init(void) {
                                       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                                                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
                                       .layout = g_bc4d.pl};
-    VkResult r = vkCreateComputePipelines(g_vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_bc4d.pipe);
+    VkResult r = vk_create_compute_pipelines(VK_NULL_HANDLE, 1, &ci, &g_bc4d.pipe);
     vkDestroyShaderModule(g_vk.dev, m, NULL);
     if (r != VK_SUCCESS) goto fail;
     g_bc4d.ok = true;

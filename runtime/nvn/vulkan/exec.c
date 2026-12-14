@@ -34,6 +34,7 @@
 #include "fsr3.h"
 #include "fsr_api.h"
 #include "mvec.h"
+#include "readback_wait.h"
 #include "raytrace.h"
 #include "xess.h"
 #include "../output_scale.h"
@@ -1624,6 +1625,7 @@ uint64_t renderer_present_count(void);
 void renderer_save_texture_tex(TexBackend *b, const char *path);
 // Snapshot shared state once per presented frame. Ownership is recorded alongside the actual UI draw.
 static HudScope hud_scope;
+static float hud_mirror_anchor;  // (the HUD_MIRROR scope's marker x in layout units: hud_scale.h; they don't nest)
 static bool hud_event_dialogue;
 static uint64_t hud_frame = UINT64_MAX, hud_quick_ns;
 static bool hud_event, hud_menu, hud_title, hud_loading;
@@ -1742,7 +1744,20 @@ static TexBackend *map_background;
 static NvnTexture *map_background_target;
 static uint64_t map_background_frame = UINT64_MAX, map_background_main_frame = UINT64_MAX;
 static uint64_t map_chrome_frame = UINT64_MAX;
-static void map_background_before_cursor(void);
+// Gameplay > Mirrored world: the main target the map's terrain was put on, the frame it was, the frame it was flipped
+static NvnTexture *map_mirror_target;
+static uint64_t map_mirror_frame = UINT64_MAX, map_mirrored_frame = UINT64_MAX;
+static void map_background_before_cursor(bool terrain);
+// ... and the HUD minimap's terrain capture, drawn into since it was last flipped (minimap_mirror_capture), its storage,
+// whether what it holds is flipped, whether this draw puts it on the HUD, and the frame one did and the picture's
+// centre then (its pane's x in layout units, and in the 16:9 screen's clip space: hud_patch)
+static NvnTexture *minimap_capture;
+// ... and the map zoom blur's targets drawn into since they were last flipped, by storage (map_blur_mirror)
+static uint64_t map_blur_written[4];
+static uint64_t minimap_capture_addr, minimap_centre_frame = UINT64_MAX;
+static bool minimap_capture_flipped, minimap_terrain_draw, map_terrain_draw;  // (map_terrain_draw: the world map's)
+static float minimap_centre, minimap_centre_clip;
+static bool map_mirror_image(TexBackend *b, int slot);
 
 static VkImageView post_view(TexBackend *d);
 // The motion target for a pass writing `depth` (minw x minh: the pass's size): the internal-resolution scene depth's
@@ -2011,34 +2026,22 @@ static void readback_schedule(VkCommandBuffer cb, NvnTexture *t, const NvnTextur
     nreadbacks++;
     {   // (GPU_OVERLAP) a target not read back within the last 16 frames (a photo; not the sky / exposure ones, read
         // every frame or in turns: 8 128x128 targets one after another): the wait on this submission is a real one,
-        // so the game reads this frame's pixels. The 1x1 ones (light and exposure values) are waited for too: read a
-        // frame late in their first reads after a start or a load, the water could stay milky white until the next
-        // load (#362, #332). It took a GPU slower than the game (Vega 7 every time; an RTX 3060 at 4K, 21 fps, 11 runs
-        // in 14), and none in 11 with the first 30 reads waited for. Only those, after a loading screen: waiting for them
-        // in every frame cost the overlap's gain at 4K (21 -> 16 fps), and the 300 first reads it used to wait for cost a
-        // GPU at its limit several seconds of low frame rate after every load (#639).
-        // SAVAGEWIND_VK_WAIT_TINY_READBACKS=<n>: n reads (0: as before, -1: always).
-        // A cutscene starting or ending counts as a load here: the water went white right after the old man's scene on
-        // the Great Plateau, with no loading screen (#1476).
+        // so the game reads this frame's pixels. The table of water materials (readback_wait.h) is waited for too,
+        // whenever the game reads it: one read a frame late gave each material another one's colours, and the water
+        // stayed milky white until the next load (#362, #332, #1476). And any tiny target while the loading screen is
+        // up, where waiting costs no frames, in case another game version draws that table with another shader.
+        // Not the other tiny ones during play (exposure, sky light): they change little from a frame to the next.
+        // Waiting for their first 30 reads whenever an event started or ended, or one came into view, held the CPU
+        // back until the GPU was done, 60 frames in a row: an item get or a chest fell from 125 to 55 fps, twice, and
+        // turning the camera did it too (#1595).
+        // SAVAGEWIND_VK_WAIT_TINY_READBACKS=<n>: the first n reads after a load as well (-1: always).
         extern uint64_t vk_frame_counter(void);
-        extern bool framepace_loading_ui(void), framepace_in_event(void);
-        static struct { uint64_t addr, frame, n; } last[64];
-        static bool was_event;
-        uint64_t fr = vk_frame_counter();
-        bool event = framepace_in_event();
-        if (framepace_loading_ui() || event != was_event)
-            for (int j = 0; j < 64; j++) last[j].n = 0;
-        was_event = event;
-        int k = 0;
-        while (k < 63 && last[k].addr && last[k].addr != r->addr) k++;
-        bool streaming = last[k].addr == r->addr && last[k].frame + 16 >= fr;
-        if (last[k].addr != r->addr) last[k].n = 0;
-        last[k].addr = r->addr;
-        last[k].frame = fr;
-        last[k].n++;
-        static int tiny_wait = -1;
-        if (tiny_wait < 0) tiny_wait = getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS") ? atoi(getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS")) : 30;
-        if (!streaming || (w * h <= 16 && (tiny_wait < 0 || last[k].n <= (uint64_t)tiny_wait))) {
+        extern bool framepace_loading_ui(void);
+        static ReadbackSeen seen[READBACK_SEEN];
+        static int tiny_wait = -2;
+        if (tiny_wait == -2) tiny_wait = getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS") ? atoi(getenv("SAVAGEWIND_VK_WAIT_TINY_READBACKS")) : 0;
+        bool wait = readback_wait(seen, r->addr, vk_frame_counter(), w * h, ps.fs, framepace_loading_ui(), tiny_wait);
+        if (wait) {
             pthread_mutex_lock(&seq_lock);
             if (r->seq > oneshot_seq) oneshot_seq = r->seq;
             pthread_mutex_unlock(&seq_lock);
@@ -2513,6 +2516,7 @@ static void begin_pass(void) {
                     st.rt.color[i]->depth, st.rt.color[i]->format, st.rt.color[i]->target, st.rt.cview[i].base_level,
                     st.rt.cview[i].min_layer, st.rt.has_cview[i] ? st.rt.cview[i].setmask : 0), n++;
     }
+    ps.fs = g_cur_fs_hash;
     ps.nlinear = 0;
     for (int i = 0; i < ps.dbg_n; i++)
         if (st.rt.color[i] && (st.rt.color[i]->flags & 0x40)) {  // NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET
@@ -4575,7 +4579,7 @@ static VkPipeline gpl_stage_lib(StageBuild *b, int stage, const PipeState *s) {
     if (!p) return VK_NULL_HANDLE;
     uint64_t want = 0;
     if (!atomic_compare_exchange_strong(&b->lib[variant], &want, (uint64_t)(uintptr_t)p)) {  // (another thread made it)
-        vkDestroyPipeline(g_vk.dev, p, NULL);
+        vk_destroy_pipeline(p);
         return (VkPipeline)(uintptr_t)want;
     }
     return p;
@@ -5271,16 +5275,19 @@ static void resolve_feedback(Prog *pr) {
             // Polaris (#1398): the snow's footprints flickered as dark patches. Their shader reads the frame formats' targets in
             // the pass that draws the snow under them, and got a copy of its own only in the frames where something else had
             // broken that pass. So the first stale read of a frame format by each shader in a frame takes a new copy within
-            // one pass too. SAVAGEWIND_VK_ONCE_PASS_READER=0: only past a later pass, as before.
+            // one pass too. Elsewhere (Intel: black footprints on sand, #1066 #1579) only for the footprints' own shader:
+            // 2 copies of the scene more a frame, not 9. SAVAGEWIND_VK_ONCE_PASS_READER=0: only past a later pass, as before;
+            // =1: every shader.
             static struct { uint64_t fs; TexBackend *be; uint64_t frame, copied; } rd[64];  // (copied: a frame format's)
             static int new_frames = -1, pass_reader = -1;
             static uint64_t n_refresh, n_frame_copy;
             if (new_frames < 0) { const char *e = getenv("SAVAGEWIND_VK_ONCE_NEW_FRAMES"); new_frames = e && atoi(e) > 0 ? atoi(e) : 60; }
             if (pass_reader < 0) {
                 const char *e = getenv("SAVAGEWIND_VK_ONCE_PASS_READER");
-                pass_reader = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x1002;  // (AMD only: 9 copies of the scene more a frame, ~4 ms on an Iris Xe, #1489)
+                // (2: the footprints' shader; every shader is 9 copies of the scene more a frame, ~4 ms on an Iris Xe, #1489)
+                pass_reader = e ? atoi(e) != 0 : g_vk.props.vendorID == 0x1002 ? 1 : 2;
                 if (once) LOG("[vk] once-a-frame snapshots: a new copy for each shader's first stale read in a frame, same pass too: %s\n",
-                              pass_reader ? "on" : "off");
+                              pass_reader == 2 ? "footprints only" : pass_reader ? "on" : "off");
             }
             bool new_reader = false, frame_copy = false;
             if (once && (fmt_strict || fmt_frame) && !fresh && si >= 0 && strict == 2) {
@@ -5293,7 +5300,8 @@ static void resolve_feedback(Prog *pr) {
                 if (k == 64) k = old;  // (full: the least recently seen goes)
                 bool same = rd[k].fs && rd[k].fs == g_cur_fs_hash && rd[k].be == src;
                 if (!same) rd[k].copied = 0;
-                bool first = frame_fmt && (later || pass_reader) && rd[k].copied != fr;  // (its first stale read this frame)
+                bool in_pass = pass_reader == 1 || (pass_reader == 2 && g_cur_fs_hash == 0x60f90627d72c7d08ull);
+                bool first = frame_fmt && (later || in_pass) && rd[k].copied != fr;  // (its first stale read this frame)
                 if (fmt_strict && (!same || rd[k].frame + (uint64_t)new_frames < fr || first)) {
                     new_reader = true;
                     n_refresh++;
@@ -5610,13 +5618,13 @@ static bool map_capture_patch(const float *g, uint64_t size, float shape, VkDesc
 
 // With Wide view a speech bubble (HUD_BUBBLES) narrows about the point the game projects its speaker to; the last bubble
 // pane drawn leaves that point here (x on the window, -1..1) for the text drawn in it after. marker_pane_x: the pane of
-// those or of the world's markers, its own offset off that point (runtime/ui_layout.c nvn_ui_pane_x: its global x
-// translation over its x scale), which Wide view doesn't widen.
-static float bubble_anchor_x, marker_pane_x;
+// those or of the world's markers, its own offset off that point (runtime/ui_layout.c nvn_ui_pane_x, over its x scale),
+// which Wide view doesn't widen. The same in y (marker_pane_y: a bubble's alone) on a window taller than 16:9.
+static float bubble_anchor_x, bubble_anchor_y, marker_pane_x, marker_pane_y;
 static bool marker_on_screen;  // (the pane is one of the markers layout's placed on the screen: ui_layout.c, the extra wheels)
 static bool bubble_anchor_set;
 
-static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+static bool hud_patch_at(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_NO_HUD_FIX") != NULL;
     extern float output_view_shape(void);
@@ -5713,7 +5721,8 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
     bool world_3d = (hud_scope.kind & HUD_WORLD_3D) != 0;
     int edge_mode = hud_edges_now(shape);
     bool hud_edge_active = edge_mode != 0;
-    bool pause_edges = output_pause_extra_y() > 0;
+    // (a page's last frames as it closes: not the HUD that comes back in them)
+    bool pause_edges = output_pause_extra_y() > 0 && (framepace_menu_ui() || hud_kind() == UI_LAYOUT_NONE);
     float edge_x = 1 / fmaxf(shape, 1), edge_y = fminf(shape, 1);  // (where the 16:9 HUD ends on this window)
     // AppHome's first map-frame fog strip follows the world labels and marker panes.
     if (tall_map && g_cur_fs_hash == UINT64_C(0x3911f651724ed296) &&
@@ -5764,7 +5773,10 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
         // (the text of a bubble or a marker on a taller window, made with the taller projection: its point back where the game
         // projects it, as the box's and the arrow's panes are below. Left, the words sat low in the bubble, at its bottom
         // edge once it was high on the window, and a name over its arrow, #1551)
-        if (world_3d && shape < 1 && combined_scale[1] == 1) buf[7] /= shape;
+        // (a bubble's: only its speaker's point, the text's offset off it stays as the box's does)
+        if (world_3d && shape < 1 && (hud_scope.kind & HUD_BUBBLES) && bubble_anchor_set)
+            buf[7] = g[7] * (combined_scale[1] == 1 ? 1 : shape) + bubble_anchor_y * g[15] * (1 - shape);
+        else if (world_3d && shape < 1 && combined_scale[1] == 1) buf[7] /= shape;
         float lx, ly;
         hud_combined_layout_xy(buf, shape, &lx, &ly);
         float tx = buf[3] / buf[15], ty = buf[7] / buf[15];
@@ -5800,7 +5812,8 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
     bool full_map = framepace_map_ui();
     bool minimap = !full_map && !hud_native_layout() && !framepace_menu_ui() && !framepace_title_ui() &&
                    !framepace_loading_ui();
-    if ((full_map ? shape != 1 : minimap) && size >= 64 && g[4] > 0 && g[4] < 1 && !g[5] && !g[6] && !g[8] &&
+    // (Mirrored world's are flipped: a negative x scale, hud_mirror_patch)
+    if ((full_map ? shape != 1 : minimap) && size >= 64 && g[4] && fabsf(g[4]) < 1 && (g[4] > 0 || rt_mirror()) && !g[5] && !g[6] && !g[8] &&
         g[9] > 0 && g[9] < 1 && !g[10] && !g[12] && !g[13] && !g[14] && g[15] == -1) {
         static float buf[0x10000 / 4];
         uint64_t n = size > sizeof buf ? sizeof buf : size;
@@ -5838,14 +5851,25 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
     if (!is_flat && !is_wide) return false;
     float m00 = is_flat && !tall ? g[0] / shape : g[0];  // the widened matrix's
     float m11 = is_flat && tall ? g[5] * shape : g[5];
-    if (tall_map && g_cur_fs_hash == UINT64_C(0xc94630386244616e)) {
-        m11 /= shape;  // AppMap's terrain capture display quad
+    if (tall_map && size >= 34 * 16 && g[132] == 1500 && g[133] == 720) {
+        // AppMap's terrain capture display quad, by its size: the game draws it with another program while the map slides
+        // in or out (the terrain was squeezed into the 16:9 middle then), and the album's pictures with the settled map's
+        // (they stretched as the album gave way to the map, #1551)
+        m11 /= shape;
         map_chrome_frame = UINT64_MAX;
+    } else if (tall_map && size >= 34 * 16 && g[132] == 1280 && g[133] == 720 &&
+               (g_cur_fs_hash == UINT64_C(0x6da1591e7d7e6726) || g_cur_fs_hash == UINT64_C(0xdfddd20310007579) ||
+                g_cur_fs_hash == UINT64_C(0xd1d87dfe0c81ad63) ||
+                (g_cur_fs_hash == UINT64_C(0xc94630386244616e) && drw.capture_tex && drw.capture_tex->width == 1280))) {
+        // The zoom's blurred picture (draw_'s Map zoom blur off), taken of the whole window: over the whole window, as the
+        // terrain. In the 16:9 middle the map looked squeezed while it was up, as the map opened and after each zoom (#1551).
+        // The last two: the zoom to the closest level, which fades its picture in through a dot mask and then shows it whole.
+        m11 /= shape;
     }
     // The frame's refraction and the map shadow both end at the inner edges of the bezel.
     if (tall_map && (g_cur_fs_hash == UINT64_C(0xe91b1fb6e1eb920b) ||
         (g_cur_fs_hash == UINT64_C(0xd4fa32dabc35066c) && size >= 114 * 4 &&
-         !g[19] && !g[23] && g[108] == 1500 && g[109] == 608 &&
+         !g[23] && g[108] == 1500 && g[109] == 608 &&
          fabsf(g[112] - 1.0f / 352) < 1e-6f && fabsf(g[113] - 1.0f / 162) < 1e-6f)))
         m11 *= (720 / shape - 112) / 608;
 
@@ -5879,10 +5903,13 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
             bool frame_end = !tall && hud_frame_end(g, mv, rc, m00, shape);
             // Map views keep their 16:9 coordinate space (cropped/centred at presentation in output_scale.c).
             // Stretching a scrollable pane here separates its pan/zoom from the icons and terrain over it.
+            // On a wider window neither are the Slate's other pages: their frame ends at the 16:9 screen's sides, and their
+            // background, stretched, went on past it with a seam, its lines of light spread wide, where the map has black
+            // sides (#1707).
             bool stretched = false;
             if (lo < 1e8f && (tall ? lo <= -edge + 0.01f && hi >= edge - 0.01f && lo >= -over && hi <= over
                                     : (hi - lo >= 2 / shape - 0.02f && hi - lo <= 2 * over) || frame_end) &&
-                !framepace_map_ui()) {
+                !(tall ? framepace_map_ui() : framepace_slate_ui()) && !(hud_scope.kind & HUD_LIST_MASK)) {
                 if (tall) m11 /= shape;
                 else m00 *= shape;
                 stretched = true;
@@ -5904,7 +5931,7 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
             int part = full_window ? hud_pause_frame_part(g + 104, g[108], g[109], rc) : 0;
             // (a screen-wide window's pieces about the middle, the album's and the runes' window behind the pictures: the
             // window grows with the frame, #1551)
-            float win_h = full_window && rc[0] <= g[108] * 1.001f && rc[1] <= g[109] * 1.001f ?
+            float win_h = full_window && hud_window_piece(g[108], g[109], rc) ?
                           fabsf(m11 * mv[5] * g[109] / mv[11]) : 0, win_y = m11 * mv[7] / -mv[11];
             if (part == 2 && fabsf(y1 - y0) > 0.01f) {
                 pause_stretch += 2 * (1 - shape) / fabsf(y1 - y0);
@@ -5951,7 +5978,7 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
         }
     }
     if (tall_map && size >= 28 * 4 && ((map_chrome && fabsf(g[23]) > 200) ||
-        (g_cur_fs_hash == UINT64_C(0xd4fa32dabc35066c) && !g[19] && fabsf(g[23]) == 360)))
+        (g_cur_fs_hash == UINT64_C(0xd4fa32dabc35066c) && fabsf(g[23]) == 360 && (!g[19] || (size >= 34 * 16 && g[132] >= 1280)))))
         edge_dy = copysignf(1 - shape, g[23]);  // frame chrome and AppMap's black edge strips
     bool world_pos = world_3d && size >= 28 * 4 && shape != 1 && fabsf((tall ? m11 / shape : m11) - 2.74748f) < 0.001f;
     if (m00 == g[0] && m11 == g[5] && !hud_scale && edge_dx == 0 && edge_dy == 0 && pause_dy == 0 && pause_stretch == 1 && !world_pos &&
@@ -5977,7 +6004,11 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
         if (shape > 1) buf[16 + 3] = (buf[16 + 3] - own) * shape + own;
         // (not the extra wheels beside the sword icon on a taller window: HUD at edges takes them up with the icon, and
         // raised again here they sat on the hearts at 4:3, #1479)
-        else if (!hud_screen_pane) buf[16 + 7] /= shape;
+        else if (!hud_screen_pane) {
+            float own_y = hud_scope.kind & HUD_BUBBLES ? hypotf(buf[16 + 0], buf[16 + 4]) * marker_pane_y : 0;
+            buf[16 + 7] = (buf[16 + 7] - own_y) / shape + own_y;
+            bubble_anchor_y = buf[5] * (buf[16 + 7] - own_y) / -buf[16 + 11];
+        }
         if ((hud_scope.kind & HUD_BUBBLES) && buf[16 + 11] < 0) {  // (the speaker's point on the window, for the text)
             bubble_anchor_x = buf[0] * (buf[16 + 3] - own) / -buf[16 + 11];
             bubble_anchor_set = true;
@@ -5993,6 +6024,67 @@ static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out)
     }
     if (pause_dy != 0) hud_edge_view(buf + 16, m11, pause_dy);
     *out = ubo_span(vk_transient_copy(buf, n, 256), n);
+    return true;
+}
+
+// Gameplay > Mirrored world: the scene is flipped (scene_post), the HUD isn't; what it draws over the world, the map or the
+// minimap goes to its mirrored place here, before hud_patch_at lays the HUD out for the window's shape, HUD size and HUD
+// at edges as it does any other. False: not such a draw.
+//   - a marker (HUD_MIRROR, ui_layout.c ui_mirror_marker), moved whole, its text and pictures unflipped. The world map's
+//     (HUD_MAP) only over its terrain flipped this frame (map_background_before_cursor); the minimap's (HUD_MINIMAP) about
+//     its centre, over its capture flipped (minimap_mirror_capture): that centre is the capture's own quad's pane's x.
+//     Never the terrain's own quad. Link's arrow (HUD_FLIP) is flipped too, to point the way he faces on the flipped map;
+//   - what people say over their heads (Message3D_00) and the stamina wheel over Link: the point the game projects them to
+//     is in their view, not in a pane's place. It is mirrored, each pane keeping its own offset off it (the extra wheels
+//     beside the sword icon are that offset alone, and stay). A bubble's text follows its box's point;
+//   - the stamps on the map and the minimap: a 2D transform straight to clip space (hud_patch_at), its x row negated.
+static bool hud_mirror_patch(const float *g, uint64_t size, float *m) {
+    TexBackend *tb = st.rt.ncolor && st.rt.color[0] ? (TexBackend *)st.rt.color[0]->backend : NULL;
+    if (size < 64 || !tb || tb->rs_group != RS_OUT) return false;
+    uint64_t frame = renderer_present_count();
+    bool view = size >= 28 * 4 && g[0] > 0 && g[5] > 0 && g[14] == -1 && !g[15] && isfinite(g[19]) && g[27] < 0;
+    bool text = g[0] > 0 && g[5] != 0 && g[14] == -1 && g[15] > 0 && !g[1] && !g[2] && !g[12] && !g[13];
+    if (minimap_terrain_draw && view)
+        minimap_centre = g[19], minimap_centre_clip = HUD_M00 * g[19] / -g[27], minimap_centre_frame = frame;
+    bool full_map = framepace_map_ui(), minimap = !full_map && (hud_scope.kind & HUD_MINIMAP);
+    bool map_flipped = full_map && map_mirrored_frame == frame && !map_terrain_draw;
+    bool minimap_flipped = minimap && minimap_centre_frame == frame && !minimap_terrain_draw;
+    float own = hypotf(g[16 + 0], g[16 + 4]) * marker_pane_x;  // (a pane's offset off the point: hud_patch_at)
+    static float bubble_x;  // (the last bubble's mirrored point, in the 16:9 screen's clip space, for its text)
+    static uint64_t bubble_frame = UINT64_MAX;
+    uint64_t n = size > 0x10000 ? 0x10000 : size;
+    if ((map_flipped || minimap_flipped) && g[4] && fabsf(g[4]) < 1 && !g[5] && !g[6] && !g[8] && g[9] > 0 && g[9] < 1 && !g[10] &&
+        !g[12] && !g[13] && !g[14] && g[15] == -1 && g[4] > 0) {
+        memcpy(m, g, n);
+        m[4] = -g[4], m[7] = 2 * (minimap ? minimap_centre_clip : 0) - g[7];
+        return true;
+    }
+    if (!view && !text) return false;
+    bool bubble = (hud_scope.kind & HUD_BUBBLES) != 0;
+    if (bubble || ((hud_scope.kind & HUD_MARKERS) && marker_on_screen)) {
+        if (text && (!bubble || bubble_frame != frame)) return false;
+        memcpy(m, g, n);
+        if (text) { m[3] += 2 * bubble_x * g[15]; return true; }
+        m[16 + 3] = 2 * own - g[16 + 3];
+        if (bubble) bubble_x = HUD_M00 * (m[16 + 3] - own) / -g[27], bubble_frame = frame;
+        return true;
+    }
+    if (!(hud_scope.kind & HUD_MIRROR) || ((hud_scope.kind & HUD_MAP) && !map_flipped) || (minimap && !minimap_flipped)) return false;
+    float centre = minimap ? minimap_centre : 0, dx = hud_mirror_dx(hud_mirror_anchor - centre);
+    memcpy(m, g, n);
+    if (text) hud_mirror_matrix(m, dx);
+    else if (hud_scope.kind & HUD_FLIP) {
+        for (int k = 16; k < 19; k++) m[k] = -g[k];
+        m[16 + 3] = 2 * centre - g[16 + 3];
+    } else hud_mirror_view(m + 16, dx);
+    return true;
+}
+
+static bool hud_patch(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *out) {
+    static float m[0x10000 / 4];
+    if (!rt_mirror() || !hud_mirror_patch((const float *)(uintptr_t)addr, size, m)) return hud_patch_at(addr, size, out);
+    if (size > sizeof m) size = sizeof m;
+    if (!hud_patch_at((uint64_t)(uintptr_t)m, size, out)) *out = ubo_span(vk_transient_copy(m, size, 256), size);
     return true;
 }
 
@@ -6071,6 +6163,12 @@ void vk_exec_reset(void) {
     map_background_target = NULL;
     map_background_frame = map_background_main_frame = UINT64_MAX;
     map_chrome_frame = UINT64_MAX;
+    map_mirror_target = NULL;
+    map_mirror_frame = map_mirrored_frame = UINT64_MAX;
+    minimap_capture = NULL;
+    memset(map_blur_written, 0, sizeof map_blur_written);
+    minimap_capture_addr = 0, minimap_centre_frame = UINT64_MAX;
+    minimap_capture_flipped = minimap_terrain_draw = map_terrain_draw = false;
     oq_counting = false;
     oq_nrun = oq_nreports = 0;  // (pending reports pointed at the old boot's memory)
     if (prog_tab) memset(prog_tab, 0, prog_cap * sizeof *prog_tab);  // (the grown capacity is kept for the next boot)
@@ -6945,7 +7043,7 @@ bool vk_pso_warm_stage(const ShaderInfo *si, int stage) {
     int nv = stage == STAGE_VERTEX ? (g_vk.depth_clamp ? 2 : 1) : 1;
     for (int i = 0; i < nv; i++) {
         VkPipeline p = gpl_shader_lib(b.m, stage, b.lib_layout, vv[i], cache, false);
-        if (p) vkDestroyPipeline(g_vk.dev, p, NULL);
+        if (p) vk_destroy_pipeline(p);
         else ok = false;
     }
     vkDestroyPipelineLayout(g_vk.dev, b.lib_layout, NULL);
@@ -6975,7 +7073,7 @@ bool vk_pso_warm_compute(const ShaderInfo *si, const uint32_t local[3]) {
     mvk_modules_unlock(mlk);
     extern void vk_pipeline_cache_note(bool hit);
     if (ok) vk_pipeline_cache_note(false);
-    if (ok) vkDestroyPipeline(g_vk.dev, p, NULL);
+    if (ok) vk_destroy_pipeline(p);
     vkDestroyPipelineLayout(g_vk.dev, l, NULL);
     vkDestroyDescriptorSetLayout(g_vk.dev, sl[0], NULL);
     vkDestroyShaderModule(g_vk.dev, m, NULL);
@@ -7026,7 +7124,7 @@ bool vk_pso_warm(const ShaderInfo *vi, const ShaderInfo *fi, const uint8_t attr_
         }
         VkPipeline p;
         ok = create_pipeline_in(&s, v, f, l, g_vk.pcache, &p) == VK_SUCCESS;
-        if (ok) vkDestroyPipeline(g_vk.dev, p, NULL);
+        if (ok) vk_destroy_pipeline(p);
         vkDestroyPipelineLayout(g_vk.dev, l, NULL);
         for (int i = 0; i < 2; i++) vkDestroyDescriptorSetLayout(g_vk.dev, sl[i], NULL);
     }
@@ -7593,9 +7691,11 @@ static void rtr_scene_flush(void) {
         if (ab->width == b->width && ab->height == b->height)
             av = vk_image_view(ab, VK_IMAGE_VIEW_TYPE_2D, ab->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
     }
+    ck_mark(vk_cmd(), "ray tracing", b->width, b->height, 0, 0, 0, 0);
     rtr_flush_albedo(av);
     rtr_flush(vk_cmd(), v, nv, b->width, b->height, mb ? mb->width : b->width / 2, mb ? mb->height : b->height / 2, rtr_flip, rtr_dm1,
               g_cur_fs_hash);
+    ck_mark(vk_cmd(), "ray tracing done", b->width, b->height, 0, 0, 0, 0);
     st.rt_dirty = true;
 }
 
@@ -7625,7 +7725,9 @@ static void rtr_scene_reflect(void) {
         if (ab->width == b->width && ab->height == b->height)
             av = vk_image_view(ab, VK_IMAGE_VIEW_TYPE_2D, ab->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_COLOR_BIT);
     }
+    ck_mark(vk_cmd(), "ray tracing after the late draws", b->width, b->height, 0, 0, 0, 0);
     rtr_reflect_late(vk_cmd(), v, nv, av);
+    ck_mark(vk_cmd(), "ray tracing done", b->width, b->height, 0, 0, 0, 0);
     st.rt_dirty = true;
 }
 // Map zoom blur off: switching levels, the game stops drawing the old level's tiles a frame or two before the new
@@ -7673,6 +7775,69 @@ static void map_hold_copy(TexBackend *b, bool save) {
 }
 RT_ON_RESET(map_hold_reset) { map_hold.valid = false; }
 
+// Gameplay > Mirrored world, the HUD minimap: AppMap draws the map's tiles around Link into its terrain capture (288x288,
+// the 192x192 pane at 1.5x: textures.c RS_MAP), then puts that through the round mask onto the HUD. Before the first
+// draw reading what was drawn into it, the capture is flipped left to right about its centre, where Link is (post
+// image 42), so the minimap shows the mirrored world. Once per drawing into it: a capture kept over several frames
+// isn't flipped back. True: this draw puts the flipped capture on the HUD, the minimap's icons over it are moved about
+// its centre (hud_patch, HUD_MINIMAP). The pool's entry it is read through is another host object than the render
+// target: matched by its storage (as shadow_copy_note).
+static bool minimap_capture_is(const NvnTexture *t) {
+    return t && t->target == 1 && t->width == 288 && t->height == 288 && t->format == 0x3d;
+}
+static bool minimap_mirror_capture(Prog *pr) {
+    if (!rt_mirror()) { minimap_capture = NULL; minimap_capture_flipped = false; return false; }
+    NvnTexture *rt = st.rt.ncolor > 0 ? st.rt.color[0] : NULL;
+    if (minimap_capture_is(rt)) {  // (drawn into: flipped before it is read)
+        minimap_capture = rt, minimap_capture_addr = rt->addr, minimap_capture_flipped = false;
+        return false;
+    }
+    if (minimap_capture) {
+        for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+            NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+            if (!t || t->addr != minimap_capture_addr) continue;
+            TexBackend *b = vk_tex(minimap_capture, true);
+            minimap_capture = NULL;  // (tried once: a failed flip leaves it as it was)
+            minimap_capture_flipped = map_mirror_image(b, 42);
+            break;
+        }
+    }
+    TexBackend *out = rt ? rt->backend : NULL;
+    if (!minimap_capture_flipped || !minimap_capture_addr || !out || out->rs_group != RS_OUT) return false;
+    for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
+        NvnTexture *t = shader_texture_object(1, &pr->fi->tex[i]);
+        if (t && t->addr == minimap_capture_addr) return true;
+    }
+    return false;
+}
+
+// Map zoom blur with Mirrored world: the blurred map (1280x720) a zoom blends back over it (the blend: a draw reading it
+// and a square mask, after the map's terrain this frame, as draw_'s Map zoom blur off has it) is made from the map
+// before its flip (map_background_before_cursor), so it is flipped too: in place (post image 39), once each time it is
+// drawn into, at the first blend reading it after the terrain was flipped this frame. The blur's targets drawn into are
+// noted by their storage: the pool's entry the blend reads one through is another host object for the same image
+// (textures.c keyed_find), which is the one flipped.
+static void map_blur_mirror(Prog *pr, bool map_now) {
+    NvnTexture *rt = st.rt.ncolor > 0 ? st.rt.color[0] : NULL;
+    if (rt && rt->target == 1 && rt->width == 1280 && rt->height == 720 && rt->addr) {
+        for (int i = 0; i < 4; i++)
+            if (map_blur_written[i] == rt->addr) return;
+        memmove(map_blur_written + 1, map_blur_written, 3 * sizeof *map_blur_written);
+        map_blur_written[0] = rt->addr;
+        return;
+    }
+    if (!map_now || map_mirrored_frame != renderer_present_count() || pr->fi->ntex < 2) return;
+    NvnTexture *t = shader_texture_object(1, &pr->fi->tex[0]), *m = shader_texture_object(1, &pr->fi->tex[1]);
+    if (!t || !m || t->width != 1280 || t->height != 720 || m->width != m->height || m->width > 256 || !t->addr) return;
+    for (int i = 0; i < 4; i++)
+        if (map_blur_written[i] == t->addr) {
+            map_blur_written[i] = 0;  // (flipped: until it is drawn into again)
+            map_mirror_image(vk_tex(t, true), 39);
+            return;
+        }
+}
+
+static void pause_link_mirror(Prog *pr, CmdRec *r);
 static void draw_(CmdRec *r, bool indexed) {
     if (vr_fast_draw_try(r, indexed)) return;
     if (profd) prof_tp_ = SDL_GetTicksNS();
@@ -7780,10 +7945,10 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         g_cur_fs_hash = last_hash;
     }
-    // Video > Advanced: Bloom off: the bloom's draws (bloom_scale.h) clear their images instead, so the glow added over
+    // Video > Advanced: Bloom off (0%): the bloom's draws (bloom_scale.h) clear their images instead, so the glow added over
     // the scene is black; Depth of field off: the distance blur's draw (fs f7731492223eb16a, blended over the distant
     // pixels) is skipped.
-    if (!g_settings.bloom) {
+    if (g_settings.bloom == 0) {
         bool bloom = false;
         for (int i = 0; i < st.rt.ncolor; i++) {
             NvnTexture *t = st.rt.color[i];
@@ -7811,7 +7976,8 @@ static void draw_(CmdRec *r, bool indexed) {
     static unsigned map_last_fine, map_last_coarse, map_same;  // (the previous map frame's, and frames unchanged since)
     static unsigned map_whole_fine;  // (the held picture's)
     NvnTexture *rt0 = st.rt.ncolor > 0 ? st.rt.color[0] : NULL;
-    if (!g_settings.map_zoom_blur && rt0 && rt0->target == 1 && rt0->width == 2250 && rt0->height == 1080 &&
+    bool zoom_blur = g_settings.map_zoom_blur;  // (with Mirrored world: map_blur_mirror)
+    if (!zoom_blur && rt0 && rt0->target == 1 && rt0->width == 2250 && rt0->height == 1080 &&
         pr->fi->ntex > 0) {  // (a tile of the map's picture: finer than the coarsest level's 135x135)
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[0]);
         if (map_target_frame != renderer_present_count()) map_fine = map_coarse = 0;
@@ -7819,13 +7985,15 @@ static void draw_(CmdRec *r, bool indexed) {
         if (t && t->width == t->height && t->width >= 300) map_fine += t->width >= 3000 ? 4 : 1;
         else if (t && t->width == t->height && t->width >= 64) map_coarse++;
     }
+    bool map_terrain = false;  // (this draw puts the terrain picture on screen: map_background_before_cursor)
     if (g_cur_fs_hash == UINT64_C(0xc94630386244616e) && pr->fi->ntex > 0) {
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[0]);
         if (t && t->width == 2250 && t->height == 1080) {
+            map_terrain = true;
             if (map_frame + 1 != renderer_present_count() && map_frame != renderer_present_count())
                 map_hold.valid = false, map_whole_fine = 0;  // (the map just opened: not last visit's picture)
             map_frame = renderer_present_count();
-            if (!g_settings.map_zoom_blur && map_target_frame == map_frame) {
+            if (!zoom_blur && map_target_frame == map_frame) {
                 TexBackend *b = vk_tex(map_target, true);
                 if (b && b->image && b->samples == 1 && b->levels >= 1 && b->layers >= 1) {
                     map_same = map_fine == map_last_fine && map_coarse == map_last_coarse ? map_same + 1 : 0;
@@ -7840,14 +8008,14 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
     }
-    if (!g_settings.map_zoom_blur && map_frame == renderer_present_count() && pr->fi->ntex == 2) {
+    if (!zoom_blur && map_frame == renderer_present_count() && pr->fi->ntex == 2) {
         NvnTexture *t = shader_texture_object(1, &pr->fi->tex[0]), *m = shader_texture_object(1, &pr->fi->tex[1]);
         if (t && m && t->width == 1280 && t->height == 720 && m->width == m->height && m->width <= 256) {
             stat_skipped++;
             return;
         }
     }
-    if (!g_settings.map_zoom_blur && (g_cur_fs_hash == UINT64_C(0x6da1591e7d7e6726) ||
+    if (!zoom_blur && (g_cur_fs_hash == UINT64_C(0x6da1591e7d7e6726) ||
         g_cur_fs_hash == UINT64_C(0xdfddd20310007579)) &&
         (map_frame == renderer_present_count() || framepace_map_ui())) { stat_skipped++; return; }
     // Ambient occlusion off: clear the 400x225 HBAO target to 1.0 (unoccluded) on the final blur pass and skip
@@ -7889,7 +8057,11 @@ static void draw_(CmdRec *r, bool indexed) {
             st.rt_dirty = true;
         }
     }
-    map_background_before_cursor();
+    map_background_before_cursor(map_terrain);
+    map_terrain_draw = map_terrain;
+    if (zoom_blur && rt_mirror()) map_blur_mirror(pr, map_frame == renderer_present_count());
+    minimap_terrain_draw = minimap_mirror_capture(pr);
+    pause_link_mirror(pr, r);
     if (g_debug_frame) { debug_draw(pr, r, indexed); ps.dbg_draws++; }
     {   // (debugging) SAVAGEWIND_LOG_FS_CB=<fs hash>:<k>:<first float>:<count>: each frame, those floats of fragment cbuf k
         // (c[k], as the debug frame's fcb<k>) at the first draw of that shader: a parameter's course over a scripted walk
@@ -7998,7 +8170,12 @@ static void draw_(CmdRec *r, bool indexed) {
         prof_feedback_resolve += now - prof_stage_start;
         prof_stage_start = now;
     }
-    if ((vk_hdr_game_enabled() || !g_settings.tone_mapper) && pr->fi && pr->fi->ntex == 2 && !pr->hdr && !pr->hdr_tried)
+    // HDR replacement shader is needed in SDR mode when: tone mapper is off (the replacement shader
+    // does the bypass), or when bloom strength is scaled (not 0%, not 100%). At bloom=0% with tone
+    // mapper on, the bloom targets are cleared instead and the replacement shader is not loaded.
+    bool bloom_needs_shader = g_settings.bloom != 0 && g_settings.bloom != 100;
+    bool hdr_replacement_needed = vk_hdr_game_enabled() || !g_settings.tone_mapper || bloom_needs_shader;
+    if (hdr_replacement_needed && pr->fi && pr->fi->ntex == 2 && !pr->hdr && !pr->hdr_tried)
         hdr_make_tonemap_prog(pr);
     // (ray traced reflections: the lit scene of this frame, kept for the next frame's rays to take colours from, once
     //  the draw that composites it into the final image comes)
@@ -8018,7 +8195,7 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     scene_post(pr, r);
-    if (pr->hdr && (vk_hdr_game_enabled() || !g_settings.tone_mapper)) pr = pr->hdr;  // (the game's tonemap draw: HDR or tone mapper off)
+    if (pr->hdr && (vk_hdr_game_enabled() || !g_settings.tone_mapper || bloom_needs_shader)) pr = pr->hdr;  // (the game's tonemap draw: HDR, tone mapper off, or adjustable bloom)
     fg_draw(pr, r);
     if (fbk.snap_mask) {
         snap_reason = "draw-depthwrite";
@@ -8354,7 +8531,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // Map zoom blur off: on a zoom the map's terrain capture (2250x1080) fades the old level's tiles out and the new
     // level's in (fs 10e88719ecc264ca, alpha-blended), over the coarsest level magnified many times: the blur seen in
     // the zoom. Those tiles are drawn opaque instead (colour only; the capture's alpha is left as it is).
-    if (!g_settings.map_zoom_blur && g_cur_fs_hash == UINT64_C(0x10e88719ecc264ca) && st.rt.color[0] &&
+    if (!zoom_blur && g_cur_fs_hash == UINT64_C(0x10e88719ecc264ca) && st.rt.color[0] &&
         st.rt.color[0]->target == 1 && st.rt.color[0]->width == 2250 && st.rt.color[0]->height == 1080) {
         k.s.blend_on &= (uint8_t)~1u;
         k.s.write_mask[0] &= 0x7;
@@ -9281,24 +9458,132 @@ static VkPipeline post_pipeline(const char *fs, VkFormat fmt) {
 // Post image `i` at w x h in format f (kept until the size or format changes). 0, 1: SMAA edges / weights, 2: SMAA
 // output, 3, 4: FSR EASU / RCAS of the presented image; 5, 6: FSR EASU / RCAS of the 3D scene, 7: its CAS
 // sharpening (scene_post), 32: its colour grading, 33: the map background before cursor UI, 34: its DLSS output,
-// 35: DLSS's motion vectors (dlss_scene).
-enum { POST_IMAGES = 38 };  // (mvec: 8 the object vectors, 9 the debug view, 10 the motion vectors, 11 / 12 TAA's
+// 35: DLSS's motion vectors (dlss_scene); Mirrored world's flipped copies: 38 the scene's (scene_post), 41 the world
+// map's, 42 the minimap's (map_mirror_image), 39 / 40 the map zoom blur's and frame generation's (map_blur_mirror,
+// vk_fg_generate), 43 / 44 the pause menu without and with Link (pause_link_mirror).
+enum { POST_IMAGES = 45 };  // (mvec: 8 the object vectors, 9 the debug view, 10 the motion vectors, 11 / 12 TAA's
                             //  history; FSR 3: 13 its output, 14 the depth, 15 the reactive mask; 16-31 TAA: mvec_taa; 36-37 GTAO)
 static TexBackend *post_image_ex(int i, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags extra);
 static TexBackend *post_image(int i, uint32_t w, uint32_t h, VkFormat f) { return post_image_ex(i, w, h, f, 0); }
+// Gameplay > Mirrored world: whether a mirrored blit can read and write image `b` (one sample, colour, a format the
+// GPU blits from and to)
+static bool mirror_blit_ok(const TexBackend *b) {
+    if (!b || !b->image || b->samples != 1 || b->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return false;
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
+    VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    return (fp.optimalTilingFeatures & blit) == blit;
+}
+// ... and that blit: all of `src` onto all of `dst`, left and right swapped (both in the general layout, outside a pass)
+static void mirror_blit(VkCommandBuffer cb, const TexBackend *src, const TexBackend *dst) {
+    vk_full_barrier(cb);
+    int32_t sw = (int32_t)src->width, sh = (int32_t)src->height, dw = (int32_t)dst->width, dh = (int32_t)dst->height;
+    VkImageBlit flip = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .srcOffsets = {{sw, 0, 0}, {0, sh, 1}},  // (x reversed: the blit mirrors)
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstOffsets = {{0, 0, 0}, {dw, dh, 1}}
+    };
+    rec_CmdBlitImage(cb, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &flip, VK_FILTER_NEAREST);
+    vk_full_barrier(cb);
+}
+// Image `b` flipped left to right in place, through post image `slot` (the mirrored blit there, copied back): about
+// its centre, where the map's 16:9 layout is centred at every window shape (the minimap's capture: where Link is).
+// False: left as it was.
+static bool map_mirror_image(TexBackend *b, int slot) {
+    if (!mirror_blit_ok(b)) return false;
+    vk_end_pass();
+    TexBackend *m = post_image_ex(slot, b->width, b->height, b->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!m) return false;
+    VkCommandBuffer cb = vk_cmd();
+    mirror_blit(cb, b, m);
+    VkImageCopy back = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                        .extent = {b->width, b->height, 1}};
+    rec_CmdCopyImage(cb, m->image, VK_IMAGE_LAYOUT_GENERAL, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &back);
+    vk_full_barrier(cb);
+    vk_dyn_forget();
+    return true;
+}
+
+// Gameplay > Mirrored world, the pause menu: Link's model there is a scene of its own (G-buffer, light, bloom) over a copy
+// of the menu's background, put back into the final image by one full-screen draw (with the scene's depth bound) before
+// any of the menu's panes. The background is the world's last picture, flipped already, and the panes aren't flipped, so
+// only he is: the image is kept before that draw, and at the next one he is drawn again over it, flipped about the
+// image's middle (pause_link.frag): the game was made to draw him as far to the other side (rt_persp_offset), so he lands
+// in his own place on every window, with nothing of what he holds missing. That draw is told by both images' format (the
+// scene's own full-screen passes use others). Not a scene_composite: its source is not at the scene's resolution.
+static void pause_link_copy(VkCommandBuffer cb, const TexBackend *from, const TexBackend *to) {
+    VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                     .extent = {from->width, from->height, 1}};
+    vk_full_barrier(cb);
+    rec_CmdCopyImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vk_full_barrier(cb);
+}
+static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
+                      bool clear);
+static void pause_link_mirror(Prog *pr, CmdRec *r) {
+    static uint64_t frame = UINT64_MAX;  // (the frame the background was kept in, the model's draw just made)
+    static TexBackend *image, *depth;
+    if (frame != UINT64_MAX) {
+        bool now = frame == renderer_present_count();
+        frame = UINT64_MAX;
+        TexBackend *bg = now ? post_image_ex(43, image->width, image->height, image->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT) : NULL;
+        TexBackend *all = bg ? post_image_ex(44, image->width, image->height, image->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT) : NULL;
+        if (all) {
+            vk_end_pass();
+            VkCommandBuffer cb = vk_cmd();
+            pause_link_copy(cb, image, all);
+            static const VkComponentMapping id = {0};
+            VkImageView src[3] = {post_view(all), post_view(bg),
+                                  vk_image_view(depth, VK_IMAGE_VIEW_TYPE_2D, depth->format, 0, 1, 0, 1, id, VK_IMAGE_ASPECT_DEPTH_BIT)};
+            const float pc[8] = {0, 0, 0, 0, (float)image->width, (float)image->height, 0, 0};
+            post_pass(cb, "pause_link.frag", src, 3, image, pc, false);
+            vk_full_barrier(cb);
+            vk_dyn_forget();
+            st.rt_dirty = true;
+        }
+    }
+    if (!rt_mirror() || !rt_pause_link_flipped() || r->x[2] > 6 || st.rt.ncolor != 1 || !st.rt.depth) return;
+    NvnTexture *rt = st.rt.color[0];
+    if (!rt || rt->target != 1 || rt->width != 1920 || rt->height != 1080 || rt->format != 0x3d || vk_texture_scale_group(rt) != RS_OUT ||
+        st.viewport[0][2] < 1920 || pr->fi->ntex != 1) return;
+    NvnTexture *t = shader_texture_object(1, &pr->fi->tex[0]);
+    if (!t || t == rt || t->addr == rt->addr || t->width != 1920 || t->height != 1080 || t->format != 0x3d) return;
+    TexBackend *b = vk_tex(rt, true), *d = vk_tex(st.rt.depth, true);
+    if (!b || !b->image || b->samples != 1 || !d || !d->image || d->samples != 1 || !(d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return;
+    vk_end_pass();
+    TexBackend *bg = post_image_ex(43, b->width, b->height, b->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (!bg) return;
+    pause_link_copy(vk_cmd(), b, bg);
+    st.rt_dirty = true;
+    image = b, depth = d, frame = renderer_present_count();
+}
+
 // Keep the map's decorative refraction separate from its interactive UI.
 // The 830x160 caption capture precedes the cursor's arrows and text. At that
 // point the main target still contains only the map and its world markers.
-static void map_background_before_cursor(void) {
+// Gameplay > Mirrored world: AppMap's terrain quad (terrain: fs c94630386244616e
+// drawing the 2250x1080 picture) is the first thing on the main target. At the
+// next draw, before any icon, label or the cursor, the target is flipped so the
+// terrain matches the mirrored world; what is drawn over it stays unflipped (its
+// markers moved to their mirrored places instead: hud_patch, HUD_MAP), and the
+// caption capture below already sees the flipped map.
+static void map_background_before_cursor(bool terrain) {
     if (pc_vr_enabled()) return;
     uint64_t frame = renderer_present_count();
     if (!g_site.pause_state || LD32(g_site.pause_state) != 2) {
         map_background_target = NULL; map_background_main_frame = map_background_frame = UINT64_MAX;
+        map_mirror_target = NULL; map_mirror_frame = map_mirrored_frame = UINT64_MAX;
         return;
+    }
+    if (!terrain && map_mirror_frame == frame) {
+        map_mirror_frame = UINT64_MAX;  // (tried once: later draws are over the terrain)
+        if (map_mirror_image(map_mirror_target->backend, 41)) map_mirrored_frame = frame;
     }
     NvnTexture *rt = st.rt.ncolor == 1 ? st.rt.color[0] : NULL;
     if (!rt) return;
     if (rt->width == 1920 && rt->height == 1080 && rt->backend) {
+        if (terrain && rt_mirror()) { map_mirror_target = rt; map_mirror_frame = frame; }
         map_background_target = rt; map_background_main_frame = frame; return;
     }
     if (rt->width != 830 || rt->height != 160 || !map_background_target ||
@@ -9807,10 +10092,11 @@ static void scene_post(Prog *pr, CmdRec *r) {
         grade_frame = renderer_present_count();
         grade = grade_wanted(&lut, gpc);
     }
+    bool mirror = rt_mirror();
     bool fsr3 = fsr_on && rt_fsr3() && mvec_enabled();  // (FSR 3 / 4: their own sharpening, RCAS, in place of CAS)
     bool xess = fsr_on && rt_xess() && mvec_enabled();  // (XeSS: the same inputs, its own anti-aliasing)
     if (!fsr3 && !xess && !dlss) rt_jitter_set_phases(8);  // (theirs: set by fsr3_scene, dlss_scene)
-    if (!dlss && !fsr && !cas && !taa && !fsr3 && !xess && !grade && !ao) return;
+    if (!dlss && !fsr && !cas && !taa && !fsr3 && !xess && !grade && !ao && !mirror) return;
     NvnTexture *t = scene_composite(pr, r), *rt = st.rt.ncolor ? st.rt.color[0] : NULL;
     if (!t) return;
     const float *vp = st.viewport[0];
@@ -9835,7 +10121,7 @@ static void scene_post(Prog *pr, CmdRec *r) {
         TexBackend *ao_db = NULL;
         float ao_inv_proj[16], ao_near = 0, ao_far = 0;
         bool ao_ok = ao && scene_camera_and_depth(b->width, b->height, &ao_db, ao_inv_proj, &ao_near, &ao_far);
-        if (!up && !dlss && !cas && !taa && !fsr3 && !xess && !grade && !ao_ok) return;
+        if (!up && !dlss && !cas && !taa && !fsr3 && !xess && !grade && !ao_ok && !mirror) return;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, b->format, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) return;
@@ -9876,7 +10162,7 @@ static void scene_post(Prog *pr, CmdRec *r) {
             out = f3;
             w = ow; h = oh;
             up = cas = false;
-        } else if (!up && !dlss && !cas && !taa && !grade && !ao_ok) {
+        } else if (!up && !dlss && !cas && !taa && !grade && !ao_ok && !mirror) {
             // (xess is not in this test: when it is the mode in use, frs3_scene returning nothing means the frame had
             // no motion vectors yet - the first one after switching to it - and the game's own composite is drawn
             // instead. Leaving the function here with no output image set crashed on the next draw that sampled the
@@ -9922,6 +10208,19 @@ static void scene_post(Prog *pr, CmdRec *r) {
             post_pass(cb, taa ? "rcas.frag" : "cas.frag", ci, 1, c, pc, false);
             out = c;
         }
+        // Mirrored world: the finished scene flipped left to right, a mirrored blit into post image 38. Last, so that
+        // TAA, DLSS, FSR 3 / 4 and XeSS take the game's unflipped scene with its unflipped depth and motion vectors and
+        // keep their history as it is (the game's target and the upscalers' outputs left as they are). A format the GPU
+        // can't blit: the scene unflipped, this frame.
+        if (mirror) {
+            TexBackend *from = out ? out : in;
+            TexBackend *m = post_image_ex(38, w, h, from->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+            if (m && mirror_blit_ok(from) && mirror_blit_ok(m)) {
+                gp_mark(cb, "mirrored world");
+                mirror_blit(cb, from, m);
+                out = m;
+            }
+        }
         vk_full_barrier(cb);
         {   // (debug) SAVAGEWIND_SCENE_POST_DUMP=<frame> (counted as SAVAGEWIND_SHOT_AT): that frame's scene, its EASU
             // and its RCAS output
@@ -9947,11 +10246,14 @@ static void scene_post(Prog *pr, CmdRec *r) {
         static uint32_t lw, lh, low, loh;
         static int lcas = -1, lgrade = -1;
         static bool ltaa, lf3;
+        static int lups = -1;  // (FSR 3, FSR 4 and XeSS all go through f3: a switch between them at one size is logged too, #1610)
+        int ups = f3 ? (int)g_settings.upscaler : -1;
         if (b->width != lw || b->height != lh || w != low || h != loh || g_settings.sharpening != lcas || !!taa != ltaa ||
-            !!f3 != lf3 || grade != lgrade)
+            !!f3 != lf3 || grade != lgrade || ups != lups)
             LOG("[post] scene %ux%u%s%s%s%s -> %ux%u%s (format %d)\n", b->width, b->height, grade ? " graded" : "",
-                taa ? " taa" : "", dlss ? " dlss" : up ? " fsr1" : "", f3 ? " fsr3" : "", w, h, cas ? taa ? " rcas" : " cas" : "", b->format);
-        lw = b->width; lh = b->height; low = w; loh = h; lcas = g_settings.sharpening; ltaa = !!taa; lf3 = !!f3; lgrade = grade;
+                taa ? " taa" : "", dlss ? " dlss" : up ? " fsr1" : "",
+                !f3 ? "" : ups == UPSCALE_FSR4 ? " fsr4" : ups == UPSCALE_XESS ? " xess" : " fsr3", w, h, cas ? taa ? " rcas" : " cas" : "", b->format);
+        lw = b->width; lh = b->height; low = w; loh = h; lcas = g_settings.sharpening; ltaa = !!taa; lf3 = !!f3; lgrade = grade; lups = ups;
         return;
     }
 }
@@ -9993,7 +10295,8 @@ static struct {
 // Its own images (with storage use, which post_image's lack): 0 the HUD-less copy, 1 motion vectors, 2..4 the
 // interpolated frames (DLSS's multi frame generation: up to 3)
 static TexBackend *fg_image(int i, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags usage) {
-    static TexBackend img[5];
+    static TexBackend img[7];  // (0 the HUD-less copy, 1 the camera's motion vectors, 2-4 the generated frames, 5 / 6 the
+                               //  final and HUD-less images unflipped with Mirrored world: vk_fg_generate)
     TexBackend *d = &img[i];
     if (d->image && (d->width != w || d->height != h || d->format != f)) {
         vk_views_forget(d);
@@ -10345,13 +10648,30 @@ int vk_fg_generate(NvnTexture *t, TexBackend *b, TexBackend **gens) {
             int n = dlss ? frame_gen_mult(FG_DLSS) - 1 : 1;
             TexBackend *outs[3];
             for (int k = 0; k < n; k++)
-                outs[k] = fg_image(2 + k, b->width, b->height, unorm_of(b->format), VK_IMAGE_USAGE_STORAGE_BIT);
+                outs[k] = fg_image(2 + k, b->width, b->height, unorm_of(b->format),
+                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
             TexBackend *o = outs[0];
+            // Mirrored world: the final and HUD-less images are flipped (scene_post, after the upscalers), the scene's
+            // depth, the motion vectors and the camera aren't. Generation runs on copies of the two flipped back (fg
+            // images 5 and 6, a mirrored blit each), all of it as the game made it, and what it makes is flipped after
+            // (mirrored): no motion vector or matrix changes. A format the GPU can't blit: generated as it was.
+            TexBackend *color = b, *hudless = hl;
+            bool mirrored = false;
+            if (rt_mirror()) {
+                TexBackend *uc = fg_image(5, b->width, b->height, b->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                TexBackend *uh = fg_image(6, hl->width, hl->height, hl->format, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+                if (mirror_blit_ok(b) && mirror_blit_ok(uc) && mirror_blit_ok(hl) && mirror_blit_ok(uh)) {
+                    gp_mark(cb, "frame generation: mirrored world, inputs unflipped");
+                    mirror_blit(cb, b, uc);
+                    mirror_blit(cb, hl, uh);
+                    color = uc, hudless = uh, mirrored = true;
+                }
+            }
             FgConfig cfg = {b->width, b->height, db->width, db->height, unorm_of(b->format), unorm_of(hl->format), false};
             static int dbg = -1;
             if (dbg < 0) dbg = getenv("SAVAGEWIND_FG_DEBUG_VIEW") != NULL;
-            FgFrame f = {.color = {b->image, unorm_of(b->format), b->width, b->height},
-                         .hudless = {hl->image, unorm_of(hl->format), hl->width, hl->height},
+            FgFrame f = {.color = {color->image, unorm_of(color->format), color->width, color->height},
+                         .hudless = {hudless->image, unorm_of(hudless->format), hudless->width, hudless->height},
                          .depth = {db->image, db->format, db->width, db->height},
                          .motion = {mv->image, mv->format, mv->width, mv->height},
                          .out = {o->image, o->format, o->width, o->height},
@@ -10373,10 +10693,11 @@ int vk_fg_generate(NvnTexture *t, TexBackend *b, TexBackend **gens) {
             if (test == 2) {
                 outs[0] = hl, n = 1;
                 ok = true;
+                mirrored = false;  // (hl itself, flipped already)
             } else if (dlss) {
                 // NVIDIA DLSS Frame Generation (dlss.c): the same inputs, and the camera's matrices. NGX records into cb
                 // on the recorder thread, in its turn, as FidelityFX does below (dlss.c dlssg_run)
-                DlssgFrame d = {.color = b, .hudless = hl, .view_format = unorm_of(b->format), .depth = db, .motion = mv,
+                DlssgFrame d = {.color = color, .hudless = hudless, .view_format = unorm_of(b->format), .depth = db, .motion = mv,
                                 .out = {outs[0], outs[n > 1 ? 1 : 0], outs[n > 2 ? 2 : 0]}, .count = n,
                                 .ysign = fg_ysign(), .gl_depth = nvn_depth_mode() == 0, .near_ = f.near_, .far_ = f.far_, .fovy = f.fovy,
                                 .reset = reset};
@@ -10398,6 +10719,11 @@ int vk_fg_generate(NvnTexture *t, TexBackend *b, TexBackend **gens) {
                 ok = true;
             }
             vk_full_barrier(cb);
+            if (ok && mirrored) {  // (in place, through post image 40: the frames generated unflipped, as presented)
+                gp_mark(cb, "frame generation: mirrored world, outputs flipped");
+                for (int k = 0; k < n; k++) map_mirror_image(outs[k], 40);
+                cb = vk_cmd();
+            }
             gp_mark(cb, "frame generation: done");
             vk_dyn_forget();
             if (ok) {
@@ -11227,10 +11553,11 @@ static void exec_list(uint64_t handle, int depth) {
         }
         case CMD_UI_SCOPE:
             fast_draw.valid = false;
-            if ((r->x[0] & ~1ull) == NVN_UI_PANE_X) { marker_pane_x = r->f[0]; marker_on_screen = r->x[0] & 1; break; }
-            marker_pane_x = 0, marker_on_screen = false;  // (a layout's own scope: no pane's offset of another layout)
+            if ((r->x[0] & ~1ull) == NVN_UI_PANE_X) { marker_pane_x = r->f[0], marker_pane_y = r->f[1]; marker_on_screen = r->x[0] & 1; break; }
+            marker_pane_x = marker_pane_y = 0, marker_on_screen = false;  // (a layout's own scope: no pane's offset of another layout)
             if (r->x[0]) hud_scope_enter(&hud_scope, (unsigned)r->x[0]);
             else hud_scope_leave(&hud_scope);
+            if (r->x[0] & HUD_MIRROR) hud_mirror_anchor = hud_anchor_float(r->x[1]);
             break;
         case CMD_BIND_PROGRAM: {
             NvnProgram *np = (NvnProgram *)(uintptr_t)r->x[0];
@@ -11282,7 +11609,7 @@ static void exec_list(uint64_t handle, int depth) {
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
                 uint64_t s = r->x[0] + i;
                 if (memcmp(&st.vbuf[s], (uint8_t *)x + i * 16, 16)) {
-                    memcpy(&st.vbuf[s], (uint8_t *)x + i * 16, 16);
+                    nvn_bind_ranges(&st.vbuf[s], (uint8_t *)x + i * 16, 1, "vertex", 0, s);
                     vbuf_slot_gen[s]++;
                     changed = true;
                 }
@@ -11295,7 +11622,7 @@ static void exec_list(uint64_t handle, int depth) {
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++) {
                 Range *dst = &st.ubuf[r->x[0]][r->x[1] + i];
                 if (memcmp(dst, (uint8_t *)x + i * 16, 16)) {
-                    memcpy(dst, (uint8_t *)x + i * 16, 16);
+                    nvn_bind_ranges(dst, (uint8_t *)x + i * 16, 1, "constant", r->x[0], r->x[1] + i);
                     changed = true;
                 }
             }
@@ -11316,7 +11643,7 @@ static void exec_list(uint64_t handle, int depth) {
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 16 && r->x[0] < 6; i++) {
                 Range *dst = &st.sbuf[r->x[0]][r->x[1] + i];
                 if (memcmp(dst, (uint8_t *)x + i * 16, 16)) {
-                    memcpy(dst, (uint8_t *)x + i * 16, 16);
+                    nvn_bind_ranges(dst, (uint8_t *)x + i * 16, 1, "storage", r->x[0], r->x[1] + i);
                     changed = true;
                 }
             }

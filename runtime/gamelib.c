@@ -1,6 +1,7 @@
 // Loads the recompiled game code library (runtime/gamelib.h).
 #include "gamelib.h"
 
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,9 +17,11 @@
 #include "game_sites.h"
 #include "pc_vr_gamelib.h"
 #include "paths.h"
+#include "platform.h"
 #include "rt.h"
 #include "settings.h"
 
+extern int simd_fma_unfused;
 static const GameLibTables *g_tables;
 static char g_error[256];
 
@@ -119,7 +122,7 @@ static bool id_matches(const char *lib) {
 bool gamelib_other_cpu(const char *game_dir) {
 #ifdef GAMELIB_ID_COMPAT
     char lib[1100], id[128];
-    snprintf(lib, sizeof lib, "%s/%s", game_dir, GAMELIB_NAME);
+    snprintf(lib, sizeof lib, "%s/%s", rt_game_code_dir(game_dir), GAMELIB_NAME);
     return read_id(lib, id) && !strcmp(id, gamelib_compat() ? GAMELIB_ID : GAMELIB_ID_COMPAT);
 #else
     (void)game_dir;
@@ -174,7 +177,7 @@ static bool lib_intact(const char *p) {
 
 bool gamelib_damaged(const char *game_dir) {
     char lib[1100];
-    snprintf(lib, sizeof lib, "%s/%s", game_dir, GAMELIB_NAME);
+    snprintf(lib, sizeof lib, "%s/%s", rt_game_code_dir(game_dir), GAMELIB_NAME);
     return exists(lib) && id_matches(lib) && !lib_intact(lib);
 }
 
@@ -186,7 +189,7 @@ static int candidates(const char *game_dir, char out[3][1100]) {
     char exe_side[1024];
     if (rt_resource(GAMELIB_NAME, NULL, exe_side, sizeof exe_side) && exists(exe_side))
         snprintf(out[n++], 1100, "%s", exe_side);
-    if (game_dir) snprintf(out[n++], 1100, "%s/%s", game_dir, GAMELIB_NAME);
+    if (game_dir) snprintf(out[n++], 1100, "%s/%s", rt_game_code_dir(game_dir), GAMELIB_NAME);
     return n;
 }
 
@@ -197,6 +200,45 @@ bool gamelib_present(const char *game_dir) {
     for (int i = 0; i < n; i++)
         if (exists(c[i]) && id_matches(c[i]) && lib_intact(c[i])) return true;
     return false;
+}
+
+// The game code (over 200 MB) and this program are read from the disk page by page, as each function first runs: on a
+// hard drive ~10 ms each time, on whatever thread runs it, so the first minutes after the PC starts stopped for every
+// new place and enemy (#1580). A thread reads them ahead, in file order (a couple of seconds), while the game starts.
+// They go to the system's file cache, which gives the memory back when something else needs it.
+static void *warm_thread(void *lib) {
+    uint64_t t0 = plat_now_ns(), total = 0;
+#ifdef _WIN32
+    HMODULE mod[2] = {(HMODULE)lib, GetModuleHandleW(NULL)};
+    for (int i = 0; i < 2; i++) {
+        const IMAGE_DOS_HEADER *dos = (const void *)mod[i];
+        size_t size = ((const IMAGE_NT_HEADERS *)((const char *)mod[i] + dos->e_lfanew))->OptionalHeader.SizeOfImage;
+        for (size_t at = 0; at < size; at += 4u << 20) {  // (in pieces, so the game's own reads get their turn)
+            WIN32_MEMORY_RANGE_ENTRY r = {(char *)mod[i] + at, size - at < 4u << 20 ? size - at : 4u << 20};
+            if (!PrefetchVirtualMemory(GetCurrentProcess(), 1, &r, 0)) break;
+            total += r.NumberOfBytes;
+        }
+    }
+#else
+    char *path = lib, *buf = malloc(1u << 20);
+    FILE *f = fopen(path, "rb");
+    for (size_t n; f && buf && (n = fread(buf, 1, 1u << 20, f)) > 0;) total += n;
+    if (f) fclose(f);
+    free(buf);
+    free(path);
+#endif
+    LOG("[gamelib] %llu MB of code read ahead in %.0f ms\n", (unsigned long long)(total >> 20), (plat_now_ns() - t0) / 1e6);
+    return NULL;
+}
+
+static void warm(const char *path) {
+#ifdef _WIN32
+    void *arg = LoadLibraryA(path);  // (the one open_lib loaded: never unloaded)
+#else
+    void *arg = strdup(path);
+#endif
+    pthread_t t;
+    if (arg && pthread_create(&t, NULL, warm_thread, arg) == 0) pthread_detach(t);
 }
 
 static const GameLibTables *open_lib(const char *path) {
@@ -215,6 +257,13 @@ static const GameLibTables *open_lib(const char *path) {
         snprintf(g_error, sizeof g_error, "%s was built for another version", path);
         return NULL;  // (left loaded: nothing of it runs)
     }
+    return t;
+}
+
+const GameLibTables *gamelib_open_mod(const char *path, char *why, size_t why_size) {
+    const GameLibTables *t = open_lib(path);
+    if (!t) snprintf(why, why_size, "%s", g_error);
+    else if (t->fma_unfused) *t->fma_unfused = simd_fma_unfused;
     return t;
 }
 
@@ -241,6 +290,7 @@ bool gamelib_load(const char *game_dir, char *why, size_t why_size) {
             g_tables = open_lib(c[i]);
             if (g_tables && !take_sites(g_tables)) g_tables = NULL;
             if (g_tables) {
+                warm(c[i]);
                 LOG("[gamelib] %s (game version %s, %u sites)\n", c[i], g_game_version, *g_tables->nsites);
 #ifdef GAMELIB_ID_COMPAT
                 LOG("[gamelib] target: %s\n", gamelib_compat() ? "compatible (" GAMELIB_ARCH_COMPAT

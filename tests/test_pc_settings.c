@@ -18,6 +18,8 @@ bool framepace_dialogue_ui(void) { return false; }
 bool input_cam_live(void) { return false; }
 static bool g_rt_card = true;
 bool rtr_supported(void) { return g_rt_card; }  // (settings.c: the ray-traced presets are offered with it)
+uint64_t rt_log_bytes;  // (rt.h's LOG: runtime/dispatch.c)
+void rt_log_capped(void) {}
 
 int main(int argc, char **argv) {
     assert(argc == 6);
@@ -97,8 +99,10 @@ int main(int argc, char **argv) {
     graphics_preset_apply(GPRESET_POTATO);
     assert(!g_settings.grass && !g_settings.lens_flare && g_settings.sharpening == 8);
     assert(graphics_preset_current() == GPRESET_POTATO);
-    assert(!g_settings.bloom && !g_settings.depth_of_field && !g_settings.ambient_occlusion && !g_settings.light_shafts &&
+    assert(g_settings.bloom == 0 && !g_settings.depth_of_field && !g_settings.ambient_occlusion && !g_settings.light_shafts &&
            !g_settings.local_lights && !g_settings.tone_mapper && !g_settings.rt);
+    // Potato: no field misalignment after bloom->int conversion (anisotropy/antialias/render_scale)
+    assert(g_settings.anisotropy == 0 && g_settings.antialias == AA_OFF && g_settings.render_scale == RSCALE_50);
     graphics_preset_apply(GPRESET_HIGH);
     assert(g_settings.grass && g_settings.lens_flare && graphics_preset_current() == GPRESET_HIGH);
     assert(g_settings.ambient_occlusion && g_settings.light_shafts && g_settings.local_lights && g_settings.tone_mapper);
@@ -108,6 +112,12 @@ int main(int argc, char **argv) {
     graphics_preset_apply(GPRESET_SAVAGE);
     assert(!g_settings.fixed_lod && g_settings.render_scale == RSCALE_100 && !g_settings.rt);
     assert(graphics_preset_current() == GPRESET_SAVAGE);
+    // Handheld: no field misalignment after bloom->int conversion
+    const int keep_lod_bias = g_settings.tex_lod_bias;  // (this preset's own; the next boot checks the file's)
+    graphics_preset_apply(GPRESET_HANDHELD);
+    assert(g_settings.bloom == 100 && g_settings.anisotropy == 1 && g_settings.antialias == AA_OFF &&
+           g_settings.render_scale == RSCALE_100 && !g_settings.rt);
+    g_settings.tex_lod_bias = keep_lod_bias;
     graphics_preset_apply(GPRESET_SAVAGE_RT);
     assert(g_settings.rt && g_settings.rt_opaque && g_settings.rt_indirect && g_settings.rt_offscreen &&
            g_settings.rt_samples == 3 && g_settings.rt_resolution == 1 && g_settings.rt_distance == 2 && !g_settings.fixed_lod);
@@ -127,6 +137,20 @@ int main(int argc, char **argv) {
     graphics_preset_apply(GPRESET_HIGH);
     assert(!g_settings.rt && graphics_preset_current() == GPRESET_HIGH);
     g_rt_card = true;
+    // every Draw distance level comes back from the file; of the presets only Savage and Savage RT pick High
+    const Settings keep_all = g_settings;
+    for (int d = 0; d < DRAWDIST_COUNT; d++) {
+        g_settings.draw_distance = d;
+        settings_save();
+        g_settings.draw_distance = DRAWDIST_ORIGINAL, g_loaded = false;  // (read again, as at the next boot)
+        settings_load();
+        assert(g_settings.draw_distance == d);
+    }
+    for (int p = 0; p < GPRESET_COUNT; p++) {
+        graphics_preset_apply(p);
+        assert((g_settings.draw_distance == DRAWDIST_HIGH) == (p == GPRESET_SAVAGE || p == GPRESET_SAVAGE_RT));
+    }
+    g_settings = keep_all;
     g_settings.tone_mapper = keep_tone_mapper;
     g_settings.grass_quads = false;
     settings_save();

@@ -34,6 +34,7 @@
 extern "C" bool vk_imgui_backend_init(void);  // runtime/nvn/vulkan/imgui_glue.cpp
 extern "C" bool vram_query_mb(int *total_mb, int *budget_mb);  // runtime/nvn/vulkan/vram.c
 extern "C" void rec_queue_lock(void), rec_queue_unlock(void);  // (runtime/nvn/vulkan/record.c)
+extern "C" const char *vk_cache_dir(void);  // runtime/nvn/vulkan/shaders.c
 #endif
 extern "C" bool vk_feedback_once(void);  // runtime/nvn/vulkan/exec.c (Video > Scene copies; Vulkan only)
 
@@ -54,6 +55,8 @@ bool rtr_started_with(void);
 #include "../gamelib.h"
 #include "../quick_inventory_sort.h"
 #include "../quick_drop.h"
+#include "../tilinkbeats.h"
+#include "tilinkbeats_ui.h"
 #include "../ui/quick_inventory_layout.h"
 #include "../nvn/glyphs.h"
 #include "../color_grade.h"
@@ -590,8 +593,23 @@ static float font_bake_for(float scale) {
     float k = ceilf(scale * 4 - 0.01f) / 4;
     return k < 1 ? 1 : k > 1.5f ? 1.5f : k;
 }
+// Gameplay > Sharper text: how much larger than the game's texels the game's letters drawn over the map are made (the
+// largest, a region's name, shows at 1.35 times them at 1080 p: collect_panel); 1 with it off, as the game's text.
+static int g_hint_scale = 1, g_hint_scale_want = 1;
+static int hint_scale_for(float output_h) {
+    if (!g_settings.sharper_text) return 1;
+    int k = (int)ceilf(output_h / 1080 * 1.35f - 0.05f);
+    return k < 2 ? 2 : k > 4 ? 4 : k;
+}
+static const char *text_cache_dir(void) {
+#ifdef SW_METAL
+    return NULL;
+#else
+    return vk_cache_dir();
+#endif
+}
 static void load_fonts(void) {
-    g_font_bake = g_font_bake_want;
+    g_font_bake = g_font_bake_want, g_hint_scale = g_hint_scale_want;
     const float k = g_font_bake;
     uint32_t icons_generation = glyphs_font_generation();
     ImGuiIO &io = ImGui::GetIO();
@@ -658,7 +676,7 @@ static void load_fonts(void) {
     g_hint_font_attempted = g_romfs_dir && (g_settings.quick_sort || g_settings.quick_drop || settings_quick_replace() ||
                                             settings_collectibles_map());
     g_hint_names = collectibles_names_generation();  // (before the load: names that arrive during it make it again)
-    if (g_hint_font_attempted) quick_hint_fonts_load(io.Fonts, &g_hint_font, &g_hint_buttons);
+    if (g_hint_font_attempted) quick_hint_fonts_load(io.Fonts, &g_hint_font, &g_hint_buttons, g_hint_scale, text_cache_dir());
     game_fonts_fill(io.Fonts);
     g_hint_generation = icons_generation;
 }
@@ -677,7 +695,7 @@ static void fonts_follow_language(void) {
     bool need_ach_fonts = g_romfs_dir && !g_ach_game_fonts;  // (the achievement toasts' game fonts: the romfs is there now)
     int current_fonts_gen = ui_lang_generation() * 10007 + ui_dynamic_generation();
     if (g_fonts_lang == current_fonts_gen && !need_hint_fonts && !icons_changed && !names_changed && !need_ach_fonts &&
-        g_font_bake == g_font_bake_want) return;
+        g_font_bake == g_font_bake_want && !(hint_fonts && (g_hint_scale != g_hint_scale_want || quick_hint_fonts_ready()))) return;
     load_fonts();
 #ifdef SW_METAL
     ImGui_ImplMetal_DestroyFontsTexture();  // (NewFrame makes it again)
@@ -882,7 +900,7 @@ static int vram_estimate_mb(void) {
     int fg_mb = g_settings.frame_gen ? 150 : 0;
     int text_mb = g_settings.sharper_text == 4 ? 160 : g_settings.sharper_text == 2 ? 40 : 0;
     int menu_mb = g_settings.sharper_menus == 4 ? 120 : g_settings.sharper_menus == 2 ? 30 : 0;
-    static const int dd_mb[DRAWDIST_COUNT] = {0, 80, 180, -80};
+    static const int dd_mb[DRAWDIST_COUNT] = {0, 80, 125, -80};
     int dd = g_settings.draw_distance >= 0 && g_settings.draw_distance < DRAWDIST_COUNT ? dd_mb[g_settings.draw_distance] : 0;
     int grass_mb = !g_settings.grass ? -30 : (g_settings.grass_distance == GRASS_DIST_HIGH ? 30 : 0);
     int hdr_mb = g_settings.hdr == HDR_ON ? 60 : 0;
@@ -1105,7 +1123,8 @@ static void tab_display(void) {
             if (order[i] == g_settings.draw_distance) cur = i;
         if (opt_choice("Draw distance", &cur, names, DRAWDIST_COUNT, 1,
                        "How far out grass, trees, rocks, buildings and enemies appear. Higher costs more CPU and GPU time. "
-                       "Potato: nearer than on the console, for weak PCs.",
+                       "Potato: nearer than on the console, for weak PCs. "
+                       "Savage: rocks, buildings and creatures from further away than High, for a stronger PC.",
                        true))
             g_settings.draw_distance = order[cur];
     }
@@ -1648,8 +1667,7 @@ static void tab_display(void) {
         }
         opt_indent(-1);
     }
-    opt_toggle("Bloom", &g_settings.bloom, true, "The glow around bright light: the sun, fire, glowing eyes. Off: a "
-               "little faster, a flatter image.");
+    opt_int("Bloom", &g_settings.bloom, 0, 200, 10, 100, "%d%%", "How much glow around bright objects is kept. 100% is the game's own bloom; above it, stronger; 0% removes it.");
     opt_toggle("Depth of field", &g_settings.depth_of_field, true, "The game blurs the far distance a little. Off: sharp "
                "out to the horizon, a little faster.");
     opt_toggle("Ambient occlusion", &g_settings.ambient_occlusion, true, "Soft contact shadows in corners and foliage. "
@@ -1876,6 +1894,35 @@ static void tab_audio(void) {
                "Sound in the game's movies (the opening and the ending). Applies the next time a movie starts.");
     opt_toggle("Mute in background", &g_settings.mute_unfocused, false,
                "Mute audio while the game window is in the background or minimized.");
+    // Tilink Beats, the Master Cycle Zero's radio (runtime/tilinkbeats.c): every station is off until turned on here
+    opt_section("Tilink Beats (experimental)");
+    opt_toggle("Hyrule FM", &g_settings.tilinkbeats_fm, false,
+               "A radio station for the Master Cycle Zero: the game's own music in random order, from your game files. "
+               "While riding, hold R to choose a station; press R to skip a track.");
+    float radio_pct = (float)g_settings.tilinkbeats_volume;
+    if (opt_slider("Radio volume", &radio_pct, 0, 100, 10, 40, "%g%%",
+                   "Volume of the stations. While one plays, numpad + and - change it, and 5 and 6 change the track."))
+        g_settings.tilinkbeats_volume = (int)lroundf(radio_pct);
+    if (!st_media_supported()) opt_disable_next();
+    opt_toggle("YouTube Music", &g_settings.tilinkbeats_ytm, false,
+               "A station that plays your YouTube Music. You need Google Chrome or Microsoft Edge, signed in to "
+               "music.youtube.com: Savage Wind opens it minimized in its own window and sends play, pause and next. "
+               "The music is played by your browser, not by the game. Windows only for now.");
+    if (!st_media_supported() || !g_settings.tilinkbeats_ytm) opt_disable_next();
+    opt_toggle("SheikaTunes", &g_settings.tilinkbeats_list, false,
+               "A station that plays the playlist below in YouTube Music. Needs the YouTube Music station on.");
+    if (!st_media_supported() || !g_settings.tilinkbeats_ytm) opt_disable_next();
+    // (the whole link only while it is typed: a row shows the playlist's id, which fits)
+    static char playlist_short[48];
+    const char *list_at = strstr(g_settings.tilinkbeats_playlist, "list=");
+    snprintf(playlist_short, sizeof playlist_short, "%.40s", list_at ? list_at + 5 : g_settings.tilinkbeats_playlist);
+    bool playlist_edit = opt_text_editing("SheikaTunes playlist");
+    opt_text("SheikaTunes playlist", playlist_edit ? g_settings.tilinkbeats_playlist : playlist_short,
+             playlist_edit ? sizeof g_settings.tilinkbeats_playlist : sizeof playlist_short,
+             "https://music.youtube.com/playlist?list=...",
+             "The link of a public YouTube Music playlist (Share > Copy link).");
+    opt_toggle("Keep playing on foot", &g_settings.tilinkbeats_on_foot, false,
+               "The station goes on after Link gets off the Master Cycle Zero. Off: it pauses until the next ride.");
     opt_end();
 }
 
@@ -3536,7 +3583,7 @@ static bool menu_draws(bool *pointer_hover = NULL, float *pointer_box = NULL, bo
     if (gyro_show) *gyro_show = gyro_on;
     return g_open.load() || g_kbd.load() == 1 || g_sizes.load() || console_is_open() || gyro_on || hover ||
            g_settings.perf_overlay != PERF_OFF || g_settings.show_health || act_log_enabled() || quick_inventory_sort_hint() || quick_drop_hint_state() ||
-           collect_map_shown() || ach_ui_active() || bench_hud_visible() || SDL_GetTicks() < g_notice_until.load();
+           collect_map_shown() || ach_ui_active() || bench_hud_visible() || tilinkbeats_draws() || SDL_GetTicks() < g_notice_until.load();
 }
 
 bool menu_render_needed(void) { return menu_draws(); }
@@ -3585,6 +3632,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     int text_pct = g_settings.menu_text_size >= 80 && g_settings.menu_text_size <= 150 ? g_settings.menu_text_size : 100;
     float scale = (float)(th / 1080.0) * (text_pct / 100.0f);
     if (scale < 0.45f) scale = 0.45f;
+    g_hint_scale_want = hint_scale_for((float)th);
     g_font_bake_want = font_bake_for(scale);  // (fonts_follow_language makes them again at that size, #1316)
 
 #ifdef SW_METAL
@@ -3626,6 +3674,7 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     if (!open && !kbd && !sizes && !con) link_health_draw(io, scale);
     if (!open && !kbd && !sizes && !con && bench_hud_visible()) bench_ui_overlay(io.DisplaySize.x, io.DisplaySize.y, scale);
     ach_ui_toasts(io.DisplaySize.x, io.DisplaySize.y, scale);
+    if (!open && !kbd && !sizes && !con) tilinkbeats_ui_draw(io.DisplaySize.x, io.DisplaySize.y);
 #ifndef SW_METAL
     rt_start_notice();
 #endif

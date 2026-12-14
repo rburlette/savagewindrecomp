@@ -291,6 +291,8 @@ void plat_fatal_notice(void) {
         fclose(f);
         oom = strstr(tail, "FATAL: the GPU ran out of memory") != NULL;
         const char *bad = strstr(tail, "FATAL: your game files have a damaged copy");  // (fs_damaged_note, a bad dump)
+        const char *checked = strstr(tail, "FATAL: A game file is damaged:");
+        if (checked) bad = checked;
         if (bad) {
             bad += 7;
             size_t n = strcspn(bad, "\n");
@@ -340,8 +342,6 @@ void plat_print_backtrace(void) {
 
 static void crash_handler(int sig, siginfo_t *si, void *ctx) {
     ucontext_t *uc = ctx;
-    static volatile int depth;
-    if (sig == SIGABRT && depth++ > 0) { signal(SIGABRT, SIG_DFL); abort(); }  // (nested: just die)
     uint64_t fa = (uint64_t)(uintptr_t)si->si_addr;
 #if defined(__aarch64__)
     uint64_t pc = uc->uc_mcontext.pc, lr = uc->uc_mcontext.regs[30];
@@ -455,7 +455,8 @@ bool plat_file_flush(const char *path) {
 
 // End the process at once, skipping the library teardown: as on Windows, the GPU driver's threads crashed in exit()
 // while the game's threads still submitted work.
-void plat_terminate(void) { _exit(0); }
+int plat_exit_status;
+void plat_terminate(void) { _exit(plat_exit_status); }
 
 bool plat_guest_sparse_heap_enabled(void) { return false; }
 

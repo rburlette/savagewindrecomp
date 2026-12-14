@@ -11,6 +11,8 @@
 #endif
 
 #include "gamelib.h"
+#include "game_file_check.h"
+#include "game_sites.h"
 #include "achievements.h"
 #include "paths.h"
 #include "post_update.h"
@@ -24,6 +26,7 @@
 #include "romfs_image.h"
 #include "services/save_convert.h"
 #include "services/save_profiles.h"
+#include "codemods.h"
 #include "mods.h"
 #include "settings.h"
 #include "hle.h"
@@ -69,7 +72,10 @@ static void module_fini(Cpu *c, Module *m) {  // DT_FINI, else the fini_array ba
 static void rtld_init_sdk(Cpu *c) { module_init(c, loader_module("sdk")); }
 static void rtld_init_main(Cpu *c) {
     for (int i = g_nmodules - 1; i >= 0; i--)
-        if (strcmp(g_modules[i].name, "sdk")) module_init(c, &g_modules[i]);
+        if (strcmp(g_modules[i].name, "sdk")) {
+            module_init(c, &g_modules[i]);
+            codemods_sync();
+        }
     extern void rt_title_menu_prepare(void);  // runtime/ui/game_options.mm: tables the constructors filled
     rt_title_menu_prepare();
 }
@@ -168,6 +174,8 @@ static void teardown(void) {
     LOG("[reboot] game torn down in %llums (%d reset hooks)\n", (unsigned long long)((plat_now_ns() - t0) / 1000000), n);
 }
 
+RT_ON_RESET(crash_files_reset) { gfc_recent_init(NULL); }
+
 static void boot(const char *root) {
     char exefs[1024], romfs[1024], npdm_path[1024];
     snprintf(exefs, sizeof exefs, "%s/exefs", root);
@@ -179,6 +187,9 @@ static void boot(const char *root) {
 
     char why[512];
     if (!gamelib_load(root, why, sizeof why)) FATAL("%s\n", why);
+    const char *check_files = getenv("SAVAGEWIND_CRASH_FILE_CHECK");
+    gfc_recent_init(check_files && !strcmp(check_files, "1") ? g_game_version : NULL);
+    codemods_load(reboot_idle);
     loader_load(exefs);
     { extern void fs_title_version_patch(void); fs_title_version_patch(); }  // (runtime/services/fs.c)
     { extern void settings_load(void); settings_load(); }
@@ -370,7 +381,7 @@ static int dump_romfs(const char *root, const char *out_path) {
 enum { LAUNCHER_SETUP, LAUNCHER_CONFIG, LAUNCHER_NONE, LAUNCHER_SHADERS };  // (SHADERS: precompile them, then play)
 void launcher_run(const char *root, int mode);
 bool launcher_game_ready(const char *root);
-int launcher_prepare(const char *root, const char *src);  // --prepare --game <folder>: the setup, without a window
+int launcher_prepare(const char *root, const char *src, const char *to);  // --prepare --game <folder>: the setup, without a window
 bool launcher_config_key_held(void);  // (macOS: Option held while the app opens)
 // The start's steps before a window, in the log (#1281: a start that stayed without a window logged nothing after the
 // settings): the step it is in, and how long the one before took.
@@ -424,13 +435,14 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "-dev") || !strcmp(argv[i], "--dev")) setenv("SAVAGEWIND_DEV", "1", 1);
     control_init();
-    const char *root = "extracted";  // (in the data root)
+    const char *root = NULL;  // the game files' folder given as an argument, else the one set up (rt_game_dir)
     bool skip_launcher = getenv("SAVAGEWIND_NO_LAUNCHER") || getenv("SAVAGEWIND_INPUT");  // tests boot straight in
     bool config = false, game_first = false;
     static char arg_root[1024];
     const char *dump = NULL, *seed_out = NULL, *game_src = NULL;
     bool scan = false, precompile = false, precompile_if_needed = false, add_steam = false, prepare = false;
     static char cmd_src[1024];  // (setup's folder: made absolute now, rt_paths_init changes the working directory)
+    static char place[1024];  // (--to: the place for the game files; absolute too)
     const char *profile = NULL;
     bool json = false, yes = false;
     // (--game takes a folder only with --prepare: a plain --game stays the Steam entry below)
@@ -440,6 +452,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--yes")) yes = true;
         else if (!strcmp(argv[i], "--verbose")) {}
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile = argv[++i];
+        else if (!strcmp(argv[i], "--to") && i + 1 < argc && (prepare || (cmd && !strcmp(cmd, "setup")))) {
+            if (!realpath(argv[++i], place)) { fprintf(cli_out, "savagewind: --to %s: no such folder\n", argv[i]); return 2; }
+        }
         else if (cmd && !strcmp(cmd, "setup") && argv[i][0] != '-' && !cmd_src[0]) {
             if (!realpath(argv[i], cmd_src)) { fprintf(cli_out, "savagewind setup: %s doesn't exist\n", argv[i]); return 2; }
         }
@@ -471,6 +486,15 @@ int main(int argc, char **argv) {
     rt_paths_init();  // the data root becomes the working directory (runtime/paths.h)
     // (after it: savagewind.ini is in the data root; before it the file wasn't found where that isn't where we started)
     settings_load();
+    if (!g_settings.game_files_dir[0]) {
+        char place[sizeof g_settings.game_files_dir];
+        if (rt_game_links_place(place, sizeof place)) snprintf(g_settings.game_files_dir, sizeof g_settings.game_files_dir, "%s", place);
+    }
+    if (g_settings.game_files_dir[0])
+        LOG("[settings] game files in %s\n", g_settings.game_files_dir);
+    rt_set_game_dir(g_settings.game_files_dir);
+    if (g_settings.game_files_dir[0]) rt_game_links_update();
+    if (!root) root = rt_game_dir();
     if (from_swmm) LOG("[launcher] started by SWMM+: straight into the game%s\n", config ? " (--config: Configuration)" : "");
     // Savage Wind Configuration's Companion apps switch: the read-only companion socket (runtime/control.h)
     if (g_settings.companion_apps) control_companion_start(CONTROL_COMPANION_PORT);
@@ -485,7 +509,7 @@ int main(int argc, char **argv) {
     LOG("[settings] sparse_heap=%s\n", sparse_heap_modes[sparse_heap]);
     if (cmd) {
         if (cli_owns_args(cmd)) return cli_run(cmd, argc - 2, argv + 2);
-        if (!strcmp(cmd, "setup")) return launcher_setup_cli(root, cmd_src[0] ? cmd_src : NULL, json);
+        if (!strcmp(cmd, "setup")) return launcher_setup_cli(root, cmd_src[0] ? cmd_src : NULL, place[0] ? place : NULL, json);
         if (!strcmp(cmd, "status")) return launcher_status_cli(root, json);
         if (!strcmp(cmd, "verify")) return launcher_verify_cli(root, json);
         if (!strcmp(cmd, "delete")) {
@@ -523,7 +547,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[prepare] --prepare needs --game <folder with exefs and romfs>\n");
             return 1;
         }
-        return launcher_prepare(root, game_src);
+        return launcher_prepare(root, game_src, place[0] ? place : NULL);
     }
 #ifndef SW_METAL
     if (precompile) return precompile_shaders(root, precompile_if_needed);

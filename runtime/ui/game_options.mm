@@ -915,7 +915,7 @@ void build_items(void) {
                        [](const Item &, int x) { g_settings.perf_overlay = x; }, PERF_OFF));
     // Advanced options: what the graphics presets set (settings.c k_gpreset), and the rest of the image quality.
     // Draw distance (runtime/draw_distance.c): applied while playing, from the next placed actor the game looks at
-    v.push_back(choice(P_VIDEO_ADV, "Draw distance", "How far out grass, trees, rocks, buildings and enemies appear. Higher costs more CPU and GPU time. Potato: nearer than on the console, for weak PCs.",
+    v.push_back(choice(P_VIDEO_ADV, "Draw distance", "How far out grass, trees, rocks, buildings and enemies appear. Higher costs more CPU and GPU time. Potato: nearer than on the console, for weak PCs. Savage: rocks, buildings and creatures from further away than High, for a stronger PC.",
                        [](const Item &) { return (int)DRAWDIST_COUNT; },
                        [](const Item &, int x) { return tr(k_drawdist[k_drawdist_order[x]]); },
                        [](const Item &) {
@@ -1192,9 +1192,16 @@ void build_items(void) {
                        },
                        [](const Item &, int x) { g_settings.shadow_res = k_shadow_order[x]; }, 1));
     // bloom's and the distance blur's draws (exec.c); the air's haze (services/fs.c haze_patch, read at the start)
-    v.push_back(toggle(P_VIDEO_ADV, "Bloom", "The glow around bright light. Off: a little faster.",
-                       [](const Item &) { return (int)g_settings.bloom; },
-                       [](const Item &, int x) { g_settings.bloom = x; }, 1));
+    v.push_back(choice(P_VIDEO_ADV, "Bloom",
+                       "How much glow around bright objects is kept. 100% is the game's own bloom; above it, stronger; 0% removes it.",
+                       [](const Item &) { return 21; },  // 0-200 in steps of 10
+                       [](const Item &, int x) {
+                           static std::string str;
+                           str = pct(x * 10);
+                           return str.c_str();
+                       },
+                       [](const Item &) { return g_settings.bloom / 10; },
+                       [](const Item &, int x) { g_settings.bloom = x * 10; }, 10));
     v.push_back(toggle(P_VIDEO_ADV, "Depth of field", "Blurs the far distance. Off: sharp out to the horizon.",
                        [](const Item &) { return (int)g_settings.depth_of_field; },
                        [](const Item &, int x) { g_settings.depth_of_field = x; }, 1));
@@ -1355,6 +1362,10 @@ void build_items(void) {
                        },
                        [](const Item &) { return g_settings.day_cycle_length - 1; },
                        [](const Item &, int x) { g_settings.day_cycle_length = x + 1; }, DAY_CYCLE_DEFAULT - 1));
+    v.push_back(toggle(P_GAMEPLAY, "Mirrored world",
+                       "Flips the whole world left to right, and swaps left and right on the controls to match.",
+                       [](const Item &) { return (int)g_settings.mirrored_world; },
+                       [](const Item &, int x) { g_settings.mirrored_world = x; }, 0));
 
     static const char *const frequency[] = {"Normal", "Less", "More", "Never", "Always"};
     static const char *const intensity[] = {"Normal", "Lighter", "Heavier"};
@@ -1386,6 +1397,11 @@ void build_items(void) {
                        "Drop weapons, bows and shields from the quick selector. Requires game version 1.9.0.",
                        [](const Item &) { return (int)g_settings.quick_drop; },
                        [](const Item &, int x) { g_settings.quick_drop = x; }, 0));
+
+    v.push_back(toggle(P_GAMEPLAY, "Skip fast travel animation",
+                       "Fast travel starts loading at once, and Link is ready to move as soon as he arrives.",
+                       [](const Item &) { return (int)g_settings.skip_travel_anim; },
+                       [](const Item &, int x) { g_settings.skip_travel_anim = x; }, 0));
 
     v.push_back(toggle(P_GAMEPLAY, "Discord Rich Presence",
                        "Your Discord status shows where you are in the game, in the game's language. It talks to the "
@@ -1908,6 +1924,10 @@ void build_items(void) {
         it.set = [](const Item &i, int x) { (i.arg ? g_settings.damage_dealt : g_settings.damage_taken) = k_damage[x]; };
         v.push_back(it);
     }
+    v.push_back(toggle(P_ACCESS, "No enemy health regeneration",
+                       "In Master Mode, enemies no longer get their health back over time.",
+                       [](const Item &) { return (int)g_settings.no_enemy_regen; },
+                       [](const Item &, int x) { g_settings.no_enemy_regen = x; }, 0));
     // Weapon wear (assists.c rt_life_cost): Fairy never wears out (what Unbreakable weapons was), Hylian is the game's
     v.push_back(choice(P_ACCESS, "Weapon wear", "How fast weapons, bows and shields wear out. Fairy: never. Hylian: the game's own.",
                        [](const Item &) { return N(k_wear); },
@@ -2536,7 +2556,7 @@ void quit_poll(void) {
 // ---- The F1 menu (runtime/ui/menu.mm): the rows of these pages it has none of its own for, through the same Items, so
 // both menus change a setting the same way (the game's Options screen gives way to the F1 menu: rt_pause_button)
 static const char *const k_f1_gameplay[] = {"Start at Continue", "Dialogue text speed", "Keep crouch after camera",
-                                            "Day/night cycle length", "Rain frequency", "Thunderstorm frequency",
+                                            "Day/night cycle length", "Mirrored world", "Rain frequency", "Thunderstorm frequency",
                                             "Rain intensity", "Quick inventory sorting",
                                             "Quick inventory dropping", "Quick replacement from chests",
                                             "Quick replacement from ground",

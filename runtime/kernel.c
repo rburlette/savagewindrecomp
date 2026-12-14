@@ -5,6 +5,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "codemods.h"
 #include "hle.h"
 #include "kernel.h"
 #include "platform.h"
@@ -319,23 +320,29 @@ uint64_t kernel_heap_size(void) { return heap_size; }  // bytes from HEAP_BASE s
 // gives its root heap that less the 32 MB it keeps for malloc (0x7000c617c0); its resource heap (res::System) takes
 // what the root heap has left, so a bigger heap is room for bigger resources (HD texture packs). Both sites read the
 // size from here (tools/patches.py _game_heap_size). The renderer sizes its view of the heap by HEAP_MAX, so the size
-// is decided once, at start, and kept across "Quit to Start Screen".
+// is decided once, at start, and kept across "Quit to Start Screen". The map's bigger placement lists add their own part
+// (runtime/draw_distance.c rt_placement_heap_extra, #1556, from PR #1407): inside the 208 MB the heap has under its limit,
+// as another limit would translate the shaders again, and kept out of what game_memory_mb adds (memory_added).
 #define GAME_HEAP_CONSOLE 0xC3000000ull  // 3120 MB
 uint64_t g_heap_max = HEAP_MAX_CONSOLE;
-static uint64_t game_heap = GAME_HEAP_CONSOLE;
+static uint64_t game_heap = GAME_HEAP_CONSOLE, placement_heap;
+static uint64_t memory_added(void) { return game_heap - placement_heap - GAME_HEAP_CONSOLE; }
 
 void kernel_memory_setup(int mb) {
     static bool done;
     if (done) return;
     done = true;
+    extern uint64_t rt_placement_heap_extra(void);
+    placement_heap = rt_placement_heap_extra();
+    game_heap += placement_heap;
     if (mb <= 0) return;
     uint64_t want = (uint64_t)mb << 20, room = HEAP_MAX_CONSOLE - GAME_HEAP_CONSOLE;
     if (want < GAME_HEAP_CONSOLE) want = GAME_HEAP_CONSOLE;
     if (want > HEAP_MAX_LARGEST - room) want = HEAP_MAX_LARGEST - room;
     want &= ~0xFFFFFull;  // (whole MB)
-    game_heap = want;
+    game_heap = want + placement_heap;
     g_heap_max = (want + room + 0xFFFFFFull) & ~0xFFFFFFull;  // (16 MB steps)
-    LOG("[kernel] game memory: %llu MB heap (the game's own: %llu MB), limit %llu MB\n", (unsigned long long)(want >> 20),
+    LOG("[kernel] game memory: %llu MB heap (the game's own: %llu MB), limit %llu MB\n", (unsigned long long)(game_heap >> 20),
         (unsigned long long)(GAME_HEAP_CONSOLE >> 20), (unsigned long long)(g_heap_max >> 20));
 }
 
@@ -349,7 +356,7 @@ uint64_t rt_game_heap_size(void) { return game_heap; }
 // memory while loading models 12 to 60 minutes into every session with the pack (5 in a row); at the pack's size it
 // ran 2.9 hours. The game's own sizes without the setting.
 uint64_t rt_game_heap_grow(uint64_t size) {
-    uint64_t add = (game_heap - GAME_HEAP_CONSOLE) / 4;
+    uint64_t add = memory_added() / 4;
     if (add > 0x2B000000ull) add = 0x2B000000ull;
     return size + (add & ~0xFFFFFull);
 }
@@ -363,7 +370,7 @@ uint64_t rt_game_heap_grow(uint64_t size) {
 // not load there, and the title's layout read from it crashed ("access violation: read at 0x38", #1531). It grows in
 // the same proportion as the 225 MB one (64 MB at 6144 MB).
 uint64_t rt_game_resource_heap(uint32_t size, int which) {
-    uint64_t add = which ? (game_heap - GAME_HEAP_CONSOLE) / 6 : 0;
+    uint64_t add = which ? memory_added() / 6 : 0;
     if (add > 0x20000000ull) add = 0x20000000ull;
     if (which == 3) add = add * size / 0xe100000;
     add &= ~0xFFFFFull;
@@ -383,7 +390,7 @@ uint64_t rt_game_resource_heap(uint32_t size, int which) {
 // The pool stays at the pack's own patch's size at most, 2032 MB (0x7f000000; SAVAGEWIND_TEXTURE_POOL_UNCAPPED=1:
 // about 2.5 GB at 6 GB, as before).
 uint64_t rt_game_texture_pool(uint64_t size) {
-    uint64_t add = (game_heap - GAME_HEAP_CONSOLE) / 3 * 2;
+    uint64_t add = memory_added() / 3 * 2;
     if (add > 0x80000000ull) add = 0x80000000ull;
     uint64_t total = size + (add & ~0xFFFFFull);
     if (total > 0x7f000000ull && !getenv("SAVAGEWIND_TEXTURE_POOL_UNCAPPED")) total = 0x7f000000ull;
@@ -398,7 +405,7 @@ uint64_t rt_game_texture_pool(uint64_t size) {
 // The smaller heaps the HD texture pack's own emulator patch also enlarges (UiHeap, HavokMainHeap, PhysicsSystem,
 // PhysicsTempDefault / Low, GameDataWork, GameDataHeap, SaveAreaHeap: tools/patches.py _game_heap_pick): the pack's
 // sizes with game_memory_mb, the game's own without it.
-uint64_t rt_game_heap_pick(uint64_t size, uint64_t more) { return game_heap > GAME_HEAP_CONSOLE ? more : size; }
+uint64_t rt_game_heap_pick(uint64_t size, uint64_t more) { return memory_added() ? more : size; }
 
 // FixedHeap itself (rt_game_heap_grow's growth goes to TexArcWork, which it makes inside itself) also makes room for
 // GameDataWork's bigger size there (4 -> 12 MB): without it the next heap made in FixedHeap fails at start. It has the
@@ -463,6 +470,11 @@ static void query_memory(uint64_t addr, uint64_t out) {
     }
     info[0] = prev_end;
     info[1] = (1ull << 39) - prev_end;
+    if (addr >= 1ull << 39) {  // past the address space: what is left of 64 bits, so that a walk wraps around to 0
+        info[0] = 1ull << 39;
+        info[1] = 0 - (1ull << 39);
+        info[2] = 0x10;
+    }
     memcpy((void *)out, info, 0x28);
 }
 
@@ -1267,6 +1279,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         // UserExceptionContextAddress: a zeroed page at the top of the TLS region. BOTW 1.8.2's
         // nn::os::SetDyingMessageRegion stores its dying-message pointer at +0x1c0 there.
         case 20: v = TLS_BASE + TLS_SIZE - 0x1000; break;
+        case 65001: v = 0xFFFF8001u; break;  // MesosphereCurrentProcess (Atmosphere's: code mods ask it for a handle)
         case 28: v = 0; break;  // AliasRegionExtraSize (HOS 18+; BOTW 1.8.2's SDK asks): none
         default: r = R_INVALID_ENUM; LOG("[kernel] GetInfo unknown id %u/%llu\n", id0, x[3]);
         }
@@ -1286,6 +1299,20 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
         break;
     case 0x34: x[0] = svc_wait_for_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int64_t)x[3]); break;
     case 0x35: x[0] = svc_signal_to_address(x[0], (uint32_t)x[1], (int32_t)x[2], (int32_t)x[3]); break;
+    // Code mods write to code through a second mapping of it. Here it is a copy, whose changes runtime/codemods.c carries
+    // over (and reads the hooks from).
+    case 0x73: x[0] = R_OK; break;  // SetProcessMemoryPermission
+    case 0x74:  // MapProcessMemory(dst, process, src, size)
+        region_add(x[0], x[3], 3, 3);
+        memcpy((void *)x[0], (void *)x[2], x[3]);
+        codemods_map(x[0], x[2], x[3]);
+        x[0] = R_OK;
+        break;
+    case 0x75:  // UnmapProcessMemory(dst, process, src, size)
+        codemods_unmap(x[0]);
+        if (region_remove(x[0])) plat_decommit(x[0], x[3]);
+        x[0] = R_OK;
+        break;
     case 0x45: {  // CreateEvent -> w1 writable, w2 readable
         KObject *ev = calloc(1, sizeof *ev);
         ev->type = KOBJ_EVENT;
@@ -1557,6 +1584,14 @@ void kernel_init(void) {
         region_add(m->base + m->text_off, m->ro_off - m->text_off, 3, 5);
         region_add(m->base + m->ro_off, m->data_off - m->ro_off, 3, 1);
         region_add(m->base + m->data_off, m->size - m->data_off, 4, 3);
+    }
+    uint64_t rtld = codemods_rtld();
+    if (rtld) {  // what code mods expect of the address space: rtld before main, nothing free where the runtime keeps things
+        region_add_impl(rtld, 0x1000, 3, 5, false);
+        region_add_impl(rtld + 0x1000, 0x1000, 3, 1, false);
+        region_add_impl(rtld + 0x2000, 0x1000, 4, 3, false);
+        region_add_impl(HLE_BASE, HLE_SIZE, 0x10, 0, false);
+        region_add_impl(HLE_HEAP, HLE_HEAP_SIZE, 0x10, 0, false);
     }
 }
 

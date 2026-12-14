@@ -201,6 +201,11 @@ SITES = [
     # tan(fovy / 2) (y) and of it with the aspect ratio (x)
     Site('persp_unproject_y', 'code', 'bd409800 f900003f 1e201004 1e214000 bd000820 bd409800 bd40ac01 bd400442', 6),
     Site('persp_unproject_x', 'code', 'bd409800 f900003f 1e201004 1e214000 bd000820 bd409800 bd40ac01 bd400442', 18),
+    # the two wider views made from the camera's (tools/patches.py _persp_own): their projection's address loaded for
+    # its constructor, and for its destructor
+    Site('persp_own_begin', 'code', '910b43e0 1e282842 bd44b3e0 bd44b7e1 94000000/fc000000 910033e0 910b43e2 aa1403e1', 0),
+    Site('persp_own_end', 'code', '910b43e0 11000508 b922be68 94000000/fc000000 14000000/fc000000 aa1303e0 '
+         '94000000/fc000000 14000000/fc000000', 0),
     # TimeMgr's clock step in OnlyUpdateTimeOfDay and normal mode, respectively.
     Site('day_cycle_time_only', 'code', '90000008/9f00001f bd40c668 f9400108/ffc003ff f9400100 94000000/fc000000 '
          'bd40ba61 52a87688 1f000500', 1),
@@ -345,6 +350,10 @@ SITES = [
     # shortening its timers is what used to hide the stamina wheel.
     Site('rune_no_cd_bomb', 'code', '7200001f f8696908 52800a09 9a891149 bc696900 a8c27bfd d65f03c0', 4),
     Site('rune_no_cd_stasis', 'code', 'bd004660 94000000/fc000000 14000000/fc000000 2f00e402 14000000/fc000000', 0),
+    # Master Mode's healing enemies (tools/patches.py _enemy_regen; runtime/assists.c rt_no_enemy_regen): an enemy's
+    # life recovery counts its timer down and heals when it runs out (1.9.0 0x70010cbc5c: b.ls to the heal).
+    Site('enemy_regen', 'code', '1e283800 1e212000 bd000260 54000009/ff00001f 91003260 94000000/fc000000 bd400e60 '
+         '0f016681 1e283800 1e212000 bd000e60 54000008/ff00001f', 3),
     # Cooking's great success (tools/patches.py _cook_great_success; runtime/assists.c rt_cook_great_success): after a
     # cook, the result's bonus check adds up the dish's success rate, rolls a random percentage and takes the bonus
     # when the rate is above it (1.9.0 0x7000cfe9e0: b.gt to the bonus at 0x7000cfea00). With the option on the branch
@@ -416,6 +425,17 @@ SITES = [
     # _placement_pool_take skips that placement, as the pool's other caller does.
     Site('placement_pool_take', 'code', '9100a344 aa1b03e0 b9413a65 2a1f03e1 aa1c03e2 2a1f03e6 94000000/fc000000 '
          '39402808 aa0003e1 121e1508', 7),
+    # ... and the room for the placed objects in range (tools/patches.py _placement_cap): the lists the placement
+    # manager fills every frame (two buffers each: every object in range, and the ones made as actors), how many of
+    # them its MassRenderer draws, and that renderer's heap
+    Site('placement_list_a', 'code', '52820001 aa1903e2 52800103 94000000/fc000000 911c8260 52820001 aa1903e2 52800103', 0),
+    Site('placement_list_b', 'code', '52820001 aa1903e2 52800103 94000000/fc000000 5280bb9a 911ac260 aa1903e2 2a1a03e1', 0),
+    Site('placement_list_made', 'code', '5280bb9a 911ac260 aa1903e2 2a1a03e1 52800103 94000000/fc000000 911cc260 2a1a03e1', 0),
+    Site('placement_mass_units', 'code', 'd281a908 910043e1 f903da7a f2c2ee08 aa1a03e0 a90223f8 529999a8 72a7c988', 0),
+    Site('placement_mass_heap', 'code', '52a02808 f9413129 eb08001f 910043e1 aa1603e2 9a883000 90000008/9f00001f 91000108/ffc003ff', 0),
+    # ... and how many entries that pool of placed objects is made with (the overworld's own count becomes 80600 in there)
+    Site('placement_pool_size', 'code', 'aa1603e0 52800102 94000000/fc000000 2a1f03e1 aa1603e2 aa0003f7 94000000/fc000000 '
+         'b85fc3a2 aa1703e0 aa1403e1 f9003677 94000000/fc000000', 7),
     # the grass's view context (tools/patches.py _grass_range): its entry, with the two screen-size limits in s1, s2
     Site('grass_range', 'code', 'bd400024 bd000004 bd400425 bd000405 bd400825 2d011005 bd001005', 0),
     # ... and each layer's store of the camera scale its distance fades are measured with (_grass_fade)
@@ -641,6 +661,8 @@ SITES = [
     Site('replace_draw_info_reset', 'code', 'a9bd7bfd f9000bf5 a9024ff4 910003fd f9408814 91042013 eb13029f 54000000/ff00001f', 0),
     Site('actor_link_copy', 'code', 'a9be7bfd a9014ff4 910003fd f9400434 aa0003f3 b5000014/ff00001f aa1f03f4 aa1303e0', 0),
     Site('replace_interaction_target', 'code', 'b5000001/ff00001f 2a1f03e0 d65f03c0 a9be7bfd f9000bf3 910003fd aa0103f3 2a1f03e1', 0),
+    # (the search of its list that every query and the pickup itself use: runtime/quick_replace.c rt_quick_replace_target, #1638)
+    Site('replace_target_gate', 'code', 'd10143ff a9017bfd a9025ff8 a90357f6 a9044ff4 910043fd 2a0103f3 aa0003f4 b9000be2 36000141 b81fc3a2 12bfd008', 0),
     Site('actor_link_assign', 'code', 'a9be7bfd a9014ff4 910003fd aa0003f3 f9400400 aa0103f4 b4000000/ff00001f 39400268', 0),
     Site('replace_card_prepare', 'code', 'a9be7bfd a9014ff4 910003fd aa0103f3 aa0003f4 52800160 aa1f03e1 94000000/fc000000', 0),
     Site('replace_card_close', 'code', '90000008/9f00001f 91000108/ffc003ff f9400108 b9402909 f9401908 71002d3f 52800b09 9a9f8129 f8696900 b4000000/ff00001f f9400008 12800001', 0),
@@ -662,6 +684,8 @@ SITES = [
     Site('replace_popup', 'code', 'd10103ff a9027bfd f9001bf3 910083fd b9400028 71001d1f 54000000/ff00001f 7100191f', 0),
     Site('replace_item_popup', 'code', 'f9400408 39400108 34000008/ff00001f d10103ff a9017bfd a90257f6 a9034ff4 910043fd', 0),
     Site('replace_receive', 'code', 'd106c3ff a9167bfd f900bbfc a9185ff8 a91957f6 a91a4ff4 910583fd 90000008/9f00001f', 0),
+    # (every event flow the game loads, as it fixes its pointers up: runtime/event_flow.c rt_event_flow)
+    Site('event_flow', 'code', 'a9be7bfd f9000bf3 910003fd aa0003f3 94000000/fc000000 37000000/fff8001f aa1303e0 94000000/fc000000 94000000/fc000000 aa1303e0 52800021 94000000/fc000000', 0),
     Site('replace_card_close_gate', 'code', 'd100c3ff a9017bfd a9024ff4 910043fd aa0003f4 b940c000 2a0103f3 94000000/fc000000', 0),
     Site('replace_card_action', 'code', 'd10243ff a9067bfd f9003bf5 a9084ff4 910183fd f9400008 aa0003f3 f9401508', 0),
     Site('replace_chest_update', 'code', 'd101c3ff a9037bfd a9045ff8 a90557f6 a9064ff4 9100c3fd 90000017/9f00001f 90000008/9f00001f 91000108/ffc003ff f94002f7/ffc003ff 910023e1', 0),
@@ -777,7 +801,9 @@ OPTIONAL_GROUPS = [
      'replace_chest_update', 'replace_query', 'replace_toast_update', 'replace_pane_draw', 'replace_anim_advance',
      'replace_ui_draw', 'replace_tick_call', 'replace_fill_call', 'replace_chest_return', 'replace_query_return',
      'replace_toast_return', 'replace_toast_tail_a', 'replace_toast_tail_b', 'replace_ui_draw_native',
-     'replace_full_info_call'),
+     'replace_full_info_call', 'replace_target_gate'),
+    ('event_flow',),  # (without it: the chest's selector comes first, and fast travel keeps its animation)
+    ('enemy_regen',),
     ('quick_drop_tick', 'quick_drop_actor_call', 'player_drop_forbidden', 'actor_info_lookup',
      'actor_info_has_tag', 'pouch_discard', 'player_equipment', 'pouch_default_name',
      'player_schedule_equip', 'pouch_equipped_snapshot', 'actor_index_assign', 'actor_index_resolve',
@@ -812,6 +838,8 @@ OPTIONAL_GROUPS = [
     ('cam_stick_end',),  # (Controls > Controller camera speed: without it the setting does nothing)
     ('traverse_scale', 'traverse_scale_default'),
     ('placement_pool_take',),  # (a full placement pool skips the placement: without it, a crash, #1362)
+    ('placement_list_a', 'placement_list_b', 'placement_list_made', 'placement_mass_units', 'placement_mass_heap',
+     'placement_pool_size'),
     ('traverse_entry', 'byml_get_string', 'byml_sstr_vt'),  # (Potato's enemies at the game's distance: without them they come nearer too)
     ('grass_range', 'grass_fade_blades', 'grass_fade_quads'),
     ('grass_blade_slots', 'grass_blade_cap_a', 'grass_blade_cap_b', 'grass_blade_cap_c', 'grass_blade_cap_c_max',
@@ -872,6 +900,7 @@ KNOWN = {
         'replace_draw_info_reset': 0x7000f60944,
         'actor_link_copy': 0x7001070ce0,
         'replace_interaction_target': 0x70010d544c,
+        'replace_target_gate': 0x70010d52e0,
         'actor_link_assign': 0x700112649c,
         'replace_card_prepare': 0x70013e942c,
         'replace_card_close': 0x70013e99c4,
@@ -1055,6 +1084,8 @@ KNOWN = {
         'frustum_tb0': 0x7000eb4f60,
         'frustum_tb1': 0x7000eb4f80,
         'persp_unproject_x': 0x7000eb4b58,
+        'persp_own_begin': 0x70010bb2ec,
+        'persp_own_end': 0x70010bb478,
         'pause_state': 0x7001e1611c,
         'tp_gate': 0x70010b7a40,
         'event_mgr': 0x7001e3a638,
@@ -1070,6 +1101,8 @@ KNOWN = {
         'rune_no_cd_bomb': 0x7000cc12b8,
         'rune_no_cd_stasis': 0x7000b3d300,
         'cook_great_success': 0x7000cfe9e0,
+        'event_flow': 0x70000a57a0,
+        'enemy_regen': 0x70010cbc5c,
         'cam_stick': 0x7000d57fe0,
         'cam_stick_end': 0x7000d5801c,
         'horse_cam_lr': 0x7000c29000,
@@ -1084,6 +1117,12 @@ KNOWN = {
         'traverse_scale_default': 0x70010a4694,
         'traverse_entry': 0x70010a4644,
         'placement_pool_take': 0x700109cc74,
+        'placement_list_a': 0x700153db7c,
+        'placement_list_b': 0x700153db90,
+        'placement_list_made': 0x700153dba0,
+        'placement_mass_units': 0x700153dd58,
+        'placement_mass_heap': 0x700153a2e4,
+        'placement_pool_size': 0x70010abf8c,
         'byml_get_string': 0x700128d8b4,
         'byml_sstr_vt': 0x7001bc32b8,
         'grass_range': 0x70013ad8b0,
