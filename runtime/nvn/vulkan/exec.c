@@ -2394,6 +2394,7 @@ static VkRect2D scissor_rect(void);
 
 #include "vr_exec_hud_image.inc"  // PC VR's HUD image (D057)
 #include "vr_exec_motion.inc"     // PC VR's per-object motion vectors for the eyes' scenes
+#include "vr_eye_submit.inc"
 
 static void begin_pass(void) {
     barr.after_dispatch = false;  // (dispatch_compute: a pass in between)
@@ -2437,7 +2438,7 @@ static void begin_pass(void) {
     if (pc_vr_enabled()) {
         const uint64_t f = renderer_present_count();
         if (vr_chunk_frame != f) { vr_chunk_frame = f; vr_chunk_submits = 0; }
-        chunk_limit = pc_vr_adaptive_submit_draws(vr_chunk_submits);
+        chunk_limit = vr_eye_submit_limit(pc_vr_adaptive_submit_draws(vr_chunk_submits));
     }
     // Not once the list has recorded a shader that stores to guest memory (global memory, the imported heap): run
     // on the GPU while the rest of the list is translated, it wrote memory this thread was copying for later draws and

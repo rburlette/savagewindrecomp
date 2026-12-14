@@ -824,6 +824,8 @@ static void vr_after_draw(Prog *program, const CmdRec *command) {
         // For an eye whose scene-final ran this frame, verify placement landed in that eye's half (tripwire).
         if (stereo && vr_eyes.frame.eye_serial[tag_eye] == vr_eye_tag_serial(vr_draw_eye_tag)) {
             const unsigned half = st.viewport[0][0] * 2 >= target->width ? 1u : 0u;
+            if (!tag_eye && !half && !vr_eyes.frame.placed_eyes && !vr_eyes.frame.misplaced)
+                vr_note_left_placement();
             if (tag_eye == half) vr_eyes.frame.placed_eyes |= 1u << tag_eye;
             else vr_eyes.frame.misplaced = true;
         }
@@ -1100,6 +1102,7 @@ static VrDrawRoute vr_route_hud_draw(Prog *program) {
 // of this file's resets touches the producer's state or submits, so they may come before the producer's call.
 #include "vr_drs.h"
 void vk_vr_present(uint64_t game_present_id) {
+    vr_left_placement.pending = 0;
     pc_vr_screens_log();
     vr_dlaa_present();
     {
@@ -1432,6 +1435,7 @@ static void vr_maybe_split_pass(void) {
 
 // In-place game reboot reset for all PC VR executor state (called once from vk_exec_reset).
 static void vr_exec_reset(void) {
+    vr_left_placement.pending = 0;
     vr_draw_to_hud_image = vr_pass_to_hud_image = false;
     vr_draw_to_hud_mask = vr_pass_to_hud_mask = false;
     vr_draw_to_eye = vr_pass_to_eye = -1;
