@@ -9,6 +9,7 @@
 #include "mvec.h"
 #include "raytrace.h"
 #include "record.h"
+#include "vr_vs_dyn.h"
 
 // Constant buffer k of a stage (renderer.m bind_cbufs), copied into transient memory.
 VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32_t gx, uint32_t gy, uint32_t gz) {
@@ -150,6 +151,7 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii,
                                  uint32_t *dyn, int *ndyn) {
     vk_exec_gmem_stage_prepare(stage, si);
+    vr_vs_dyn_clear(stage);
     struct { uint32_t binding, off; } dv[32];
     int nd = 0;
     VkWriteDescriptorSet *w = scratch->w;
@@ -184,6 +186,7 @@ static inline __attribute__((always_inline)) VkDescriptorSet stage_set_prepare_i
             w[n].pBufferInfo = &bi[n];
         } else if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC && nd < 32) {
             bi[n] = cbuf_info(stage, si, (int)b->binding, gx, gy, gz);
+            vr_vs_dyn_note(stage, b->binding, bi[n].buffer, bi[n].range);
             int dk = nd++;  // (by binding: the order vkCmdBindDescriptorSets takes them in)
             while (dk > 0 && dv[dk - 1].binding > b->binding) { dv[dk] = dv[dk - 1]; dk--; }
             dv[dk].binding = b->binding;

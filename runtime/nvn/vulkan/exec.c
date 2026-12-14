@@ -146,6 +146,7 @@ ExecDraw drw = {.vp_sx = 1, .vp_sy = 1};
 // Invalidated on actual state mutations, pass end, submit, dyn_forget, or reset.
 static struct {
     bool valid;
+    uint16_t ubuf0_dirty, ubuf1_dirty, vbuf_dirty;
     uint32_t mode, itype, isz, layer_draw;
     VkIndexType itype_vk;
     uint64_t eye_tag, active_eye_tag;
@@ -8269,6 +8270,12 @@ static void draw_(CmdRec *r, bool indexed) {
     bool fullscreen = (r->x[2] <= 6 || lens_polygon) && st.viewport[0][2] >= ps.w * 0.9f / ps.sx &&
                       st.viewport[0][3] >= ps.h * 0.9f / ps.sy;
     const bool mvec_drawn_tex = vr_mvec_skip_drawn_texture(&pr, fullscreen, origin, dmode);
+    const ShaderInfo *const base_vi = pr->vi;
+    uint64_t mvec_pkey = 0, mvec_skey = 0;
+    uint16_t mvec_vs_streams = 0;
+    uint8_t mvec_flags = 0, mvec_ninst = 0;
+    MvecInst mvec_in[MVEC_INST];
+    bool mvec_masked_draw = false;
     MvecDrawIn *mdp = ps.mvec >= 0 && st.ds[0] && st.ds[1] && !mvec_drawn_tex ? mvec_draw_begin(renderer_present_count()) : NULL;
     if (mdp) {
 #define md (*mdp)  // (mvec.c's place for the draw being described: only what the head counts is handed on)
@@ -8313,6 +8320,12 @@ static void draw_(CmdRec *r, bool indexed) {
                 if (et && et->backend && ((TexBackend *)et->backend)->gpu_owned) md.h.flags = MVEC_DRAWN_TEXTURE;
             }
         }
+        mvec_pkey = md.h.pkey;
+        mvec_skey = md.h.skey;
+        mvec_vs_streams = (uint16_t)(vs_streams & 0xFFFFu);
+        mvec_flags = md.h.flags;
+        mvec_ninst = md.h.ninst;
+        if (mvec_ninst) memcpy(mvec_in, md.in, sizeof mvec_in[0] * mvec_ninst);
 #undef md
         mvec_seq = mvec_draw_commit();
         // Its motion program: the vertex shader also run on the previous frame's inputs when the draw moved, which
@@ -8369,7 +8382,7 @@ static void draw_(CmdRec *r, bool indexed) {
             if (mp && atomic_load(&mp->state) != 1) mp = NULL;  // (built for the next frames)
             if (mp) pr->mv[1][ps.mvec] = mp;
         }
-        if (mp) pr = mp, mvec_masked();
+        if (mp) pr = mp, mvec_masked(), mvec_masked_draw = true;
     }
     // ---- ray tracing capture (raytrace.c): a triangle list of the scene's G-buffer pass (or of a shadow map) is drawn
     // with its capture program, whose vertex shader also writes the positions
@@ -8844,6 +8857,7 @@ have_pipe: {
         int i = g_cur_fs_hash == logged[0] ? -1 : !logged[0] ? 0 : g_cur_fs_hash == logged[1] ? -1 : !logged[1] ? 1 : -1;
         if (i >= 0) LOG("[fxaa] the game's FXAA off (fs hash %016llx)\n", (unsigned long long)(logged[i] = g_cur_fs_hash));
     }
+    const bool had_special_fix = drw.up_fix.sx > 0 || drw.fxaa_off || drw.capture_tex != NULL || drw.hud_clip || drw.hud_cut;
     VkDescriptorSet fset = vr_draw_rune_test
         ? stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii, dyn, &ndyn)
         : vr_stage1_set(pr, pr->set_layout[1], pr->fi, rs0, tint, fii, dyn, &ndyn);
@@ -8851,6 +8865,7 @@ have_pipe: {
     if (profd) prof_sets += SDL_GetTicksNS() - prof_t1_;
     PZ_SPAN("exec/draw/sets", pz6, PZ_NOW());
     VkDescriptorSet sets[2] = {vset, fset};
+    const bool ndyn_ok = ndyn <= 32;
     if (ndyn > 32) ndyn = 32;
     if (dc.layout != pr->layout || dc.sets[0] != vset || dc.sets[1] != fset || dc.ndyn != (uint32_t)ndyn ||
         memcmp(dc.dyn, dyn, (size_t)ndyn * 4)) {
@@ -9087,8 +9102,11 @@ have_pipe: {
                                                (unsigned long long)g_cur_fs_hash);
     }
     cum_draws++;
-    vr_fast_draw_arm(r, pr, indexed, native, lens_draw, mvec_draw, mdp != NULL, rt_cap_kind, oq,
-                     ib_direct, all_vbuf_direct, lst_on || rt_spike_period(), mode, itype_vk, count);
+    vr_fast_draw_arm(r, pr, base_vi, indexed, native, lens_draw, mvec_draw, mdp != NULL,
+                     mvec_masked_draw || had_special_fix || !ndyn_ok,
+                     mvec_pkey, mvec_skey, mvec_vs_streams, mvec_flags, mvec_ninst, mvec_in,
+                     rt_cap_kind, oq, ib_direct, all_vbuf_direct, lst_on || rt_spike_period(),
+                     mode, itype_vk, count);
     if (g_debug_frame) pick_after_draw();
     if (g_gpuprof_frame && gp_n) {
         if (!gp_draws[gp_n - 1]) {  // first draw of the row: its fragment shader hash
@@ -11605,28 +11623,41 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_BIND_VERTEX_BUFFERS: {
-            bool changed = false;
+            uint32_t changed = 0;
             for (uint64_t i = 0; i < r->x[1] && r->x[0] + i < 16; i++) {
                 uint64_t s = r->x[0] + i;
                 if (memcmp(&st.vbuf[s], (uint8_t *)x + i * 16, 16)) {
                     nvn_bind_ranges(&st.vbuf[s], (uint8_t *)x + i * 16, 1, "vertex", 0, s);
                     vbuf_slot_gen[s]++;
-                    changed = true;
+                    changed |= 1u << s;
                 }
             }
-            if (changed) { vbuf_gen++; fast_draw.valid = false; }
+            if (changed) {
+                vbuf_gen++;
+                if (pc_vr_enabled()) fast_draw.vbuf_dirty |= (uint16_t)changed;
+                else fast_draw.valid = false;
+            }
             break;
         }
         case CMD_BIND_UNIFORM_BUFFERS: {
-            bool changed = false;
+            uint32_t changed = 0;
             for (uint64_t i = 0; i < r->x[2] && r->x[1] + i < 18 && r->x[0] < 6; i++) {
-                Range *dst = &st.ubuf[r->x[0]][r->x[1] + i];
+                uint64_t slot = r->x[1] + i;
+                Range *dst = &st.ubuf[r->x[0]][slot];
                 if (memcmp(dst, (uint8_t *)x + i * 16, 16)) {
-                    nvn_bind_ranges(dst, (uint8_t *)x + i * 16, 1, "constant", r->x[0], r->x[1] + i);
-                    changed = true;
+                    nvn_bind_ranges(dst, (uint8_t *)x + i * 16, 1, "constant", r->x[0], slot);
+                    changed |= 1u << slot;
                 }
             }
-            if (changed && r->x[0] < 6) { ubuf_gen[r->x[0]]++; fast_draw.valid = false; }
+            if (changed && r->x[0] < 6) {
+                ubuf_gen[r->x[0]]++;
+                if (pc_vr_enabled() && r->x[0] < 2 && !(changed & ~0x3FFFu)) {
+                    if (r->x[0] == 0) fast_draw.ubuf0_dirty |= (uint16_t)changed;
+                    else fast_draw.ubuf1_dirty |= (uint16_t)changed;
+                } else {
+                    fast_draw.valid = false;
+                }
+            }
             if (g_debug_frame && getenv("SAVAGEWIND_LOG_BINDS")) {
                 LOG("[bind] ubuf stage %llu slots %llu+%llu:", (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                     (unsigned long long)r->x[2]);
