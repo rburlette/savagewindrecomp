@@ -42,6 +42,7 @@
 #include <time.h>
 
 #include "../../platform.h"
+#include "../../platform/pc_vr_renderer_cpu.h"
 
 // ================================================================== the ring
 typedef void (*PktFn)(const void *args);
@@ -218,7 +219,7 @@ static void *run(void *arg) {
     (void)arg;
     is_recorder = true;
     prof_thread_name("vk-record");
-    plat_thread_elevate();
+    pc_vr_elevate_thread(PC_VR_RECORDER);
     extern void control_prof_thread(const char *name);  // runtime/control_prof.c (`threads`)
     control_prof_thread("recorder");
     uint64_t t = 0;

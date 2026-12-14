@@ -91,15 +91,18 @@ static bool pc_vr_data_watch_exception(EXCEPTION_POINTERS *ep) {
 }
 
 #include "../pc_vr.h"
+#include "pc_vr_renderer_cpu.h"
+#include "pc_vr_ideal_cpu.h"
 
 // PC VR: soft-pin critical threads (guest-main, nvn-queue, vk-record) to Performance cores on hybrid Intel CPUs
 // via SetThreadSelectedCpuSets so Windows 11 does not demote render translation onto E-cores under sustained PL1 load.
-static void pc_vr_pin_performance_cores(void) {
+static void pc_vr_pin_performance_cores(PcVrThreadRole role) {
     if (!pc_vr_enabled()) return;
     typedef BOOL(WINAPI *GetCpuSetInfoFn)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
     typedef BOOL(WINAPI *SetThreadCpuSetsFn)(HANDLE, const ULONG *, ULONG);
     static ULONG pcore_ids[128];
     static ULONG pcore_count;
+    static PcVrIdealCpus ideal;
     static SetThreadCpuSetsFn set_fn;
     static int init_done;
     if (!__atomic_load_n(&init_done, __ATOMIC_ACQUIRE)) {
@@ -126,12 +129,24 @@ static void pc_vr_pin_performance_cores(void) {
                         o += info->Size;
                     }
                     if (max_eff > min_eff) {
+                        const char *targets = getenv("SAVAGEWIND_PC_VR_IDEAL_CPUS");
+                        uint64_t cores[64] = {0};
                         for (ULONG o = 0; o < bytes && pcore_count < 128;) {
                             PSYSTEM_CPU_SET_INFORMATION info = (PSYSTEM_CPU_SET_INFORMATION)(buf + o);
                             if (!info->Size) break;
-                            if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff)
+                            if (info->Type == CpuSetInformation && info->CpuSet.EfficiencyClass == max_eff) {
                                 pcore_ids[pcore_count++] = info->CpuSet.Id;
+                                unsigned core = info->CpuSet.CoreIndex, lp = info->CpuSet.LogicalProcessorIndex;
+                                if (targets && !info->CpuSet.Group && core < 64 && lp < 64 &&
+                                    (!info->CpuSet.Allocated || info->CpuSet.AllocatedToTargetProcess))
+                                    cores[core] |= 1ull << lp;
+                            }
                             o += info->Size;
+                        }
+                        if (targets) {
+                            if (GetActiveProcessorGroupCount() == 1) ideal = pc_vr_ideal_cpus(targets, cores);
+                            if (ideal.translator == ideal.recorder)
+                                fprintf(stderr, "[pc-vr] ideal CPUs unavailable, specify two distinct P-cores in group 0\n");
                         }
                         if (pcore_count)
                             fprintf(stderr, "[pc-vr] hybrid CPU: pinning critical threads to %lu P-core logical processors (eff=%u)\n",
@@ -144,5 +159,26 @@ static void pc_vr_pin_performance_cores(void) {
         }
         pthread_mutex_unlock(&lock);
     }
-    if (pcore_count && set_fn) set_fn(GetCurrentThread(), pcore_ids, pcore_count);
+    if (!pcore_count || !set_fn) return;
+    HANDLE thread = GetCurrentThread();
+    BOOL selected = set_fn(thread, pcore_ids, pcore_count);
+    if (role == PC_VR_OTHER || ideal.translator == ideal.recorder) return;
+
+    // Keep the entire P-core set available to both threads. Only their preferred LPs differ.
+    const bool producer = role == PC_VR_TRANSLATOR;
+    const char *name = producer ? "translator" : "recorder";
+    unsigned lp = producer ? ideal.translator : ideal.recorder;
+    GROUP_AFFINITY allowed;
+    if (!selected || !GetThreadGroupAffinity(thread, &allowed) || allowed.Group || !(allowed.Mask & (1ull << lp))) {
+        fprintf(stderr, "[pc-vr] renderer ideal %s unavailable, check CPU sets and affinity\n", name);
+        return;
+    }
+    DWORD previous = SetThreadIdealProcessor(thread, lp);
+    PROCESSOR_NUMBER actual;
+    if (previous == (DWORD)-1 || !GetThreadIdealProcessorEx(thread, &actual)) {
+        fprintf(stderr, "[pc-vr] renderer ideal %s request or query failed (error %lu)\n", name, GetLastError());
+        return;
+    }
+    fprintf(stderr, "[pc-vr] renderer ideal %s target=%u previous=%lu readback=%u:%u P-set=%lu\n",
+            name, lp, previous, (unsigned)actual.Group, (unsigned)actual.Number, pcore_count);
 }

@@ -9,6 +9,7 @@
 #include "../game_sites.h"
 #include "../kernel.h"
 #include "../platform.h"
+#include "../platform/pc_vr_renderer_cpu.h"
 #include "../prof.h"
 #include "../perfmon.h"
 #include "../pc_vr.h"
@@ -251,7 +252,7 @@ static void qop_run(const QOp *o) {
 static void *queue_thread(void *arg) {
     (void)arg;
     prof_thread_name("nvn-queue");
-    plat_thread_elevate();
+    pc_vr_elevate_thread(PC_VR_TRANSLATOR);
     kernel_sample_host_thread();
     extern void control_prof_thread(const char *name);  // runtime/control_prof.c (`threads`)
     control_prof_thread("render");

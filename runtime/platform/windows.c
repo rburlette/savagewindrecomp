@@ -390,14 +390,16 @@ static bool cpu_hybrid(void) {
 // render thread, the recorder) on P-cores (#650). Elsewhere it starved the game's other threads: with SMT and one
 // logical processor per core (plat_cpu_placement), Ryzen 7 7800X3D / 5700X3D players got frames of 0.3-1.2 s,
 // also standing still, which SAVAGEWIND_ONE_PER_CORE=0 removed (#883). SAVAGEWIND_THREAD_ELEVATE=1/0: always / never.
-void plat_thread_elevate(void) {
+void pc_vr_elevate_thread(PcVrThreadRole role) {
     static int on = -1;
     if (on < 0) on = getenv("SAVAGEWIND_THREAD_ELEVATE") ? atoi(getenv("SAVAGEWIND_THREAD_ELEVATE")) != 0 : cpu_hybrid();
     if (on) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        pc_vr_pin_performance_cores();
+        pc_vr_pin_performance_cores(role);
     }
 }
+
+void plat_thread_elevate(void) { pc_vr_elevate_thread(PC_VR_OTHER); }
 
 // ---- process
 // Release builds are GUI-subsystem executables (no console window): stdout / stderr go to savagewind.log next to the
