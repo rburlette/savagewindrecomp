@@ -700,8 +700,11 @@ void vk_gpu_collect(void) {
 }
 
 // Submit the pending work (if any). wait/signal: binary semaphores for presentation (may be null).
+static void vr_particle_batch_flush(void);
+static void vr_particle_batch_reset(void);
 void vk_submit_extra(VkSemaphore wait, VkSemaphore signal, VkCommandBuffer extra) {
     (void)extra;
+    vr_particle_batch_flush();
     vk_end_pass();
     Sub *s = sub();
     if (!s->main_begun && !s->upload_begun && !wait && !signal) return;
@@ -6160,6 +6163,7 @@ static void vr_exec_fast_reset(void);
 void vk_exec_reset(void) {
     vk_mem_reset();
     vr_exec_fast_reset();
+    vr_particle_batch_reset();
     hc_list_gen++;
     vr_list_gen++;
     for (int i = 0; i < FPOOLS; i++) {
@@ -6501,7 +6505,7 @@ static inline VkDescriptorSet stage_set_reuse(Prog *p, VkDescriptorSetLayout lay
 #include "vr_exec_fast.inc"
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe, vr_batch_pipe; uint32_t local[3], vr_batch_cap; } CsProg;
 
 // Compute pipelines by translated shader and group size, whoever made them first (a dispatch or the pre-warm), as
 // WarmPipe for graphics.
@@ -6512,11 +6516,13 @@ typedef struct CsBuild {
     VkBindingInfo binds[MAX_BIND];
     VkDescriptorSetLayout set_layout;
     VkPipelineLayout layout;
-    VkPipeline pipe;
+    VkPipeline pipe, vr_batch_pipe;
+    uint32_t vr_batch_cap;
     _Atomic int state;  // 1 being built, 2 ready, 3 failed
     struct CsBuild *next;
 } CsBuild;
 static CsBuild *cs_builds;
+static void vr_particle_cs_make(CsBuild *c);
 
 static bool cs_get(const ShaderInfo *si, const uint32_t local[3], CsBuild **out) {
     pthread_mutex_lock(&warm_lock);
@@ -6564,7 +6570,7 @@ static void cs_make(CsBuild *c) {
         uint64_t mlk = mvk_modules_lock(m, VK_NULL_HANDLE);
         r = m ? vk_create_compute_pipelines(g_vk.pcache, 1, &ci, &c->pipe) : VK_ERROR_INVALID_SHADER_NV;
         mvk_modules_unlock(mlk);
-        if (r == VK_SUCCESS) cache_feedback(&fb);
+        if (r == VK_SUCCESS) { cache_feedback(&fb); vr_particle_cs_make(c); }
         else LOG("[compute] pipeline failed: %d\n", r);
     }
     pthread_mutex_lock(&warm_lock);
@@ -6594,6 +6600,8 @@ static void build_compute(void *arg) {
     cp->p.set_layout[0] = c->set_layout;
     cp->p.layout = c->layout;
     cp->pipe = c->pipe;
+    cp->vr_batch_pipe = c->vr_batch_pipe;
+    cp->vr_batch_cap = c->vr_batch_cap;
     atomic_store(&cp->p.state, atomic_load(&c->state) == 2 ? 1 : 2);
 }
 
@@ -7213,6 +7221,7 @@ bool vk_pso_wait(int ms, float *done) {
 }
 
 static void wait_built(_Atomic int *state);
+#include "vr_exec_particles.inc"
 static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
@@ -7221,6 +7230,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     // (skinning, particles, culling results) the game may read for good, and there are few of them (72 in BOTW)
     if (cp && atomic_load(&cp->p.state) == 0) wait_built(&cp->p.state);
     if (!cp || atomic_load(&cp->p.state) != 1) { stat_skipped++; return; }
+    if (vr_particle_batch_try(cp, gx, gy, gz)) return;
     gw_check((const uint32_t[6]){0, 0, 0, 0, 0, cp->si->cbuf_mask}, false, 0, 0);
     contact_flush();
     vk_end_pass();
@@ -11588,6 +11598,7 @@ static void exec_list(uint64_t handle, int depth) {
             LOG("[op] %u depth %d: %llx %llx %llx %llx %llx\n", r->op, depth, (unsigned long long)r->x[0], (unsigned long long)r->x[1],
                 (unsigned long long)r->x[2], (unsigned long long)r->x[3], (unsigned long long)r->x[4]);
         if (lst_on) { lst_op(depth, r); lst_depth = depth; }
+        vr_particle_batch_before_op(r);
         switch (r->op) {  // (key_gen: what the program and pipeline keys read; no-op binds preserve fast_draw and gens)
         case CMD_END:
             if (lst_on) lst_end(depth);
@@ -12066,6 +12077,7 @@ void backend_execute(uint64_t handle) {
         hc_list_gen++;
         hc_list_begin();
         exec_list(handle, 0);
+        vr_particle_batch_flush();
         mvec_sync();  // (the game may write the list's memory from here on)
     }
     in_execute = false;
