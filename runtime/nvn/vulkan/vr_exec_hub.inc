@@ -77,6 +77,7 @@ VrAimResult vr_aim_result;
 static uint64_t vr_aim_last_used_frame;  // last present that drew a reticle or ran a rune test
 // DLAA on each eye image at its placement (an experiment, vr_dlaa.h): scene_post's call, with the eye's scene depth.
 #include "vr_dlaa.h"
+#include "vr_fxaa_bypass.h"
 // D073, D088: the world-tied HUD. When the HUD draw being recorded is a marker's, a reticle's or the fade's
 // (vr_world_hud_draw, vr_hud_fade), how to move it into its eye's half: the model, the move and its geometry are
 // vr_world_hud.h, the hub below (HUD markers in the world). The move is applied to the draw's vertices, in the
@@ -1312,8 +1313,56 @@ static int vr_vrs_select_eye(float fov_out[4]) {
     return eye_out;
 }
 
+static __attribute__((noinline)) void vr_fxaa_bypass_build(Prog *pr) {
+    pr->vr_fxaa_tried = true;
+    if (!vr_fxaa_bypass_matches(g_cur_fs_hash, pr->fi, &pr->fkey)) return;
+    char *src = vr_fxaa_bypass_source();
+    ShaderInfo *fi = calloc(1, sizeof *fi);
+    Prog *b = calloc(1, sizeof *b);
+    if (!src || !fi || !b || !vr_fxaa_bypass_init_info(fi, pr->fi, src)) {
+        free(src);
+        free(fi);
+        free(b);
+        return;
+    }
+    b->vi = pr->vi;
+    b->fi = fi;
+    memcpy(b->code, pr->code, sizeof b->code);
+    memcpy(b->cmax, pr->cmax, sizeof b->cmax);
+    b->vkey = pr->vkey;
+    b->fkey = pr->fkey;
+    b->vs_uses_vid = pr->vs_uses_vid;
+    b->vr_field_cloud = pr->vr_field_cloud;
+    b->vr_lens_about_axis = pr->vr_lens_about_axis;
+    b->lean = pr->lean;
+    atomic_store(&b->state, 0);
+    compile_program(b);
+    if (atomic_load(&b->state) != 1) {
+        LOG("[pc-vr] FXAA bypass failed to compile; keeping game FXAA shader\n");
+        free(src);
+        free(fi);
+        free(b);
+        return;
+    }
+    pr->vr_fxaa_bypass = b;
+    LOG("[pc-vr] FXAA off: replaced 5-tap console FXAA (fs %016llx) with 1-tap passthrough\n",
+        (unsigned long long)g_cur_fs_hash);
+}
+
+// Replaces BOTW's 5-tap Console FXAA fragment shader with a 1-tap texture(t0, v0.xy) passthrough
+// whenever FXAA is dynamically off in PC VR (same condition as exec.c drw.fxaa_off).
+static inline void vr_fxaa_bypass_apply(Prog **program_ptr) {
+    if (__builtin_expect(g_cur_fs_hash != VR_FXAA_CONSOLE_FS_HASH || !pc_vr_enabled(), 1)) return;
+    if (g_settings.game_fxaa && !rt_temporal_upscaler() && !vr_dlaa_enabled()) return;
+    Prog *pr = *program_ptr;
+    if (!pr) return;
+    if (__builtin_expect(!pr->vr_fxaa_bypass && !pr->vr_fxaa_tried, 0)) vr_fxaa_bypass_build(pr);
+    if (pr->vr_fxaa_bypass) *program_ptr = pr->vr_fxaa_bypass;
+}
+
 // Routes a draw before begin_pass(); returns false if the draw should be skipped (handled/left out).
-static bool vr_draw_route_begin(Prog *program) {
+static bool vr_draw_route_begin(Prog **program_ptr) {
+    Prog *program = *program_ptr;
     vr_draw_field_cloud = program->vr_field_cloud;
     vr_backdrop_pictures_black = vr_backdrop_erase = vr_offscreen_capture_clear = false;
     vr_draw_to_hud_mask = false;
@@ -1333,6 +1382,8 @@ static bool vr_draw_route_begin(Prog *program) {
         (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) == PC_VR_LAYER_DRAW_PLACEMENT &&
         !(vr_draw_layer_draw & PC_VR_LAYER_DRAW_EYE))
         return false;
+    vr_fxaa_bypass_apply(program_ptr);
+    program = *program_ptr;
     const bool depth_or_stencil_tested = st.rt.depth && (st.ds[0] || st.ds[3]);
     const uint64_t present = renderer_present_count() + 1;
     // Direct-to-slot eye placement: render each eye straight into VrEyeSlot::image[eye] (R8G8B8A8_SRGB) instead of the

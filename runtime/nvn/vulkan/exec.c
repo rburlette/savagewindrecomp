@@ -3813,6 +3813,8 @@ typedef struct Prog {
     uint8_t set_idx[2][MAX_BIND];
     uint8_t set_n[2];
     bool has_rscale[2], has_tint[2];
+    struct Prog *vr_fxaa_bypass;  // (vr_fxaa_bypass.h) 1-tap passthrough when Console FXAA is off
+    bool vr_fxaa_tried;
 } Prog;
 
 static void prog_index_sets(Prog *p) {
@@ -9264,7 +9266,7 @@ static void draw_(CmdRec *r, bool indexed) {
         rtr_reflect_done(vk_cmd());
         st.rt_dirty = true;
     }
-    if (!vr_draw_route_begin(pr)) { stat_skipped++; return; }
+    if (!vr_draw_route_begin(&pr)) { stat_skipped++; return; }
     // (sun contact shadows, contact.c: the scene's light buffer darkened after its lighting composite; off in PC VR)
     if (!pc_vr_enabled()) contact_draw(pr->vkey.flip_y, pr->vkey.depth_minus_one);
     begin_pass();
