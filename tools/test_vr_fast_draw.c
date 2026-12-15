@@ -45,8 +45,7 @@ int profd = 0;
 
 static bool g_gpuprof_frame = false;
 static int nfbrun = 0;
-static uint64_t vr_prog_binds = 0;
-static uint64_t tex_gen[6], spool_gen, hc_list_gen = 1, vr_list_gen = 1;
+static uint64_t rt_gen = 1, tex_gen[6], spool_gen, hc_list_gen = 1, vr_list_gen = 1;
 static uint64_t vbuf_slot_gen[16];
 static uint64_t fb_draws, stat_draws, draws_total, cum_draws, stat_fast_draws, stat_vr_pipe_hits;
 static uint64_t stat_vr_vbuf_hits, stat_vr_ftex_hits;
@@ -82,8 +81,11 @@ static FrameDescPool *fpool_cur(void) { return &cur_fpool; }
 static uint32_t vr_draw_screen, vr_draw_marker, vr_draw_layer_draw;
 static PcVrPaneRole vr_draw_role;
 static bool vr_draw_rune_test, vr_draw_to_hud_image, vr_draw_to_hud_mask, vr_draw_field_cloud;
-static bool vr_backdrop_pictures_black;
+static bool vr_pass_to_hud_image, vr_pass_to_hud_mask, vr_pass_vrs_active;
+static bool vr_backdrop_pictures_black, vr_backdrop_erase;
 static int vr_pass_to_eye = -1;
+static uint32_t rt_format(int i) { return st.rt.color[i] ? st.rt.color[i]->format : 0; }
+int rt_kind(uint32_t f) { return f == 0x27 ? 2 : 0; }
 static uint64_t vr_draw_eye_tag, vr_active_eye_tag;
 static struct { bool active; } vr_world_hud;
 static struct { unsigned kind; } hud_scope;
@@ -463,32 +465,58 @@ int main(void) {
     fbk.draw = false;
     mock_stage1_tex[0] = NULL;
 
-    // 9. L1 cross-program & cross-pipeline memos survive CMD_BIND_PROGRAM (key_gen++, vr_prog_binds++) and invalidate on fixed state key_gen++.
+    // 9. Exact 8-bit interned cross-material memos: Material A (layout 1, opaque) -> Material B (layout 2, blended)
+    //    -> Material A (layout 1, opaque) hits BOTH vr_prog_memo and vr_pipe_memo even after key_gen increments!
     NvnProgram np_a = {.stage_mask = 3, .stages = {[0] = {.code_addr = 0x11000ULL}, [1] = {.code_addr = 0x22000ULL}}};
     NvnProgram np_b = {.stage_mask = 3, .stages = {[0] = {.code_addr = 0x33000ULL}, [1] = {.code_addr = 0x44000ULL}}};
     Prog pr_b = pr;
     Pipe pipe_a = {.pipe = (VkPipeline)(uintptr_t)0xAA01u};
     Pipe pipe_b = {.pipe = (VkPipeline)(uintptr_t)0xBB02u};
+    ps.ncolor = 2;
+    ps.color[0] = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ps.color[1] = VK_FORMAT_R8G8B8A8_UNORM;
     st.program = &np_a;
+    st.nattrib = 2;
+    st.attrib[0] = 0x0112u;
+    st.attrib[1] = 0x2015u;
+    st.color_state[0] = 0;
+    fast_draw.dyn_dirty |= VR_KEY_VLAYOUT | VR_KEY_RBLEND;
     vr_prog_memo_store(0, 1, false, &pr);
     vr_pipe_memo_store(&pr, 2, false, false, &pipe_a);
-    // Simulate CMD_BIND_PROGRAM -> np_b
+
+    // Switch to Material B with a DIFFERENT vertex layout AND alpha blend enabled (bumping key_gen 3x!)
     st.program = &np_b;
-    key_gen++;
-    vr_prog_binds++;
+    st.nattrib = 3;
+    st.attrib[2] = 0x4018u;
+    st.color_state[0] = 1;
+    st.blend[0][1] = 4;
+    st.blend[0][2] = 6;
+    key_gen += 3;
+    fast_draw.dyn_dirty |= VR_KEY_VLAYOUT | VR_KEY_RBLEND;
     CHECK(vr_prog_memo_lookup(0, 1, false) == NULL);
+    CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == NULL);  // even with pr, layout & blend differ so must miss!
     vr_prog_memo_store(0, 1, false, &pr_b);
     vr_pipe_memo_store(&pr_b, 2, false, false, &pipe_b);
-    // Switch back to np_a via CMD_BIND_PROGRAM: BOTH prog and pipe hit in L1!
+
+    // Switch back to Material A's program, vertex layout, and opaque blend state (bumping key_gen 3x more!): MUST HIT!
     st.program = &np_a;
-    key_gen++;
-    vr_prog_binds++;
+    st.nattrib = 2;
+    st.attrib[2] = 0;
+    st.color_state[0] = 0;
+    key_gen += 3;
+    fast_draw.dyn_dirty |= VR_KEY_VLAYOUT | VR_KEY_RBLEND;
     CHECK(vr_prog_memo_lookup(0, 1, false) == &pr);
     CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == &pipe_a);
     CHECK(stat_vr_pipe_hits == 1);
-    // Simulate fixed-state mutation (e.g. CMD_BIND_BLEND: key_gen++ alone without vr_prog_binds++): must invalidate!
-    key_gen++;
-    CHECK(vr_prog_memo_lookup(0, 1, false) == NULL);
+
+    // Genuinely distinct blend or pass format state on Material A must MISS!
+    st.color_state[0] = 1;
+    fast_draw.dyn_dirty |= VR_KEY_RBLEND;
+    CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == NULL);
+    st.color_state[0] = 0;
+    fast_draw.dyn_dirty |= VR_KEY_RBLEND;
+    ps.serial++;
+    ps.depth = VK_FORMAT_D32_SFLOAT;
     CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == NULL);
 
     // 10. Dirty-bit dynamic state & viewport/scissor skip tracking.

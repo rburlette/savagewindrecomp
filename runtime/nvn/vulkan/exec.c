@@ -144,6 +144,11 @@ ExecBarrier barr = {.other = true, .vtx_hazard = true};
 ExecDraw drw = {.vp_sx = 1, .vp_sy = 1};
 // PC VR: consecutive-identical-state indexed draw fast-path (BOTW sub-cell grass/flower/model splits).
 // Invalidated on actual state mutations, pass end, submit, dyn_forget, or reset.
+#define VR_DYN_STATE   1u
+#define VR_DYN_VP_SC   2u
+#define VR_KEY_VLAYOUT 4u
+#define VR_KEY_RBLEND  8u
+
 static struct {
     bool valid;
     uint8_t dyn_dirty;
@@ -152,7 +157,6 @@ static struct {
     VkIndexType itype_vk;
     uint64_t eye_tag, active_eye_tag;
 } fast_draw = {.dyn_dirty = 0xFF};
-static uint64_t vr_prog_binds;
 static uint64_t stat_fast_draws, stat_vr_pipe_hits;
 static uint64_t stat_vr_stage0_hits, stat_vr_stage0_calls;
 static uint64_t stat_vr_stage1_hits, stat_vr_stage1_calls;
@@ -1581,6 +1585,7 @@ static void st_defaults(void) {
     spool_gen++;
     vr_list_gen++;
     fast_draw.valid = false;
+    fast_draw.dyn_dirty = 0xFF;
     for (int i = 0; i < 16; i++) {
         st.viewport[i][2] = 1280; st.viewport[i][3] = 720;
         st.scissor[i][2] = 16384; st.scissor[i][3] = 16384;
@@ -11608,28 +11613,28 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_BIND_PROGRAM: {
             NvnProgram *np = (NvnProgram *)(uintptr_t)r->x[0];
-            if (st.program != np) { st.program = np; key_gen++; vr_prog_binds++; fast_draw.valid = false; }
+            if (st.program != np) { st.program = np; key_gen++; fast_draw.valid = false; }
             break;
         }
         case CMD_BIND_BLEND: {
             uint8_t *b = x;
-            if (memcmp(st.blend[b[0] & 7], b, 8)) { memcpy(st.blend[b[0] & 7], b, 8); key_gen++; fast_draw.valid = false; }
+            if (memcmp(st.blend[b[0] & 7], b, 8)) { memcpy(st.blend[b[0] & 7], b, 8); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_KEY_RBLEND; }
             break;
         }
         case CMD_BIND_CHANNEL_MASK:
-            if (memcmp(&st.channel_mask, x, 4)) { memcpy(&st.channel_mask, x, 4); key_gen++; fast_draw.valid = false; }
+            if (memcmp(&st.channel_mask, x, 4)) { memcpy(&st.channel_mask, x, 4); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_KEY_RBLEND; }
             break;
         case CMD_BIND_COLOR:
-            if (memcmp(st.color_state, x, 4)) { memcpy(st.color_state, x, 4); key_gen++; fast_draw.valid = false; }
+            if (memcmp(st.color_state, x, 4)) { memcpy(st.color_state, x, 4); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_KEY_RBLEND; }
             break;
         case CMD_BIND_DEPTH_STENCIL:
             if (memcmp(st.ds, x, 8)) { memcpy(st.ds, x, 8); fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         case CMD_BIND_MULTISAMPLE:
-            if (memcmp(st.ms, x, 0x18)) { memcpy(st.ms, x, 0x18); key_gen++; fast_draw.valid = false; }
+            if (memcmp(st.ms, x, 0x18)) { memcpy(st.ms, x, 0x18); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_KEY_RBLEND; }
             break;
         case CMD_BIND_POLYGON:
-            if (memcmp(st.poly, x, 4)) { memcpy(st.poly, x, 4); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
+            if (memcmp(st.poly, x, 4)) { memcpy(st.poly, x, 4); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE | VR_KEY_RBLEND; }
             break;
         case CMD_BIND_VERTEX_ATTRIB: {
             int na = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
@@ -11638,6 +11643,7 @@ static void exec_list(uint64_t handle, int depth) {
                 memcpy(st.attrib, x, (size_t)na * 4);
                 key_gen++;
                 fast_draw.valid = false;
+                fast_draw.dyn_dirty |= VR_KEY_VLAYOUT;
             }
             break;
         }
@@ -11648,6 +11654,7 @@ static void exec_list(uint64_t handle, int depth) {
                 memcpy(st.stream, x, (size_t)ns * 8);
                 key_gen++;
                 fast_draw.valid = false;
+                fast_draw.dyn_dirty |= VR_KEY_VLAYOUT;
             }
             break;
         }
@@ -11848,7 +11855,7 @@ static void exec_list(uint64_t handle, int depth) {
             static bool logged;
             if (r->x[0] && !logged) { logged = true; LOG("[nvn] SetDepthClamp on (depth clamp %s)\n", g_vk.depth_clamp ? "supported" : "not supported"); }
             bool dc_val = r->x[0] != 0 && !off;
-            if (st.depth_clamp != dc_val) { st.depth_clamp = dc_val; key_gen++; fast_draw.valid = false; }
+            if (st.depth_clamp != dc_val) { st.depth_clamp = dc_val; key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_KEY_RBLEND; }
             break;
         }
         case CMD_SET_RASTERIZER_DISCARD: {

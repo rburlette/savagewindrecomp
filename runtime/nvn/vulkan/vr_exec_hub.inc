@@ -629,6 +629,7 @@ static void vr_hud_erase_key_sync(void) {
     if (vr_backdrop_erase != vr_last_backdrop_erase) {
         vr_last_backdrop_erase = vr_backdrop_erase;
         key_gen++;
+        fast_draw.dyn_dirty |= VR_KEY_RBLEND;
     }
 }
 

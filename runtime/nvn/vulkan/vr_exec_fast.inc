@@ -5,8 +5,9 @@
 //  0. Per-slot vertex stream guest_fetch() memo + submission-cached ZERO_BINDING ({0,0,0,1}) vertex span.
 //  1. Consecutive-identical-state indexed draw fast path supporting per-object dynamic UBOs, direct VBO switches,
 //     ZERO_BINDING, motion vectors, reactive-mask draws, 6-index billboards/light-shafts, and terrain feedback loops.
-//  2. L1-resident (9 KB total) cross-program & cross-pipeline memos keyed by (key_gen - vr_prog_binds) so same-pass
-//     CMD_BIND_PROGRAM switches skip ShaderKey/get_program and 700-byte PipeKey build/hash/pipe_tab L3 probes.
+//  2. Exact memcmp-backed 8-bit interned (pass, vertex-layout, raster/blend) IDs + compact 32 KB cross-material
+//     program & pipeline memos so Material A -> B -> A switches across passes, eyes, and frames skip ShaderKey /
+//     get_program and 700-byte PipeKey build/hash/pipe_tab L3 probes.
 //  3. Dirty-bit dynamic Vulkan state & viewport/scissor skip for unchanged in-pass draws (0 KB static tables).
 //  4. 1-slot L1 generation-equality fragment texture_info() front-filter backed by a compact 28.5 KB (32x2, ntex<=8)
 //     same-pass multi-material victim cache on material switches.
@@ -15,8 +16,12 @@
 #include "vr_vs_dyn.h"
 VrDynUboBindings vr_last_dyn_ubo[2];
 
-#define VR_DYN_STATE 1u
-#define VR_DYN_VP_SC 2u
+#ifndef VR_DYN_STATE
+#define VR_DYN_STATE   1u
+#define VR_DYN_VP_SC   2u
+#define VR_KEY_VLAYOUT 4u
+#define VR_KEY_RBLEND  8u
+#endif
 
 // ------------------------------------------------ 0. Per-slot vertex stream memo & submission-cached ZERO_BINDING span
 static struct {
@@ -474,45 +479,259 @@ static inline void vr_fast_draw_arm(CmdRec *r, Prog *pr, const ShaderInfo *base_
     if (mvec_ninst) memcpy(vr_fast_ext.mvec_in, mvec_in, sizeof vr_fast_ext.mvec_in[0] * mvec_ninst);
 }
 
-// ----------------------------------------- 2. L1-resident (9 KB) cross-program & cross-pipeline memos for draw_()
-// key_gen increments on both fixed pipeline/pass state changes AND CMD_BIND_PROGRAM; subtracting vr_prog_binds isolates
-// fixed pipeline/pass/vertex-attrib/blend/target state alone so material program switches hit in L1 in ~4 ns.
-#define VR_KEY_MEMO_SETS 64
-#define VR_KEY_MEMO_WAYS 2
+// --------------------- 2. Exact 8-bit interned fixed-state IDs + cross-material program & pipeline memos for draw_()
+// BOTW re-binds vertex attributes, streams, polygon cull/fill, and blend states alongside CMD_BIND_PROGRAM on material
+// switches, which bumps monotonic key_gen on every material transition. Interning the ~20 distinct vertex layouts, ~8
+// fixed raster/blend states, and ~15 render-pass attachment configs into exact memcmp-verified 8-bit IDs lets
+// Material A -> Material B -> Material A hit in O(1) across material switches, both eyes, and consecutive frames.
+#define VR_VLAYOUT_MAX   128
+#define VR_VLAYOUT_HTAB  256
+#define VR_RBLEND_MAX    64
+#define VR_RBLEND_HTAB   128
+#define VR_PASS_FMT_MAX  64
+#define VR_PASS_FMT_HTAB 128
+#define VR_KEY_MEMO_SETS 128
+#define VR_KEY_MEMO_WAYS 4
 
-static inline uint64_t vr_pipe_state_gen(void) {
-    return key_gen - vr_prog_binds;
+typedef struct {
+    uint16_t nattrib, nstream;
+    uint32_t attrib[16];
+    uint32_t stream[16][2];
+} VrVlayoutKey;
+
+typedef struct {
+    uint32_t channel_mask;
+    uint8_t color_enable;
+    uint8_t flags;
+    uint8_t pad[2];
+    uint8_t blend[8][6];
+} VrRblendKey;
+
+typedef struct {
+    VkFormat color[8], depth, stencil;
+    uint32_t samples;
+    uint8_t ncolor, rt_present_mask, rt_float_mask, flags;
+    int8_t mvec;
+    uint8_t pad[3];
+} VrPassFmtKey;
+
+static uint32_t vr_intern_epoch = 1;
+static VrVlayoutKey vr_vlayout_tab[VR_VLAYOUT_MAX];
+static uint8_t vr_vlayout_htab[VR_VLAYOUT_HTAB];
+static uint8_t vr_vlayout_n, vr_cur_vlayout_id;
+
+static VrRblendKey vr_rblend_tab[VR_RBLEND_MAX];
+static uint8_t vr_rblend_htab[VR_RBLEND_HTAB];
+static uint8_t vr_rblend_n, vr_cur_rblend_id;
+
+static VrPassFmtKey vr_pass_fmt_tab[VR_PASS_FMT_MAX];
+static uint8_t vr_pass_fmt_htab[VR_PASS_FMT_HTAB];
+static uint8_t vr_pass_fmt_n, vr_cur_pass_fmt_id;
+static uint64_t vr_cur_pass_serial, vr_cur_pass_rt_gen;
+static uint32_t vr_cur_pass_vgen;
+
+static uint64_t vr_cur_rt_kinds, vr_cur_rtk_rt_gen;
+static uint32_t vr_cur_rtk_vgen;
+
+static inline uint64_t vr_hash_bytes64(const void *p, size_t n) {
+    const uint8_t *b = (const uint8_t *)p;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (; n >= 8; n -= 8, b += 8) {
+        uint64_t w;
+        memcpy(&w, b, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 29;
+    }
+    for (; n; n--, b++) h = (h ^ *b) * 0x100000001B3ULL;
+    return h ^ (h >> 32);
+}
+
+static inline void vr_intern_overflow_reset(void) {
+    if (!++vr_intern_epoch) vr_intern_epoch = 1;
+    memset(vr_vlayout_htab, 0, sizeof vr_vlayout_htab);
+    memset(vr_rblend_htab, 0, sizeof vr_rblend_htab);
+    memset(vr_pass_fmt_htab, 0, sizeof vr_pass_fmt_htab);
+    vr_vlayout_n = vr_cur_vlayout_id = 0;
+    vr_rblend_n = vr_cur_rblend_id = 0;
+    vr_pass_fmt_n = vr_cur_pass_fmt_id = 0;
+    vr_cur_pass_serial = 0;
+    fast_draw.dyn_dirty |= VR_KEY_VLAYOUT | VR_KEY_RBLEND;
+}
+
+static inline uint8_t vr_vlayout_id(void) {
+    if (!(fast_draw.dyn_dirty & VR_KEY_VLAYOUT) && vr_cur_vlayout_id) return vr_cur_vlayout_id;
+    VrVlayoutKey k;
+    memset(&k, 0, sizeof k);
+    const unsigned na = st.nattrib < 0 ? 0u : (st.nattrib > 16 ? 16u : (unsigned)st.nattrib);
+    const unsigned ns = st.nstream < 0 ? 0u : (st.nstream > 16 ? 16u : (unsigned)st.nstream);
+    k.nattrib = (uint16_t)na;
+    k.nstream = (uint16_t)ns;
+    if (na) memcpy(k.attrib, st.attrib, na * sizeof k.attrib[0]);
+    if (ns) memcpy(k.stream, st.stream, ns * sizeof k.stream[0]);
+    uint64_t h = ((uint64_t)na << 16) ^ ns;
+    for (unsigned i = 0; i < na; i++) h = (h ^ k.attrib[i]) * 0x9E3779B97F4A7C15ULL;
+    for (unsigned i = 0; i < ns; i++) {
+        uint64_t sw;
+        memcpy(&sw, k.stream[i], 8);
+        h = (h ^ sw) * 0xBF58476D1CE4E5B9ULL;
+    }
+    unsigned slot = (unsigned)((h ^ (h >> 29)) & (VR_VLAYOUT_HTAB - 1));
+    while (vr_vlayout_htab[slot]) {
+        const uint8_t id = vr_vlayout_htab[slot];
+        if (!memcmp(&vr_vlayout_tab[id - 1], &k, sizeof k)) {
+            vr_cur_vlayout_id = id;
+            fast_draw.dyn_dirty &= (uint8_t)~VR_KEY_VLAYOUT;
+            return id;
+        }
+        slot = (slot + 1) & (VR_VLAYOUT_HTAB - 1);
+    }
+    if (vr_vlayout_n >= VR_VLAYOUT_MAX) {
+        vr_intern_overflow_reset();
+        slot = (unsigned)((h ^ (h >> 29)) & (VR_VLAYOUT_HTAB - 1));
+    }
+    const uint8_t id = ++vr_vlayout_n;
+    vr_vlayout_tab[id - 1] = k;
+    vr_vlayout_htab[slot] = id;
+    vr_cur_vlayout_id = id;
+    fast_draw.dyn_dirty &= (uint8_t)~VR_KEY_VLAYOUT;
+    return id;
+}
+
+static inline uint8_t vr_rblend_id(void) {
+    if (!(fast_draw.dyn_dirty & VR_KEY_RBLEND) && vr_cur_rblend_id) return vr_cur_rblend_id;
+    VrRblendKey k;
+    memset(&k, 0, sizeof k);
+    k.channel_mask = st.channel_mask;
+    k.color_enable = st.color_state[0];
+    k.flags = (uint8_t)((st.ms[0xC] != 0 ? 1u : 0u) |
+                        (st.poly[2] != 1 ? 2u : 0u) |
+                        ((st.depth_clamp && g_vk.depth_clamp) ? 4u : 0u) |
+                        (vr_backdrop_erase ? 8u : 0u));
+    if (k.color_enable) {
+        for (unsigned i = 0; i < 8; i++)
+            if ((k.color_enable >> i) & 1u) memcpy(k.blend[i], st.blend[i] + 1, 6);
+    }
+    const uint64_t h = k.color_enable ? vr_hash_bytes64(&k, sizeof k) : vr_hash_bytes64(&k, 8);
+    unsigned slot = (unsigned)((h ^ (h >> 27)) & (VR_RBLEND_HTAB - 1));
+    while (vr_rblend_htab[slot]) {
+        const uint8_t id = vr_rblend_htab[slot];
+        if (!memcmp(&vr_rblend_tab[id - 1], &k, sizeof k)) {
+            vr_cur_rblend_id = id;
+            fast_draw.dyn_dirty &= (uint8_t)~VR_KEY_RBLEND;
+            return id;
+        }
+        slot = (slot + 1) & (VR_RBLEND_HTAB - 1);
+    }
+    if (vr_rblend_n >= VR_RBLEND_MAX) {
+        vr_intern_overflow_reset();
+        slot = (unsigned)((h ^ (h >> 27)) & (VR_RBLEND_HTAB - 1));
+    }
+    const uint8_t id = ++vr_rblend_n;
+    vr_rblend_tab[id - 1] = k;
+    vr_rblend_htab[slot] = id;
+    vr_cur_rblend_id = id;
+    fast_draw.dyn_dirty &= (uint8_t)~VR_KEY_RBLEND;
+    return id;
+}
+
+static inline uint8_t vr_pass_fmt_id(void) {
+    extern uint32_t vk_view_gen;
+    if (vr_cur_pass_fmt_id && vr_cur_pass_serial == ps.serial &&
+        vr_cur_pass_rt_gen == rt_gen && vr_cur_pass_vgen == vk_view_gen)
+        return vr_cur_pass_fmt_id;
+    VrPassFmtKey k;
+    memset(&k, 0, sizeof k);
+    const uint32_t nc = ps.ncolor < 8 ? ps.ncolor : 8;
+    k.ncolor = (uint8_t)ps.ncolor;
+    if (nc) memcpy(k.color, ps.color, nc * sizeof k.color[0]);
+    k.depth = ps.depth;
+    k.stencil = ps.stencil;
+    k.samples = ps.samples;
+    k.mvec = (int8_t)ps.mvec;
+    for (uint32_t i = 0; i < nc; i++) {
+        if (!st.rt.color[i]) continue;
+        k.rt_present_mask |= (uint8_t)(1u << i);
+        if (!rt_kind(rt_format((int)i))) k.rt_float_mask |= (uint8_t)(1u << i);
+    }
+    const bool map_2250 = st.rt.color[0] && st.rt.color[0]->target == 1 &&
+                          st.rt.color[0]->width == 2250 && st.rt.color[0]->height == 1080;
+    k.flags = (uint8_t)((vr_pass_to_hud_image ? 1u : 0u) |
+                        (vr_pass_to_hud_mask ? 2u : 0u) |
+                        (vr_pass_to_eye >= 0 ? 4u : 0u) |
+                        (vr_pass_vrs_active ? 8u : 0u) |
+                        (map_2250 ? 16u : 0u));
+    const uint64_t h = vr_hash_bytes64(&k, sizeof k);
+    unsigned slot = (unsigned)((h ^ (h >> 27)) & (VR_PASS_FMT_HTAB - 1));
+    while (vr_pass_fmt_htab[slot]) {
+        const uint8_t id = vr_pass_fmt_htab[slot];
+        if (!memcmp(&vr_pass_fmt_tab[id - 1], &k, sizeof k)) {
+            vr_cur_pass_fmt_id = id;
+            vr_cur_pass_serial = ps.serial;
+            vr_cur_pass_rt_gen = rt_gen;
+            vr_cur_pass_vgen = vk_view_gen;
+            return id;
+        }
+        slot = (slot + 1) & (VR_PASS_FMT_HTAB - 1);
+    }
+    if (vr_pass_fmt_n >= VR_PASS_FMT_MAX) {
+        vr_intern_overflow_reset();
+        slot = (unsigned)((h ^ (h >> 27)) & (VR_PASS_FMT_HTAB - 1));
+    }
+    const uint8_t id = ++vr_pass_fmt_n;
+    vr_pass_fmt_tab[id - 1] = k;
+    vr_pass_fmt_htab[slot] = id;
+    vr_cur_pass_fmt_id = id;
+    vr_cur_pass_serial = ps.serial;
+    vr_cur_pass_rt_gen = rt_gen;
+    vr_cur_pass_vgen = vk_view_gen;
+    return id;
+}
+
+static inline uint64_t vr_rt_kinds_now(void) {
+    extern uint32_t vk_view_gen;
+    if (vr_cur_rtk_rt_gen == rt_gen && vr_cur_rtk_vgen == vk_view_gen) return vr_cur_rt_kinds;
+    uint8_t kinds[8] = {0};
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+        if (st.rt.color[i]) kinds[i] = (uint8_t)rt_kind(rt_format(i));
+    uint64_t packed = 0;
+    memcpy(&packed, kinds, 8);
+    vr_cur_rt_kinds = packed;
+    vr_cur_rtk_rt_gen = rt_gen;
+    vr_cur_rtk_vgen = vk_view_gen;
+    return packed;
 }
 
 typedef struct {
-    uint64_t pipe_gen;
     NvnProgram *np;
-    uint64_t code0, code1;
+    uint64_t code0, code1, rt_kinds;
     Prog *pr;
-    uint32_t vgen, stage_mask, origin, dmode;
-    bool points;
+    uint32_t intern_epoch, stage_mask;
+    uint8_t vlayout_id, flags;
 } VrProgMemoEnt;
 
 static VrProgMemoEnt vr_prog_memo[VR_KEY_MEMO_SETS][VR_KEY_MEMO_WAYS];
 static uint8_t vr_prog_memo_rr[VR_KEY_MEMO_SETS];
 
-static inline unsigned vr_prog_memo_set(const NvnProgram *np, uint64_t pgen) {
-    const uint64_t h = (np->stages[0].code_addr >> 8) ^ (np->stages[1].code_addr >> 7) ^ (pgen * 0x9E3779B97F4A7C15ULL);
-    return (unsigned)((h ^ (h >> 17)) & (VR_KEY_MEMO_SETS - 1));
+static inline unsigned vr_prog_memo_set(const NvnProgram *np, uint8_t vlid, uint8_t flags) {
+    const uint64_t h = ((np->stages[0].code_addr >> 8) * 0x9E3779B97F4A7C15ULL) ^
+                       ((np->stages[1].code_addr >> 7) * 0xBF58476D1CE4E5B9ULL) ^
+                       ((uint64_t)vlid << 8) ^ flags;
+    return (unsigned)((h ^ (h >> 29)) & (VR_KEY_MEMO_SETS - 1));
 }
 
 static inline Prog *vr_prog_memo_lookup(uint32_t origin, uint32_t dmode, bool points) {
     if (!pc_vr_enabled() || !st.program) return NULL;
-    extern uint32_t vk_view_gen;
     const NvnProgram *np = st.program;
-    const uint64_t pgen = vr_pipe_state_gen();
-    const unsigned set = vr_prog_memo_set(np, pgen);
+    const uint8_t vlid = vr_vlayout_id();
+    const uint32_t ep = vr_intern_epoch;
+    const uint64_t rtk = vr_rt_kinds_now();
+    const uint8_t flags = (uint8_t)((origin == 0 ? 1u : 0u) | (dmode == 0 ? 2u : 0u) | (points ? 4u : 0u));
+    const unsigned set = vr_prog_memo_set(np, vlid, flags);
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
         const VrProgMemoEnt *e = &vr_prog_memo[set][w];
-        if (e->pr && e->pipe_gen == pgen && e->np == np && e->vgen == vk_view_gen &&
-            e->stage_mask == np->stage_mask &&
-            e->code0 == np->stages[0].code_addr && e->code1 == np->stages[1].code_addr &&
-            e->origin == origin && e->dmode == dmode && e->points == points)
+        if (e->pr && e->intern_epoch == ep && e->np == np && e->vlayout_id == vlid &&
+            e->flags == flags && e->rt_kinds == rtk && e->stage_mask == np->stage_mask &&
+            e->code0 == np->stages[0].code_addr && e->code1 == np->stages[1].code_addr)
             return e->pr;
     }
     return NULL;
@@ -520,13 +739,16 @@ static inline Prog *vr_prog_memo_lookup(uint32_t origin, uint32_t dmode, bool po
 
 static inline void vr_prog_memo_store(uint32_t origin, uint32_t dmode, bool points, Prog *pr) {
     if (!pc_vr_enabled() || !st.program || !pr) return;
-    extern uint32_t vk_view_gen;
     NvnProgram *np = st.program;
-    const uint64_t pgen = vr_pipe_state_gen();
-    const unsigned set = vr_prog_memo_set(np, pgen);
+    const uint8_t vlid = vr_vlayout_id();
+    const uint32_t ep = vr_intern_epoch;
+    const uint64_t rtk = vr_rt_kinds_now();
+    const uint8_t flags = (uint8_t)((origin == 0 ? 1u : 0u) | (dmode == 0 ? 2u : 0u) | (points ? 4u : 0u));
+    const unsigned set = vr_prog_memo_set(np, vlid, flags);
     int victim = -1;
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
-        if (!vr_prog_memo[set][w].pr || vr_prog_memo[set][w].pipe_gen != pgen || vr_prog_memo[set][w].np == np) {
+        const VrProgMemoEnt *e = &vr_prog_memo[set][w];
+        if (!e->pr || e->intern_epoch != ep || (e->np == np && e->vlayout_id == vlid && e->flags == flags)) {
             victim = w;
             break;
         }
@@ -536,45 +758,58 @@ static inline void vr_prog_memo_store(uint32_t origin, uint32_t dmode, bool poin
         vr_prog_memo_rr[set] = (uint8_t)((victim + 1) & (VR_KEY_MEMO_WAYS - 1));
     }
     vr_prog_memo[set][victim] = (VrProgMemoEnt){
-        .pipe_gen = pgen,
         .np = np,
         .code0 = np->stages[0].code_addr,
         .code1 = np->stages[1].code_addr,
+        .rt_kinds = rtk,
         .pr = pr,
-        .vgen = vk_view_gen,
+        .intern_epoch = ep,
         .stage_mask = np->stage_mask,
-        .origin = origin,
-        .dmode = dmode,
-        .points = points,
+        .vlayout_id = vlid,
+        .flags = flags,
     };
 }
 
 typedef struct {
-    uint64_t pipe_gen;
     Prog *pr;
     Pipe *pp;
-    uint32_t vgen;
-    uint8_t cls, fb, zoom_blur;
+    uint32_t intern_epoch;
+    uint8_t pass_fmt_id, vlayout_id, rblend_id, flags;
 } VrPipeMemoEnt;
 
 static VrPipeMemoEnt vr_pipe_memo[VR_KEY_MEMO_SETS][VR_KEY_MEMO_WAYS];
 static uint8_t vr_pipe_memo_rr[VR_KEY_MEMO_SETS];
 
-static inline unsigned vr_pipe_memo_set(const Prog *pr, uint64_t pgen) {
-    const uint64_t h = (((uintptr_t)pr >> 4) * 0x9E3779B97F4A7C15ULL) ^ pgen;
+static inline unsigned vr_pipe_memo_set(const Prog *pr, uint8_t pfid, uint8_t vlid, uint8_t rbid) {
+    const uint64_t h = (((uintptr_t)pr >> 4) * 0x9E3779B97F4A7C15ULL) ^
+                       (((uint64_t)pfid << 16 | (uint64_t)vlid << 8 | rbid) * 0xBF58476D1CE4E5B9ULL);
     return (unsigned)((h ^ (h >> 29)) & (VR_KEY_MEMO_SETS - 1));
+}
+
+static inline void vr_pipe_memo_ids(uint32_t *ep, uint8_t *pfid, uint8_t *vlid, uint8_t *rbid) {
+    *ep = vr_intern_epoch;
+    *pfid = vr_pass_fmt_id();
+    *vlid = vr_vlayout_id();
+    *rbid = vr_rblend_id();
+    if (*ep != vr_intern_epoch) {
+        *ep = vr_intern_epoch;
+        *pfid = vr_pass_fmt_id();
+        *vlid = vr_vlayout_id();
+        *rbid = vr_rblend_id();
+    }
 }
 
 static inline Pipe *vr_pipe_memo_lookup(Prog *pr, uint8_t cls, bool fb, bool zoom_blur) {
     if (!pc_vr_enabled() || !pr) return NULL;
-    extern uint32_t vk_view_gen;
-    const uint64_t pgen = vr_pipe_state_gen();
-    const unsigned set = vr_pipe_memo_set(pr, pgen);
-    const uint8_t fbu = fb ? 1u : 0u, zbu = zoom_blur ? 1u : 0u;
+    uint32_t ep;
+    uint8_t pfid, vlid, rbid;
+    vr_pipe_memo_ids(&ep, &pfid, &vlid, &rbid);
+    const uint8_t flags = (uint8_t)((cls & 3u) | (fb ? 4u : 0u) | (zoom_blur ? 8u : 0u));
+    const unsigned set = vr_pipe_memo_set(pr, pfid, vlid, rbid);
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
         const VrPipeMemoEnt *e = &vr_pipe_memo[set][w];
-        if (e->pp && e->pipe_gen == pgen && e->pr == pr && e->vgen == vk_view_gen &&
-            e->cls == cls && e->fb == fbu && e->zoom_blur == zbu) {
+        if (e->pp && e->intern_epoch == ep && e->pr == pr && e->pass_fmt_id == pfid &&
+            e->vlayout_id == vlid && e->rblend_id == rbid && e->flags == flags) {
             stat_vr_pipe_hits++;
             return e->pp;
         }
@@ -584,12 +819,17 @@ static inline Pipe *vr_pipe_memo_lookup(Prog *pr, uint8_t cls, bool fb, bool zoo
 
 static inline void vr_pipe_memo_store(Prog *pr, uint8_t cls, bool fb, bool zoom_blur, Pipe *pp) {
     if (!pc_vr_enabled() || !pr || !pp) return;
-    extern uint32_t vk_view_gen;
-    const uint64_t pgen = vr_pipe_state_gen();
-    const unsigned set = vr_pipe_memo_set(pr, pgen);
+    uint32_t ep;
+    uint8_t pfid, vlid, rbid;
+    vr_pipe_memo_ids(&ep, &pfid, &vlid, &rbid);
+    const uint8_t flags = (uint8_t)((cls & 3u) | (fb ? 4u : 0u) | (zoom_blur ? 8u : 0u));
+    const unsigned set = vr_pipe_memo_set(pr, pfid, vlid, rbid);
     int victim = -1;
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
-        if (!vr_pipe_memo[set][w].pp || vr_pipe_memo[set][w].pipe_gen != pgen || vr_pipe_memo[set][w].pr == pr) {
+        const VrPipeMemoEnt *e = &vr_pipe_memo[set][w];
+        if (!e->pp || e->intern_epoch != ep ||
+            (e->pr == pr && e->pass_fmt_id == pfid && e->vlayout_id == vlid &&
+             e->rblend_id == rbid && e->flags == flags)) {
             victim = w;
             break;
         }
@@ -599,13 +839,13 @@ static inline void vr_pipe_memo_store(Prog *pr, uint8_t cls, bool fb, bool zoom_
         vr_pipe_memo_rr[set] = (uint8_t)((victim + 1) & (VR_KEY_MEMO_WAYS - 1));
     }
     vr_pipe_memo[set][victim] = (VrPipeMemoEnt){
-        .pipe_gen = pgen,
         .pr = pr,
         .pp = pp,
-        .vgen = vk_view_gen,
-        .cls = cls,
-        .fb = fb ? 1u : 0u,
-        .zoom_blur = zoom_blur ? 1u : 0u,
+        .intern_epoch = ep,
+        .pass_fmt_id = pfid,
+        .vlayout_id = vlid,
+        .rblend_id = rbid,
+        .flags = flags,
     };
 }
 
@@ -1157,6 +1397,9 @@ static inline void vr_exec_fast_reset(void) {
     vr_ftex_memo.valid = false;
     memset(vr_ftex_cache, 0, sizeof vr_ftex_cache);
     memset(vr_ftex_cache_rr, 0, sizeof vr_ftex_cache_rr);
+    vr_intern_overflow_reset();
+    vr_cur_rt_kinds = vr_cur_rtk_rt_gen = 0;
+    vr_cur_rtk_vgen = 0;
     memset(vr_prog_memo, 0, sizeof vr_prog_memo);
     memset(vr_prog_memo_rr, 0, sizeof vr_prog_memo_rr);
     memset(vr_pipe_memo, 0, sizeof vr_pipe_memo);
