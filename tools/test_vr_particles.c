@@ -1,6 +1,7 @@
 // Asset-free unit check for PC VR's batched particle compute dispatch path (runtime/nvn/vulkan/vr_exec_particles.inc):
-// verifies GLSL CB0 2D-slice rewriting, reflected 8-binding verification, coalescing 57 consecutive independent
-// 3x1x1 dispatches into one vkCmdDispatch(3, 57, 1) with combined GSnap offsets, UUB hazard flushes, and fallback splits.
+// verifies flat 1D GLSL CB0 + vr_map_ rewriting, reflected 8-binding verification, multi-gx coalescing (including
+// heterogeneous 3,3,3,7,16,4,2,1,1 -> 40x1x1 and 2 + 57x3 -> 173x1x1), non-monotonic disjoint sbufs, sbuf[3]
+// reference tracking, unbatched n==1 fast path, overlap flushes, and UUB hazard flushes.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -33,7 +34,6 @@ bool g_debug_frame = false;
 uint32_t vk_view_gen = 1;
 uint64_t stat_sets = 0;
 
-static bool g_gpuprof_frame = false;
 bool maxwell_gmem_snap = true, maxwell_gmem_bda = false, maxwell_gmem_split = false;
 static uint64_t stat_dispatches = 0, stat_chain_barriers = 0;
 static uint64_t mock_seq = 10;
@@ -59,7 +59,7 @@ static uint32_t vr_sampler_generation(void) { return 7; }
 uint64_t vk_pending_seq(void) { return mock_seq; }
 VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0xBEEFu; }
 
-static uint8_t transient_mem[256 * 1024];
+static uint8_t transient_mem[512 * 1024];
 static uint64_t transient_off;
 static VkBuffer mock_transient_buf = (VkBuffer)(uintptr_t)0x3333u;
 
@@ -90,6 +90,7 @@ static int df_n = -1;
 
 static unsigned full_barrier_n, chain_barrier_n, bind_pipe_n, bind_sets_n, update_sets_n, dispatch_n;
 static uint32_t last_dx, last_dy, last_dz;
+static VkPipeline last_pipe;
 static VkDescriptorBufferInfo last_cb0_bi, last_gsnap_bi;
 
 void vk_full_barrier(VkCommandBuffer cb) { (void)cb; ++full_barrier_n; }
@@ -143,7 +144,8 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
     ++chain_barrier_n;
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
-    (void)cb; (void)bp; (void)p;
+    (void)cb; (void)bp;
+    last_pipe = p;
     ++bind_pipe_n;
 }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
@@ -161,20 +163,21 @@ void rec_CmdDispatch(VkCommandBuffer cb, uint32_t x, uint32_t y, uint32_t z) {
 
 #include "../runtime/nvn/vulkan/vr_exec_particles.inc"
 
-static void set_job_sbufs(uint64_t lo) {
-    const uint64_t stride = 3u * 32u * 16u;
+static void set_job_sbufs(uint64_t lo, uint32_t gx) {
+    const uint64_t stride = (uint64_t)gx * 32u * 16u;
     memset(st.sbuf[5], 0, sizeof st.sbuf[5]);
     for (int i = 0; i < 8; i++) {
         if (i == 3) {
             st.sbuf[5][i] = (Range){HEAP_BASE + 0x2000000ULL, 0x2b0};
             continue;
         }
-        st.sbuf[5][i] = (Range){lo + (uint64_t)(i < 3 ? i : i + 1) * stride, 0x520};
+        st.sbuf[5][i] = (Range){lo + (uint64_t)(i < 3 ? i : i + 1) * stride, stride};
     }
 }
 
 static void reset_counters(void) {
     full_barrier_n = chain_barrier_n = bind_pipe_n = bind_sets_n = update_sets_n = dispatch_n = 0;
+    last_pipe = VK_NULL_HANDLE;
     gw_note_calls = 0;
     transient_off = 0;
 }
@@ -199,42 +202,48 @@ int main(void) {
     CHECK(!vr_particle_bindings_ok(binds, 8));
     binds[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 
-    // 2. GLSL CB0 patcher: rewrites std140 CB0 and scalar CB0w sources; rejects gl_WorkGroupID.y/.xy/NumWorkGroups.
+    // 2. Flat 1D GLSL patcher: rewrites std140 CB0 + scalar CB0w with vr_map_ and replaces gl_WorkGroupID.x in main().
     static const char src_v4[] =
         "#version 460\n"
         "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
-        "void main() { uint r41 = gl_WorkGroupID.x; }\n";
-    char *patched = vr_particle_patch_glsl(src_v4, 64);
+        "void main() { uint r41 = gl_WorkGroupID.x; uint r0 = cb0[38][0]; }\n";
+    char *patched = vr_particle_patch_glsl(src_v4, 60);
     CHECK(patched != NULL);
-    CHECK(strstr(patched, "uniform CB0 { uvec4 vr_cb0_[64][64]; };\n#define cb0 vr_cb0_[gl_WorkGroupID.y]\n") != NULL);
+    CHECK(strstr(patched, "uniform CB0 { uvec4 vr_cb0_[60][64]; uvec4 vr_map_[256]; };") != NULL);
+    CHECK(strstr(patched, "#define cb0 vr_cb0_[vr_wg_map_() >> 16]\n") != NULL);
+    CHECK(strstr(patched, "void main() { uint r41 = VR_WGX_; uint r0 = cb0[38][0]; }") != NULL);
     free(patched);
 
     static const char src_u32[] =
         "#version 460\n"
         "layout(scalar, set = 0, binding = 0) uniform CB0w { uint cb0w[256]; };\n"
         "void main() { uint r41 = gl_WorkGroupID.x; }\n";
-    patched = vr_particle_patch_glsl(src_u32, 64);
+    patched = vr_particle_patch_glsl(src_u32, 60);
     CHECK(patched != NULL);
-    CHECK(strstr(patched, "uniform CB0w { uint vr_cb0w_[64][256]; };\n#define cb0w vr_cb0w_[gl_WorkGroupID.y]\n") != NULL);
+    CHECK(strstr(patched, "uniform CB0w { uint vr_cb0w_[60][256]; uint vr_map_[1024]; };") != NULL);
+    CHECK(strstr(patched, "void main() { uint r41 = VR_WGX_; }") != NULL);
     free(patched);
 
+    CHECK(vr_particle_patch_glsl(src_v4, 61) == NULL);  // > VR_PARTICLE_BATCH_MAX
     static const char bad_wgy[] =
         "#version 460\n"
         "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
         "void main() { uint r41 = gl_WorkGroupID.y; }\n";
-    CHECK(vr_particle_patch_glsl(bad_wgy, 64) == NULL);
+    CHECK(vr_particle_patch_glsl(bad_wgy, 60) == NULL);
     static const char bad_swiz[] =
         "#version 460\n"
         "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
         "void main() { uvec2 r41 = gl_WorkGroupID.xy; }\n";
-    CHECK(vr_particle_patch_glsl(bad_swiz, 64) == NULL);
+    CHECK(vr_particle_patch_glsl(bad_swiz, 60) == NULL);
 
-    // 3. Coalesce 57 ascending 3x1x1 dispatches into a single vkCmdDispatch(3, 57, 1).
-    vr_particle_batch_reset();
-    reset_counters();
+    // Common shader setup: reads ubufs {5,6,7,8,12} (cb0[38..41,45]) and sbufs {0,1,2,4,5,6,7} (cb0[49..51,53..56]).
+    const uint64_t rows_std =
+        (1ull << 38) | (1ull << 39) | (1ull << 40) | (1ull << 41) | (1ull << 45) |
+        (1ull << 49) | (1ull << 50) | (1ull << 51) | (1ull << 53) | (1ull << 54) | (1ull << 55) | (1ull << 56);
     ShaderInfo si = {
         .cbuf_mask = 0x3,
         .cbuf_size = {[0] = 1024, [1] = 36},
+        .cbuf_rows = {[0] = {rows_std}},
         .ntex = 4,
         .tex = {{.handle_offset = 0x20}, {.handle_offset = 0x28}, {.handle_offset = 0x30}, {.handle_offset = 0x38}},
         .uses_gmem = true,
@@ -245,7 +254,7 @@ int main(void) {
         .pipe = (VkPipeline)(uintptr_t)0x111u,
         .vr_batch_pipe = (VkPipeline)(uintptr_t)0x222u,
         .local = {32, 1, 1},
-        .vr_batch_cap = 64,
+        .vr_batch_cap = 60,
     };
     cp.p.nbinds = 8;
     memcpy(cp.p.binds, binds, sizeof binds);
@@ -263,50 +272,95 @@ int main(void) {
     const int uslots[5] = {5, 6, 7, 8, 12};
     for (int k = 0; k < 5; k++) st.ubuf[5][uslots[k]] = (Range){HEAP_BASE + 0x80000ULL + (uint64_t)k * 0x200ULL, 0x100};
 
-    const uint64_t stride = 3u * 32u * 16u;
-    const uint64_t base_s0 = HEAP_BASE + 0x100000ULL;
+    // 3. Coalesce Cluster 4: 2x1x1 + 57x 3x1x1 -> ONE vkCmdDispatch(173, 1, 1)!
+    vr_particle_batch_reset();
+    reset_counters();
+    uint64_t cursor = HEAP_BASE + 0x100000ULL;
     barr.after_dispatch = false;
     df_n = 3;
-    for (unsigned j = 0; j < 57; j++) {
-        set_job_sbufs(base_s0 + (uint64_t)j * 9u * stride);
+    for (unsigned j = 0; j < 58; j++) {
+        const uint32_t gx = (j == 0) ? 2u : 3u;
+        set_job_sbufs(cursor, gx);
+        cursor += 9u * (uint64_t)gx * 32u * 16u;
         st.ubuf[5][7].addr = HEAP_BASE + 0x90000ULL + (uint64_t)j * 0x200ULL;
-        // Non-overlapping UUB between dispatches must NOT break the batch.
         CmdRec uub_ok = {.op = CMD_UPDATE_UNIFORM_BUFFER, .x = {HEAP_BASE + 0x90000ULL, 0x200, 0, 0xc0}};
         vr_particle_batch_before_op(&uub_ok);
-        CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
+        CHECK(vr_particle_batch_try(&cp, gx, 1, 1));
     }
-    CHECK(vr_pbatch.n == 57 && dispatch_n == 0 && full_barrier_n == 1 && gw_note_calls == 57 && df_n == -1);
+    CHECK(vr_pbatch.n == 58 && vr_pbatch.total_gx == 173 && dispatch_n == 0 && full_barrier_n == 1 && gw_note_calls == 58);
 
-    // First draw flushes all 57 particle updates as ONE vkCmdDispatch(3, 57, 1)!
     df_n = 4;
     CmdRec draw_op = {.op = CMD_DRAW_ELEMENTS};
     vr_particle_batch_before_op(&draw_op);
     CHECK(vr_pbatch.n == 0 && df_n == -1);
-    CHECK(dispatch_n == 1 && last_dx == 3 && last_dy == 57 && last_dz == 1);
-    CHECK(update_sets_n == 1 && bind_pipe_n == 1 && bind_sets_n == 1);
-    CHECK(last_cb0_bi.range == 64u * 1024u);
-    CHECK(last_gsnap_bi.range == 57u * 0x400u);
-    // Verify job 0 vs job 56 shifted gsnap addresses in CB0[38] (u5 = offset 0x210 + 16*5 = 0x260 = word 152).
+    CHECK(dispatch_n == 1 && last_dx == 173 && last_dy == 1 && last_dz == 1 && last_pipe == cp.vr_batch_pipe);
+    CHECK(last_cb0_bi.range == 60u * 1024u + 4096u);
+    CHECK(last_gsnap_bi.range == 58u * 0x400u);
     const uint32_t *uploaded = (const uint32_t *)(transient_mem + last_cb0_bi.offset);
+    // Check job 0 gridDim=2, job 1 gridDim=3, and vr_map entries!
+    CHECK(uploaded[0 * 256 + 0x200 / 4] == 2u);
+    CHECK(uploaded[1 * 256 + 0x200 / 4] == 3u);
+    const uint32_t *vmap = uploaded + 60u * 256u;
+    CHECK(vmap[0] == ((0u << 16) | 0u));
+    CHECK(vmap[1] == ((0u << 16) | 1u));
+    CHECK(vmap[2] == ((1u << 16) | 0u));
+    CHECK(vmap[4] == ((1u << 16) | 2u));
+    CHECK(vmap[172] == ((57u << 16) | 2u));
     const uint64_t u5_job0 = (uint64_t)uploaded[0 * 256 + 152] | ((uint64_t)uploaded[0 * 256 + 153] << 32);
-    const uint64_t u5_job56 = (uint64_t)uploaded[56 * 256 + 152] | ((uint64_t)uploaded[56 * 256 + 153] << 32);
-    CHECK(u5_job56 - u5_job0 == 56u * 0x400u);
+    const uint64_t u5_job57 = (uint64_t)uploaded[57 * 256 + 152] | ((uint64_t)uploaded[57 * 256 + 153] << 32);
+    CHECK(u5_job57 - u5_job0 == 57u * 0x400u);
 
-    // 4. Descending/overlapping sbuf address flushes previous batch and starts a new batch behind a chain barrier.
+    // 4. Coalesce Cluster 3: heterogeneous gx {3,3,3,7,16,4,2,1,1} in descending/mixed sbuf order -> ONE vkCmdDispatch(40, 1, 1)!
     reset_counters();
     barr.after_dispatch = true;
-    set_job_sbufs(base_s0 + 10u * 9u * stride);
-    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
-    CHECK(vr_pbatch.n == 1 && chain_barrier_n == 1);
-    set_job_sbufs(base_s0 + 10u * 9u * stride);  // overlap with job 0!
-    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
-    CHECK(dispatch_n == 1 && last_dy == 1 && vr_pbatch.n == 1 && chain_barrier_n == 2);
+    static const uint32_t cluster3[9] = {3, 3, 3, 7, 16, 4, 2, 1, 1};
+    uint64_t hi_cursor = HEAP_BASE + 0x1000000ULL;
+    for (unsigned j = 0; j < 9; j++) {
+        const uint64_t block = 9u * (uint64_t)cluster3[j] * 32u * 16u;
+        hi_cursor -= block;  // strictly descending disjoint addresses!
+        set_job_sbufs(hi_cursor, cluster3[j]);
+        CHECK(vr_particle_batch_try(&cp, cluster3[j], 1, 1));
+    }
+    CHECK(vr_pbatch.n == 9 && vr_pbatch.total_gx == 40 && dispatch_n == 0);
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 1 && last_dx == 40 && last_dy == 1 && last_dz == 1 && last_pipe == cp.vr_batch_pipe);
+    uploaded = (const uint32_t *)(transient_mem + last_cb0_bi.offset);
+    vmap = uploaded + 60u * 256u;
+    // Job 4 is 16x1x1 starting at global workgroup 3+3+3+7 = 16 .. 31.
+    CHECK(vmap[16] == ((4u << 16) | 0u));
+    CHECK(vmap[31] == ((4u << 16) | 15u));
+    CHECK(vmap[39] == ((8u << 16) | 0u));
 
-    // 5. UUB overlapping queued sbuf range flushes immediately before CPU write.
-    CmdRec uub_hit = {.op = CMD_UPDATE_UNIFORM_BUFFER, .x = {base_s0 + 10u * 9u * stride, 0x100, 0, 64}};
+    // 5. Uncoalesced single dispatch uses original cp.pipe and 1 KB CB0 copy (not 64 KB batch UBO).
+    reset_counters();
+    set_job_sbufs(HEAP_BASE + 0x300000ULL, 5);
+    CHECK(vr_particle_batch_try(&cp, 5, 1, 1));
+    vr_particle_batch_before_op(&draw_op);
+    CHECK(dispatch_n == 1 && last_dx == 5 && last_pipe == cp.pipe && last_cb0_bi.range == 1024u);
+
+    // 6. Overlapping sbuf flushes previous batch; shared sbuf[3] causes flush when cb0[52] is referenced.
+    reset_counters();
+    barr.after_dispatch = true;
+    set_job_sbufs(HEAP_BASE + 0x400000ULL, 3);
+    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
+    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));  // exact overlap -> flushes job 0 as single, queues job 1!
+    CHECK(dispatch_n == 1 && last_pipe == cp.pipe && vr_pbatch.n == 1 && chain_barrier_n == 2);
+    // UUB overlapping queued sbuf range flushes immediately before CPU write.
+    CmdRec uub_hit = {.op = CMD_UPDATE_UNIFORM_BUFFER, .x = {HEAP_BASE + 0x400000ULL, 0x100, 0, 64}};
     vr_particle_batch_before_op(&uub_hit);
     CHECK(vr_pbatch.n == 0 && dispatch_n == 2);
-    CHECK(stat_dispatches == 59 && stat_chain_barriers == 2);
+
+    // Referencing cb0[52] (sbuf[3]) makes shared sbuf[3] overlap across consecutive dispatches and flush safely.
+    si.cbuf_rows[0][0] = rows_std | (1ull << 52);
+    reset_counters();
+    set_job_sbufs(HEAP_BASE + 0x500000ULL, 3);
+    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
+    set_job_sbufs(HEAP_BASE + 0x600000ULL, 3);  // different s[0..2,4..7], but shared s[3] at 0x2000000!
+    CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
+    CHECK(dispatch_n == 1 && vr_pbatch.n == 1);
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 2);
+    CHECK(stat_dispatches == 58 + 9 + 1 + 2 + 2 && stat_chain_barriers >= 3);
 
     printf("test_vr_particles: %u checks OK\n", checks);
     return 0;

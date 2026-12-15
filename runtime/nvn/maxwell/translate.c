@@ -126,6 +126,11 @@ static int64_t sbits(uint64_t w, int lo, int n) {
 // (each operation is several), and a particle shader reads 300-550 words of global memory, each with six or more of
 // them since the heap went by address there (#1579). maxwell_gmem_bda64: in 64 bits, for a bigger heap and for tests.
 static bool gmem_bda32(void) { return maxwell_gmem_bda && !maxwell_gmem_bda64 && maxwell_gmem_size < 0xFF000000ull; }
+// (PC VR, single-SSBO <=4 GB heap) 32-bit address math + uvec4 SSBO vector loads/stores (GLD2/GLD4/GST2/GST4) for both GMem and compute GSnap.
+static bool gmem_vec32(void) {
+    return maxwell_gmem_vec32 && !maxwell_gmem_bda && !maxwell_gmem_split &&
+           maxwell_gmem_size < 0xFF000000ull && (maxwell_gmem_size & 15ull) == 0;
+}
 
 static void fail(Ctx *c, const char *fmt, ...) {
     if (c->fail) return;
@@ -1837,6 +1842,7 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
         else if (wide) sprintf(addr, "((ulong(%s) << 32 | ulong(%s)) + ulong(%lld))", R(a + 1), R(a), (long long)off);
         else sprintf(addr, "(ulong(%s) + ulong(%lld))", R(a), (long long)off);
         bool g32 = c->glsl && gmem_bda32();
+        bool v32 = c->glsl && gmem_vec32();
         if (g32) {
             // (gmem_bda32) The same in 32 bits: the register pair plus one constant, the offset less the heap's start.
             // Past the heap, the high word is not zero; gmem_i.z, the bytes mapped (0: none), bounds the whole access.
@@ -1844,6 +1850,12 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             uint64_t k = (uint64_t)off - maxwell_gmem_base;
             sp(&c->body, "    { uint gc; uint ga = uaddCarry(%s, 0x%xu, gc); gc += %s + 0x%xu; bool ok = gc == 0u && ga < 0x%xu && (ga & ~3u) + %uu <= gmem_i.z;\n",
                a == RZ ? "0u" : R(a), (unsigned)k, a != RZ && wide ? R(a + 1) : "0u", (unsigned)(k >> 32), (unsigned)maxwell_gmem_size, bytes);
+        } else if (v32) {
+            uint64_t k = (uint64_t)off - maxwell_gmem_base;
+            uint64_t bound = (c->stage == STAGE_COMPUTE && maxwell_gmem_snap && !store)
+                ? maxwell_gmem_size + GSNAP_CS_SPAN : maxwell_gmem_size;
+            sp(&c->body, "    { uint gc; uint ga = uaddCarry(%s, 0x%xu, gc); gc += %s + 0x%xu; bool ok = gc == 0u && ga < 0x%xu;\n",
+               a == RZ ? "0u" : R(a), (unsigned)k, a != RZ && wide ? R(a + 1) : "0u", (unsigned)(k >> 32), (unsigned)bound);
         } else
             sp(&c->body, "    { ulong ga = %s - 0x%llxul; bool ok = ga < 0x%llxul;\n", addr,
                (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
@@ -1853,25 +1865,27 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             unsigned bytes = size < 4 ? 4 : size == 5 ? 8 : size >= 6 ? 16 : 4;
             sp(&c->body, "      ok = ok && gmem_addr != 0ul && gmem_size >= %uu && (ga & ~3ul) <= gmem_size - %uu;\n", bytes, bytes);
         }
-        if (c->glsl && c->stage == STAGE_COMPUTE && maxwell_gmem_snap && !store)  // (a copied constant buffer: see GLD)
+        if (c->glsl && c->stage == STAGE_COMPUTE && maxwell_gmem_snap && !store && !v32)  // (a copied constant buffer: see GLD)
             sp(&c->body, g32 ? "      ok = ok || (gc == 0u && ga - 0x%llxu < 0x%xu);\n" : "      ok = ok || ga - 0x%llxul < 0x%xul;\n",
                (unsigned long long)maxwell_gmem_size, GSNAP_CS_SPAN);
         static const char *const ld_small[] = {"uint(gmem[ga])", "uint(int(char(gmem[ga])))",
                                                "uint(*(device ushort *)(gmem + ga))", "uint(int(*(device short *)(gmem + ga)))"};
         int nw = size == 5 ? 2 : size >= 6 ? 4 : 1;
-        if (c->glsl) {  // gmem_.w[]: 32-bit words; sub-word accesses within the containing word
+        if (c->glsl) {  // gmem_.w[] / gmem_.q[]: 32-bit words or 128-bit vectors; sub-word accesses within the containing word
             static const char *const gl_small[] = {
-                "(GLD(uint(ga >> 2)) >> (uint(ga & 3ul) * 8u)) & 0xFFu",
-                "uint(sx8(GLD(uint(ga >> 2)) >> (uint(ga & 3ul) * 8u)))",
-                "(GLD(uint(ga >> 2)) >> (uint(ga & 2ul) * 8u)) & 0xFFFFu",
-                "uint(sx16(GLD(uint(ga >> 2)) >> (uint(ga & 2ul) * 8u)))"};
+                "(GLD(uint(ga >> 2)) >> ((uint(ga) & 3u) * 8u)) & 0xFFu",
+                "uint(sx8(GLD(uint(ga >> 2)) >> ((uint(ga) & 3u) * 8u)))",
+                "(GLD(uint(ga >> 2)) >> ((uint(ga) & 2u) * 8u)) & 0xFFFFu",
+                "uint(sx16(GLD(uint(ga >> 2)) >> ((uint(ga) & 2u) * 8u)))"};
             if (!store) {
                 if (size < 4) {
                     if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = %s; else r%d = 0u;\n", d, gl_small[size], d); }
-                } else if (g32 && nw > 1) {  // (one read of the whole vector)
+                } else if ((g32 || v32) && nw > 1) {  // (one read of the whole vector)
                     sp(&c->body, "      uvec%d gv = uvec%d(0u); if (ok) gv = GLD%d(ga >> 2);\n", nw, nw, nw);
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) { c->reg_used[d + k] = 1; sp(&c->body, "      r%d = gv[%d];\n", d + k, k); }
+                } else if (v32) {
+                    if (d != RZ) { c->reg_used[d] = 1; sp(&c->body, "      if (ok) r%d = GLD(ga >> 2); else r%d = 0u;\n", d, d); }
                 } else {
                     for (int k = 0; k < nw; k++)
                         if (d != RZ && d + k < RZ) {
@@ -1882,13 +1896,23 @@ static void emit_insn(Ctx *c, uint64_t w, uint32_t pc) {
             } else {
                 c->uses_gmem_store = true;
                 if (size < 4)
-                    sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = uint(ga & %s) * 8u; uint gm = ~(0x%xu << sh), gv = (%s & 0x%xu) << sh; "
-                       "%s }\n", size < 2 ? "3ul" : "2ul", size < 2 ? 0xFFu : 0xFFFFu, R(d),
+                    sp(&c->body, "      if (ok) { uint wi = uint(ga >> 2); uint sh = (uint(ga) & %s) * 8u; uint gm = ~(0x%xu << sh), gv = (%s & 0x%xu) << sh; "
+                       "%s }\n", size < 2 ? "3u" : "2u", size < 2 ? 0xFFu : 0xFFFFu, R(d),
                        size < 2 ? 0xFFu : 0xFFFFu,
                        maxwell_gmem_bda ? "atomicAnd(GW_(wi), gm); atomicOr(GW_(wi), gv);"
                        : maxwell_gmem_split ? "if (wi < GSPLIT) { atomicAnd(gmem_.w[wi], gm); atomicOr(gmem_.w[wi], gv); } "
                                               "else { atomicAnd(gmem2_.w[wi - GSPLIT], gm); atomicOr(gmem2_.w[wi - GSPLIT], gv); }"
-                                            : "atomicAnd(gmem_.w[wi], gm); atomicOr(gmem_.w[wi], gv);");
+                       : v32 ? "atomicAnd(gmem_.q[wi >> 2][wi & 3u], gm); atomicOr(gmem_.q[wi >> 2][wi & 3u], gv);"
+                             : "atomicAnd(gmem_.w[wi], gm); atomicOr(gmem_.w[wi], gv);");
+                else if (v32 && nw == 1)
+                    sp(&c->body, "      if (ok) GST(ga >> 2, %s);\n", R(d));
+                else if (v32 && nw == 2)
+                    sp(&c->body, "      if (ok) GST2(ga >> 2, %s, %s);\n",
+                       R(d), R(d == RZ || d + 1 >= RZ ? RZ : d + 1));
+                else if (v32 && nw == 4)
+                    sp(&c->body, "      if (ok) GST4(ga >> 2, uvec4(%s, %s, %s, %s));\n",
+                       R(d), R(d == RZ || d + 1 >= RZ ? RZ : d + 1),
+                       R(d == RZ || d + 2 >= RZ ? RZ : d + 2), R(d == RZ || d + 3 >= RZ ? RZ : d + 3));
                 else
                     for (int k = 0; k < nw; k++)
                         sp(&c->body, "      if (ok) GST(uint(ga >> 2) + %du, %s);\n", k, R(d == RZ ? RZ : d + k));
@@ -2532,6 +2556,7 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         // a 6 GB heap (game_memory_mb) put words past 2-4 GB elsewhere on NVIDIA: particles read and wrote the wrong
         // memory, and the horse's gallop wind drew as long lines.
         bool ro = !c->uses_gmem_store;
+        bool v32 = gmem_vec32();
         if (gmem_bda32())
             sp(&s, "#extension GL_EXT_buffer_reference : require\n#extension GL_EXT_buffer_reference_uvec2 : require\n"
                    "layout(buffer_reference, std430, buffer_reference_align = 4) %sbuffer GMem { uint v; };\n"
@@ -2546,6 +2571,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                    "layout(std140, set = %d, binding = %d) uniform GMemInfo { uint64_t gmem_addr; uint64_t gmem_size; };\n"
                    "#define GW_(i) GMem(gmem_addr + (uint64_t(i) << 2)).v\n", c->uses_gmem_store ? "" : "readonly ", set,
                GMEM_BUFFER_INDEX);
+        else if (v32)
+            sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uvec4 q[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
+               c->uses_gmem_store ? "" : "readonly ");
         else
             sp(&s, "layout(std430, set = %d, binding = %d) %sbuffer GMem { uint w[]; } gmem_;\n", set, GMEM_BUFFER_INDEX,
                c->uses_gmem_store ? "" : "readonly ");
@@ -2554,26 +2582,52 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                c->uses_gmem_store ? "" : "readonly ");
         if (split) sp(&s, "#define GSPLIT 0x%xu\n#define GLD0(i) ((i) < GSPLIT ? gmem_.w[(i)] : gmem2_.w[(i) - GSPLIT])\n", (unsigned)(GMEM_SPLIT >> 2));
         else if (maxwell_gmem_bda) sp(&s, "#define GLD0(i) GW_(i)\n");
+        else if (v32) sp(&s, "#define GLD0(i) gmem_.q[(i) >> 2][(i) & 3u]\n");
         else sp(&s, "#define GLD0(i) gmem_.w[(i)]\n");
         if (stage == STAGE_COMPUTE && maxwell_gmem_snap) {
             // A compute shader reads its constant buffers through global memory, by the addresses the driver's block
             // gives it (cb0). Those are copied at translation into the buffer here (exec.c gsnap_cs_prepare), and
             // the block gives addresses past the heap's window for them: such a read comes from the copies (and
             // never past them), the rest and every store in place.
-            sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GSnap { uint w[]; } gsnap_;\n", set, GSNAP_BUFFER_INDEX);
-            sp(&s, "uint GLD(uint i) {\n"
-                   "  if (i < 0x%xu) return GLD0(i);\n"
-                   "  return gsnap_.w[min(i - 0x%xu, uint(gsnap_.w.length()) - 1u)];\n}\n",
-               (unsigned)(maxwell_gmem_size >> 2), (unsigned)(maxwell_gmem_size >> 2));
-            if (split)
-                sp(&s, "#define GST(i, v) { uint gi_ = (i); if (gi_ < GSPLIT) gmem_.w[gi_] = (v); else gmem2_.w[gi_ - GSPLIT] = (v); }\n");
-            else if (maxwell_gmem_bda)
-                sp(&s, "#define GST(i, v) { GW_(i) = (v); }\n");
-            else
-                sp(&s, "#define GST(i, v) { gmem_.w[(i)] = (v); }\n");
+            if (v32) {
+                unsigned gw = (unsigned)(maxwell_gmem_size >> 2);
+                sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GSnap { uvec4 q[]; } gsnap_;\n"
+                       "uint GLD(uint i) {\n"
+                       "  if (i < 0x%xu) return gmem_.q[i >> 2][i & 3u];\n"
+                       "  uint j = min(i - 0x%xu, uint(gsnap_.q.length()) * 4u - 1u);\n"
+                       "  return gsnap_.q[j >> 2][j & 3u];\n}\n"
+                       "uvec2 GLD2(uint i) {\n"
+                       "  uvec4 v = (i < 0x%xu) ? gmem_.q[i >> 2] : gsnap_.q[min((i - 0x%xu) >> 2, uint(gsnap_.q.length()) - 1u)];\n"
+                       "  return ((i & 2u) == 0u) ? v.xy : v.zw;\n}\n"
+                       "uvec4 GLD4(uint i) {\n"
+                       "  if (i < 0x%xu) return gmem_.q[i >> 2];\n"
+                       "  return gsnap_.q[min((i - 0x%xu) >> 2, uint(gsnap_.q.length()) - 1u)];\n}\n"
+                       "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
+                       "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
+                       "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n",
+                   set, GSNAP_BUFFER_INDEX, gw, gw, gw, gw, gw, gw);
+            } else {
+                sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GSnap { uint w[]; } gsnap_;\n", set, GSNAP_BUFFER_INDEX);
+                sp(&s, "uint GLD(uint i) {\n"
+                       "  if (i < 0x%xu) return GLD0(i);\n"
+                       "  return gsnap_.w[min(i - 0x%xu, uint(gsnap_.w.length()) - 1u)];\n}\n",
+                   (unsigned)(maxwell_gmem_size >> 2), (unsigned)(maxwell_gmem_size >> 2));
+                if (split)
+                    sp(&s, "#define GST(i, v) { uint gi_ = (i); if (gi_ < GSPLIT) gmem_.w[gi_] = (v); else gmem2_.w[gi_ - GSPLIT] = (v); }\n");
+                else if (maxwell_gmem_bda)
+                    sp(&s, "#define GST(i, v) { GW_(i) = (v); }\n");
+                else
+                    sp(&s, "#define GST(i, v) { gmem_.w[(i)] = (v); }\n");
+            }
         } else if (c->uses_gmem_store || !maxwell_gmem_snap) {
             sp(&s, "#define GLD(i) GLD0(i)\n");
-            if (split)
+            if (v32) {
+                sp(&s, "uvec2 GLD2(uint i) { return ((i & 2u) == 0u) ? gmem_.q[i >> 2].xy : gmem_.q[i >> 2].zw; }\n"
+                       "#define GLD4(i) gmem_.q[(i) >> 2]\n"
+                       "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
+                       "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
+                       "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n");
+            } else if (split)
                 sp(&s, "#define GST(i, v) { uint gi_ = (i); if (gi_ < GSPLIT) gmem_.w[gi_] = (v); else gmem2_.w[gi_ - GSPLIT] = (v); }\n");
             else if (maxwell_gmem_bda)
                 sp(&s, "#define GST(i, v) { GW_(i) = (v); }\n");
@@ -2589,6 +2643,9 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                    "  uint n_ = min(gsnap_.gs_r[0].w, 4u);\n"
                    "  for (uint k_ = 0u; k_ < n_; k_++) { uvec4 q_ = gsnap_.gs_r[k_]; if (i - q_.x < q_.y) return gsnap_.w[q_.z + (i - q_.x)]; }\n"
                    "  return GLD0(i);\n}\n");
+            if (v32)
+                sp(&s, "uvec2 GLD2(uint i) { if (gsnap_.gs_r[0].w == 0u) return ((i & 2u) == 0u) ? gmem_.q[i >> 2].xy : gmem_.q[i >> 2].zw; return uvec2(GLD(i), GLD(i + 1u)); }\n"
+                       "uvec4 GLD4(uint i) { if (gsnap_.gs_r[0].w == 0u) return gmem_.q[i >> 2]; return uvec4(GLD(i), GLD(i + 1u), GLD(i + 2u), GLD(i + 3u)); }\n");
         }
         if (gmem_bda32()) {  // (vectors: one read where all of it is in the heap, word by word where copies may hold some)
             const char *whole = stage == STAGE_COMPUTE && maxwell_gmem_snap ? "i + 4u <= gmem_w" :
@@ -2883,11 +2940,11 @@ const char *maxwell_translator_id(void) { return TRANSLATOR_ID; }
 // the variant it was made under; one of a global memory shader made under another is translated again
 // (shaders.c xlate_load), the rest are kept: a change of these switches (a device, a driver, a new default in exec.c)
 // no longer throws every cache away, as it did when they were part of the translator's id.
-bool maxwell_gmem_split, maxwell_gmem_snap, maxwell_gmem_bda, maxwell_gmem_bda64;
+bool maxwell_gmem_split, maxwell_gmem_snap, maxwell_gmem_bda, maxwell_gmem_bda64, maxwell_gmem_vec32;
 const char *maxwell_translation_variant(void) {
     static __thread char v[64];  // (per thread: the precompile's workers ask for it at once)
     snprintf(v, sizeof v, "%s%s%s%s %llx+%llx", maxwell_gmem_split ? "s" : "-", maxwell_gmem_snap ? "n" : "-",
-             gmem_bda32() ? "a32" : maxwell_gmem_bda ? "a" : "",  // (by address: Turnip; nothing added otherwise, so other caches stay valid)
+             gmem_bda32() ? "a32" : maxwell_gmem_bda ? "a" : gmem_vec32() ? "v32" : "",  // (by address: Turnip; v32: PC VR vec4 SSBO)
              maxwell_plain_minmax ? "p" : "",  // (RADV; in the translations' ids as well, so no file is of another)
              (unsigned long long)maxwell_gmem_base, (unsigned long long)maxwell_gmem_size);
     return v;

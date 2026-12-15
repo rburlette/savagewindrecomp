@@ -1,10 +1,14 @@
 // Part of exec.c (D133): coalesces consecutive independent BOTW particle update compute dispatches
-// (translation e6bb3532c469b304, 3x1x1 groups of 32x1x1 threads) into a single vkCmdDispatch(3, N, 1)
-// so all ~57 emitters execute concurrently across the GPU's SMs instead of serializing 3 warps at a time.
+// (any 1D grid gx*1*1 of local 32*1*1 threads) into a single flat vkCmdDispatch(sum_gx, 1, 1) using a
+// per-workgroup (job_idx, local_wg_x) lookup table in CB0, so independent emitters execute concurrently
+// across the GPU's SMs with zero wasted warps even when consecutive dispatches have different group counts.
 
-#define VR_PARTICLE_BATCH_MAX 64u
+#define VR_PARTICLE_BATCH_MAX 60u
 #define VR_PARTICLE_CB0_VEC4S 64u
 #define VR_PARTICLE_CB0_BYTES (VR_PARTICLE_CB0_VEC4S * 16u)
+#define VR_PARTICLE_MAP_VEC4S 256u
+#define VR_PARTICLE_MAP_ENTRIES (VR_PARTICLE_MAP_VEC4S * 4u)
+#define VR_PARTICLE_MAP_BYTES (VR_PARTICLE_MAP_VEC4S * 16u)
 
 // Verifies that the reflected compute descriptor bindings match the exact 8 bindings
 // (CB0, CB1, GMem, GSnap, t0..t3) written by vr_particle_batch_flush().
@@ -25,7 +29,8 @@ static bool vr_particle_bindings_ok(const VkBindingInfo *binds, int nbinds) {
     return seen == 0xFFu;
 }
 
-// Rewrites a 1D-workgroup compute GLSL so each workgroup slice gl_WorkGroupID.y reads its own 1 KB CB0 block.
+// Rewrites a 1D-workgroup compute GLSL so a flat vkCmdDispatch(total_gx, 1, 1) maps each workgroup
+// gl_WorkGroupID.x through vr_map_ to its (job_index << 16 | local_wg_x) and reads its own 1 KB CB0 slice.
 // Verifies structurally that the shader only indexes gl_WorkGroupID.x (never .y/.z/NumWorkGroups/GlobalInvocationID)
 // and declares a single 1 KB CB0 uniform block (either std140 uvec4[64] or scalar uint[256]).
 static char *vr_particle_patch_glsl(const char *source, uint32_t batch_cap) {
@@ -40,40 +45,58 @@ static char *vr_particle_patch_glsl(const char *source, uint32_t batch_cap) {
     }
     static const char target_v4[] = "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n";
     static const char target_u32[] = "layout(scalar, set = 0, binding = 0) uniform CB0w { uint cb0w[256]; };\n";
-    const char *target = target_v4;
     size_t tlen = sizeof(target_v4) - 1;
     bool is_u32 = false;
     const char *pos = strstr(source, target_v4);
     if (!pos) {
-        target = target_u32;
         tlen = sizeof(target_u32) - 1;
         is_u32 = true;
         pos = strstr(source, target_u32);
     }
     if (!pos || strstr(pos + tlen, "uniform CB0")) return NULL;
-    (void)target;
+    // Reject any gl_WorkGroupID appearing before the CB0 declaration.
+    for (const char *wg = strstr(source, "gl_WorkGroupID"); wg && wg < pos; wg = strstr(wg + 14, "gl_WorkGroupID"))
+        return NULL;
 
-    char repl[180];
+    char repl[320];
     const int rlen = is_u32
         ? snprintf(repl, sizeof repl,
-                   "layout(scalar, set = 0, binding = 0) uniform CB0w { uint vr_cb0w_[%u][256]; };\n"
-                   "#define cb0w vr_cb0w_[gl_WorkGroupID.y]\n",
-                   batch_cap)
+                   "layout(scalar, set = 0, binding = 0) uniform CB0w { uint vr_cb0w_[%u][256]; uint vr_map_[%u]; };\n"
+                   "uint vr_wg_map_() { return vr_map_[gl_WorkGroupID.x]; }\n"
+                   "#define cb0w vr_cb0w_[vr_wg_map_() >> 16]\n"
+                   "#define VR_WGX_ (vr_wg_map_() & 0xFFFFu)\n",
+                   batch_cap, VR_PARTICLE_MAP_ENTRIES)
         : snprintf(repl, sizeof repl,
-                   "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 vr_cb0_[%u][64]; };\n"
-                   "#define cb0 vr_cb0_[gl_WorkGroupID.y]\n",
-                   batch_cap);
+                   "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 vr_cb0_[%u][64]; uvec4 vr_map_[%u]; };\n"
+                   "uint vr_wg_map_() { uint g_ = gl_WorkGroupID.x; return vr_map_[g_ >> 2][g_ & 3u]; }\n"
+                   "#define cb0 vr_cb0_[vr_wg_map_() >> 16]\n"
+                   "#define VR_WGX_ (vr_wg_map_() & 0xFFFFu)\n",
+                   batch_cap, VR_PARTICLE_MAP_VEC4S);
     if (rlen <= 0 || (size_t)rlen >= sizeof repl) return NULL;
 
     const size_t slen = strlen(source);
     const size_t prefix = (size_t)(pos - source);
     const size_t suffix = slen - prefix - tlen;
+    // Replacing 16-char "gl_WorkGroupID.x" with 7-char "VR_WGX_" strictly shrinks or keeps suffix length.
     char *out = malloc(prefix + (size_t)rlen + suffix + 1);
     if (!out) return NULL;
     memcpy(out, source, prefix);
     memcpy(out + prefix, repl, (size_t)rlen);
-    memcpy(out + prefix + (size_t)rlen, pos + tlen, suffix);
-    out[prefix + (size_t)rlen + suffix] = '\0';
+    char *dst = out + prefix + (size_t)rlen;
+    const char *src = pos + tlen;
+    static const char wg_tok[] = "gl_WorkGroupID.x";
+    static const char wg_rep[] = "VR_WGX_";
+    const size_t wg_tlen = sizeof(wg_tok) - 1;
+    const size_t wg_rlen = sizeof(wg_rep) - 1;
+    for (const char *hit; (hit = strstr(src, wg_tok)) != NULL; src = hit + wg_tlen) {
+        const size_t chunk = (size_t)(hit - src);
+        memcpy(dst, src, chunk);
+        dst += chunk;
+        memcpy(dst, wg_rep, wg_rlen);
+        dst += wg_rlen;
+    }
+    const size_t tail = strlen(src);
+    memcpy(dst, src, tail + 1);
     return out;
 }
 
@@ -86,7 +109,10 @@ static void vr_particle_cs_make(CsBuild *c) {
         !vr_particle_bindings_ok(c->binds, c->nbinds))
         return;
 
-    uint32_t cap = (uint32_t)(g_vk.props.limits.maxUniformBufferRange / VR_PARTICLE_CB0_BYTES);
+    const uint64_t max_ubo = g_vk.props.limits.maxUniformBufferRange;
+    uint32_t cap = max_ubo > VR_PARTICLE_MAP_BYTES
+        ? (uint32_t)((max_ubo - VR_PARTICLE_MAP_BYTES) / VR_PARTICLE_CB0_BYTES)
+        : 0u;
     if (cap > VR_PARTICLE_BATCH_MAX) cap = VR_PARTICLE_BATCH_MAX;
     if (cap < 2) return;
 
@@ -135,7 +161,8 @@ static void vr_particle_cs_make(CsBuild *c) {
         cache_feedback(&fb);
         c->vr_batch_pipe = pipe;
         c->vr_batch_cap = cap;
-        LOG("[pc-vr] built batched particle compute pipeline (cap=%u)\n", cap);
+        LOG("[pc-vr] built batched particle compute pipeline (cap=%u, max_groups=%u)\n",
+            cap, VR_PARTICLE_MAP_ENTRIES);
     } else {
         LOG("[pc-vr] batched particle compute pipeline failed: %d\n", r);
     }
@@ -144,11 +171,14 @@ static void vr_particle_cs_make(CsBuild *c) {
 
 static struct {
     uint32_t n;
+    uint32_t total_gx;
     CsProg *cp;
     VkCommandBuffer cb;
     uint64_t seq;
     uint64_t c1_addr, c1_hi;
-    uint64_t sbuf_lo, sbuf_hi;
+    uint64_t sbuf_min_lo, sbuf_max_hi;
+    uint64_t job_lo[VR_PARTICLE_BATCH_MAX], job_hi[VR_PARTICLE_BATCH_MAX];
+    uint32_t gx[VR_PARTICLE_BATCH_MAX];
     VkBuffer gsnap_buf;
     VkDeviceSize gsnap_base, gsnap_end;
     const void *tpool, *spool;
@@ -159,7 +189,7 @@ static struct {
     uint32_t cb0[VR_PARTICLE_BATCH_MAX][VR_PARTICLE_CB0_BYTES / 4];
 } vr_pbatch;
 
-static uint64_t stat_vr_pbatch_jobs, stat_vr_pbatch_launches;
+static uint64_t stat_vr_pbatch_jobs, stat_vr_pbatch_launches, stat_vr_pbatch_groups, stat_vr_pbatch_singles;
 
 static void vr_particle_batch_reset(void) {
     memset(&vr_pbatch, 0, sizeof vr_pbatch);
@@ -168,17 +198,41 @@ static void vr_particle_batch_reset(void) {
 static void vr_particle_batch_flush(void) {
     if (!vr_pbatch.n) return;
     const uint32_t n = vr_pbatch.n;
+    const uint32_t total_gx = vr_pbatch.total_gx;
     CsProg *cp = vr_pbatch.cp;
     VkCommandBuffer cb = vr_pbatch.cb;
     vr_pbatch.n = 0;
+    vr_pbatch.total_gx = 0;
 
-    const uint64_t cb0_range = (uint64_t)cp->vr_batch_cap * VR_PARTICLE_CB0_BYTES;
-    VkSpan cb0_sp = vk_transient(cb0_range, 256);
-    const size_t used_bytes = (size_t)n * VR_PARTICLE_CB0_BYTES;
-    memcpy(cb0_sp.ptr, vr_pbatch.cb0, used_bytes);
-    if (cb0_range > used_bytes) memset((uint8_t *)cb0_sp.ptr + used_bytes, 0, (size_t)(cb0_range - used_bytes));
+    const bool batched = n >= 2;
+    VkDescriptorBufferInfo cb0_bi;
+    VkPipeline pipe;
+    if (!batched) {
+        // Uncoalesced single dispatch: use original pipeline and 1 KB CB0 copy instead of 64 KB batch UBO.
+        VkSpan cb0_sp = vk_transient(VR_PARTICLE_CB0_BYTES, 256);
+        memcpy(cb0_sp.ptr, vr_pbatch.cb0[0], VR_PARTICLE_CB0_BYTES);
+        cb0_bi = (VkDescriptorBufferInfo){cb0_sp.buf, cb0_sp.off, VR_PARTICLE_CB0_BYTES};
+        pipe = cp->pipe;
+    } else {
+        const uint64_t cb0_table = (uint64_t)cp->vr_batch_cap * VR_PARTICLE_CB0_BYTES;
+        const uint64_t cb0_range = cb0_table + VR_PARTICLE_MAP_BYTES;
+        VkSpan cb0_sp = vk_transient(cb0_range, 256);
+        const size_t used_bytes = (size_t)n * VR_PARTICLE_CB0_BYTES;
+        memcpy(cb0_sp.ptr, vr_pbatch.cb0, used_bytes);
+        if (cb0_table > used_bytes)
+            memset((uint8_t *)cb0_sp.ptr + used_bytes, 0, (size_t)(cb0_table - used_bytes));
+        uint32_t *map = (uint32_t *)((uint8_t *)cb0_sp.ptr + cb0_table);
+        uint32_t g = 0;
+        for (uint32_t j = 0; j < n; j++) {
+            const uint32_t jhi = j << 16;
+            for (uint32_t w = 0; w < vr_pbatch.gx[j]; w++) map[g++] = jhi | w;
+        }
+        if (g < VR_PARTICLE_MAP_ENTRIES)
+            memset(map + g, 0, (size_t)(VR_PARTICLE_MAP_ENTRIES - g) * sizeof(uint32_t));
+        cb0_bi = (VkDescriptorBufferInfo){cb0_sp.buf, cb0_sp.off, cb0_range};
+        pipe = cp->vr_batch_pipe;
+    }
 
-    const VkDescriptorBufferInfo cb0_bi = {cb0_sp.buf, cb0_sp.off, cb0_range};
     const VkDescriptorBufferInfo gsnap_bi = {
         vr_pbatch.gsnap_buf,
         vr_pbatch.gsnap_base,
@@ -221,20 +275,33 @@ static void vr_particle_batch_flush(void) {
     stat_sets++;
     if (nw) rec_UpdateDescriptorSets((uint32_t)nw, w);
 
-    gp_mark(cb, "dispatch 3x%ux1 (local 32x1x1, particle batch)", n);
-    ck_mark(cb, "dispatch", 3, n, 1, 0, 0, vr_pbatch.c1_addr);
-    dl_note("dispatch 3x%ux1 particle batch", n);
-    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->vr_batch_pipe);
+    if (batched) {
+        gp_mark(cb, "dispatch %ux1x1 (local 32x1x1, %u particle jobs)", total_gx, n);
+        ck_mark(cb, "dispatch", total_gx, n, 1, 0, 0, vr_pbatch.c1_addr);
+        dl_note("dispatch %ux1x1 (%u particle jobs)", total_gx, n);
+    } else {
+        gp_mark(cb, "dispatch %ux1x1 (local 32x1x1)", total_gx);
+        ck_mark(cb, "dispatch", total_gx, 1, 1, 0, 0, vr_pbatch.c1_addr);
+        dl_note("dispatch %ux1x1", total_gx);
+    }
+    rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
-    rec_CmdDispatch(cb, 3, n, 1);
+    rec_CmdDispatch(cb, total_gx, 1, 1);
     barr.after_dispatch = true;
     df_n = -1;
 
-    stat_vr_pbatch_jobs += n;
-    if (++stat_vr_pbatch_launches == 100 || (stat_vr_pbatch_launches % 5000) == 0)
-        LOG("[pc-vr] particle batch: %llu dispatches coalesced into %llu launches (%.1fx)\n",
-            (unsigned long long)stat_vr_pbatch_jobs, (unsigned long long)stat_vr_pbatch_launches,
-            (double)stat_vr_pbatch_jobs / (double)stat_vr_pbatch_launches);
+    if (batched) {
+        stat_vr_pbatch_jobs += n;
+        stat_vr_pbatch_groups += total_gx;
+        if (++stat_vr_pbatch_launches == 100 || (stat_vr_pbatch_launches % 5000) == 0)
+            LOG("[pc-vr] particle batch: %llu dispatches (%llu groups) coalesced into %llu launches (%.1fx, singles=%llu)\n",
+                (unsigned long long)stat_vr_pbatch_jobs, (unsigned long long)stat_vr_pbatch_groups,
+                (unsigned long long)stat_vr_pbatch_launches,
+                (double)stat_vr_pbatch_jobs / (double)stat_vr_pbatch_launches,
+                (unsigned long long)stat_vr_pbatch_singles);
+    } else {
+        stat_vr_pbatch_singles++;
+    }
 }
 
 static inline void vr_particle_batch_before_op(const CmdRec *r) {
@@ -255,7 +322,7 @@ static inline void vr_particle_batch_before_op(const CmdRec *r) {
         if (w_lo >= r->x[0] && r->x[3] <= UINT64_MAX - w_lo) {
             const uint64_t w_hi = w_lo + r->x[3];
             const bool hits_c1 = w_lo < vr_pbatch.c1_hi && w_hi > vr_pbatch.c1_addr;
-            const bool hits_sbuf = w_lo < vr_pbatch.sbuf_hi && w_hi > vr_pbatch.sbuf_lo;
+            const bool hits_sbuf = w_lo < vr_pbatch.sbuf_max_hi && w_hi > vr_pbatch.sbuf_min_lo;
             if (!hits_c1 && !hits_sbuf) return;
         }
         break;
@@ -266,34 +333,58 @@ static inline void vr_particle_batch_before_op(const CmdRec *r) {
     vr_particle_batch_flush();
 }
 
-static bool vr_particle_sbuf_layout_ok(const Range s[16], uint64_t *out_lo, uint64_t *out_hi) {
-    const uint64_t lo = s[0].addr, stride = 3u * 32u * 16u;
-    if (lo < HEAP_BASE || (lo & 15u) || gmem_size < 9u * stride ||
-        lo - HEAP_BASE > gmem_size - 9u * stride)
-        return false;
-    for (int i = 0; i < 8; i++) {
-        if (i == 3) continue;
-        if (s[i].addr != lo + (uint64_t)(i < 3 ? i : i + 1) * stride ||
-            !s[i].size || s[i].size > stride)
+// Computes the exact [lo, hi) heap span of all storage buffers (cb0 rows 49..63) referenced by this compute shader.
+// Unreferenced slots (such as shared sbuf[3] on the 49 shaders that never read cb0[52]) are skipped.
+static bool vr_particle_sbuf_bounds_ok(const ShaderInfo *si, const Range s[16], uint64_t *out_lo, uint64_t *out_hi) {
+    if (!si) return false;
+    const uint32_t mask = (si->cbuf_rows_all & 1u) ? 0x7fffu
+        : (uint32_t)(si->cbuf_rows[0][0] >> 0x31) & 0x7fffu;
+    if (!mask) return false;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < 15; i++) {
+        if (!(mask & (1u << i))) continue;
+        const uint64_t addr = s[i].addr, sz = s[i].size;
+        if (addr < HEAP_BASE || (addr & 15u) || !sz ||
+            addr - HEAP_BASE > gmem_size || sz > gmem_size - (addr - HEAP_BASE))
             return false;
+        if (addr < lo) lo = addr;
+        if (addr + sz > hi) hi = addr + sz;
     }
+    if (lo >= hi) return false;
     *out_lo = lo;
-    *out_hi = lo + 9u * stride;
+    *out_hi = hi;
     return true;
+}
+
+// Verifies every uniform buffer referenced by the shader (cb0 rows 33..47) was snapshotted into read-only GSnap
+// so no batched job can read live GPU-written memory aliased by another job's storage buffers.
+static bool vr_particle_ubufs_snapped_ok(const ShaderInfo *si) {
+    if (!si || !gsnap_cs.bi.buffer || !gsnap_cs.bi.range) return false;
+    const uint32_t read = (si->cbuf_rows_all & 1u) ? 0x7fffu
+        : (uint32_t)(si->cbuf_rows[0][0] >> 0x21) & 0x7fffu;
+    if (!read) return false;
+    bool any = false;
+    for (int i = 0; i < 15; i++) {
+        if (!(read & (1u << i))) continue;
+        if (!st.ubuf[5][i].addr || !st.ubuf[5][i].size) continue;
+        if (!gsnap_cs.addr[i]) return false;
+        any = true;
+    }
+    return any;
 }
 
 static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t gz) {
     static int no_batch = -1;
     if (no_batch < 0) no_batch = getenv("SAVAGEWIND_PC_VR_NO_PARTICLE_BATCH") != NULL;
     if (no_batch || !pc_vr_enabled() || !cp->vr_batch_pipe || cp->vr_batch_cap < 2 ||
-        gx != 3 || gy != 1 || gz != 1 || gmem_sparse || !maxwell_gmem_snap ||
-        maxwell_gmem_bda || maxwell_gmem_split || g_debug_frame || g_gpuprof_frame) {
+        !gx || gx > VR_PARTICLE_MAP_ENTRIES || gy != 1 || gz != 1 || gmem_sparse || !maxwell_gmem_snap ||
+        maxwell_gmem_bda || maxwell_gmem_split || g_debug_frame) {
         vr_particle_batch_flush();
         return false;
     }
 
     uint64_t lo = 0, hi = 0;
-    if (!vr_particle_sbuf_layout_ok(st.sbuf[5], &lo, &hi)) {
+    if (!vr_particle_sbuf_bounds_ok(cp->si, st.sbuf[5], &lo, &hi)) {
         vr_particle_batch_flush();
         return false;
     }
@@ -301,7 +392,8 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     const NvnShaderStage *ss = &st.program->stages[5];
     const uint64_t c1 = ss->code_addr + ss->const_offset;
     const uint64_t c1_need = cp->si->cbuf_size[1] > 36 ? cp->si->cbuf_size[1] : 36;
-    if (c1 < ss->code_addr || c1 < HEAP_BASE || c1 > lo || ss->const_size != 36 || lo - c1 < c1_need) {
+    if (c1 < ss->code_addr || c1 < HEAP_BASE || ss->const_size != 36 ||
+        c1 > UINT64_MAX - c1_need || (c1 < hi && c1 + c1_need > lo)) {
         vr_particle_batch_flush();
         return false;
     }
@@ -321,11 +413,22 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     const uint32_t sgen = vr_sampler_generation();
 
     if (vr_pbatch.n > 0) {
-        if (vr_pbatch.n >= cp->vr_batch_cap || vr_pbatch.cp != cp || vr_pbatch.cb != cb ||
-            vr_pbatch.seq != vk_pending_seq() || vr_pbatch.c1_addr != c1 || lo < vr_pbatch.sbuf_hi ||
-            vr_pbatch.tpool != st.tpool || vr_pbatch.spool != st.spool ||
-            vr_pbatch.sampler_gen != sgen || vr_pbatch.vgen != vk_view_gen ||
-            memcmp(vr_pbatch.tex_h, tex_h, sizeof tex_h)) {
+        bool clash = vr_pbatch.n >= cp->vr_batch_cap ||
+                     vr_pbatch.total_gx + gx > VR_PARTICLE_MAP_ENTRIES ||
+                     vr_pbatch.cp != cp || vr_pbatch.cb != cb ||
+                     vr_pbatch.seq != vk_pending_seq() || vr_pbatch.c1_addr != c1 ||
+                     vr_pbatch.tpool != st.tpool || vr_pbatch.spool != st.spool ||
+                     vr_pbatch.sampler_gen != sgen || vr_pbatch.vgen != vk_view_gen ||
+                     memcmp(vr_pbatch.tex_h, tex_h, sizeof tex_h) != 0;
+        if (!clash && lo < vr_pbatch.sbuf_max_hi && hi > vr_pbatch.sbuf_min_lo) {
+            for (uint32_t k = 0; k < vr_pbatch.n; k++) {
+                if (lo < vr_pbatch.job_hi[k] && hi > vr_pbatch.job_lo[k]) {
+                    clash = true;
+                    break;
+                }
+            }
+        }
+        if (clash) {
             vr_particle_batch_flush();
             cb = vk_cmd();
         }
@@ -333,9 +436,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
 
     fbk.n = 0;
     gsnap_cs_prepare(cp->si);
-    if (!gsnap_cs.addr[5] || !gsnap_cs.addr[6] || !gsnap_cs.addr[7] ||
-        !gsnap_cs.addr[8] || !gsnap_cs.addr[12] ||
-        !gsnap_cs.bi.buffer || !gsnap_cs.bi.range) {
+    if (!vr_particle_ubufs_snapped_ok(cp->si)) {
         vr_particle_batch_flush();
         return false;
     }
@@ -343,7 +444,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     if (vr_pbatch.n > 0) {
         const bool same_buf = gsnap_cs.bi.buffer == vr_pbatch.gsnap_buf &&
                               gsnap_cs.bi.offset >= vr_pbatch.gsnap_base &&
-                              ((gsnap_cs.bi.offset - vr_pbatch.gsnap_base) & 3u) == 0 &&
+                              ((gsnap_cs.bi.offset - vr_pbatch.gsnap_base) & 15u) == 0 &&
                               (gsnap_cs.bi.offset + gsnap_cs.bi.range) - vr_pbatch.gsnap_base <=
                                   g_vk.props.limits.maxStorageBufferRange;
         bool addr_ok = same_buf;
@@ -368,7 +469,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
                 return false;
 
         const uint64_t seq0 = vk_pending_seq();
-        const VkDescriptorBufferInfo c1_bi = cbuf_info(5, cp->si, 1, 3, 1, 1);
+        const VkDescriptorBufferInfo c1_bi = cbuf_info(5, cp->si, 1, gx, 1, 1);
         const VkDescriptorBufferInfo gmem_bi = gmem_info();
         VkDescriptorImageInfo tex_ii[4];
         for (int i = 0; i < 4; i++) {
@@ -406,8 +507,8 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
         vr_pbatch.seq = seq0;
         vr_pbatch.c1_addr = c1;
         vr_pbatch.c1_hi = c1 + c1_need;
-        vr_pbatch.sbuf_lo = lo;
-        vr_pbatch.sbuf_hi = hi;
+        vr_pbatch.sbuf_min_lo = lo;
+        vr_pbatch.sbuf_max_hi = hi;
         vr_pbatch.gsnap_buf = gsnap_cs.bi.buffer;
         vr_pbatch.gsnap_base = gsnap_cs.bi.offset;
         vr_pbatch.gsnap_end = gsnap_cs.bi.offset + gsnap_cs.bi.range;
@@ -421,9 +522,10 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
         memcpy(vr_pbatch.tex_ii, tex_ii, sizeof tex_ii);
     }
 
-    uint32_t *drv = vr_pbatch.cb0[vr_pbatch.n];
+    const uint32_t idx = vr_pbatch.n;
+    uint32_t *drv = vr_pbatch.cb0[idx];
     memset(drv, 0, VR_PARTICLE_CB0_BYTES);
-    drv[0x200 / 4] = 3;
+    drv[0x200 / 4] = gx;
     drv[0x204 / 4] = 1;
     drv[0x208 / 4] = 1;
     const uint64_t delta = gsnap_cs.bi.offset - vr_pbatch.gsnap_base;
@@ -439,9 +541,14 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
         e[2] = (uint32_t)st.sbuf[5][i].size;
     }
 
-    vr_pbatch.sbuf_hi = hi;
+    vr_pbatch.job_lo[idx] = lo;
+    vr_pbatch.job_hi[idx] = hi;
+    vr_pbatch.gx[idx] = gx;
+    if (lo < vr_pbatch.sbuf_min_lo) vr_pbatch.sbuf_min_lo = lo;
+    if (hi > vr_pbatch.sbuf_max_hi) vr_pbatch.sbuf_max_hi = hi;
+    vr_pbatch.total_gx += gx;
     vr_pbatch.gsnap_end = gsnap_cs.bi.offset + gsnap_cs.bi.range;
-    vr_pbatch.n++;
+    vr_pbatch.n = idx + 1;
     stat_dispatches++;
     barr.chunk_draws++;
     gw_note(5);

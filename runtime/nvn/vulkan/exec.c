@@ -1024,6 +1024,8 @@ void vk_translator_setup(void) {
     // memory shaders' translations were taken for another variant and their pipelines skipped)
     maxwell_gmem_base = HEAP_BASE;
     maxwell_gmem_size = HEAP_MAX;
+    maxwell_gmem_vec32 = pc_vr_shader_variants() && !maxwell_gmem_bda && !maxwell_gmem_split &&
+                         maxwell_gmem_size < 0xFF000000ull && (maxwell_gmem_size & 15ull) == 0;
     maxwell_wet_fix = g_settings.wet_fix;  // (Video > Wet grass fix: from the next start, as the translations are made)
     // saturate / fmin / fmax without their NaN tests where the driver's clamp / min / max are known to return the
     // same (translate.c plain_helper): RADV. SAVAGEWIND_XLATE_PLAIN_MINMAX=0 / 1: off / on with any driver.
