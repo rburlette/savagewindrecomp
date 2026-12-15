@@ -1,6 +1,8 @@
-// Asset-free unit check for PC VR's per-object consecutive draw fast path (runtime/nvn/vulkan/vr_exec_fast.inc):
-// verifies dynamic vertex uniform buffer offset updates, direct vertex buffer stream updates, per-object motion-vector
-// ring emission + push constants, and clean fallback invalidation before any state or recorder mutation.
+// Asset-free unit check for PC VR's compact render-thread draw fast paths (runtime/nvn/vulkan/vr_exec_fast.inc):
+// verifies dynamic UBO offset updates, direct VBO updates, ZERO_BINDING caching & fast draws, per-object motion-vector
+// ring emission, reactive-mask fast draws, 6-index quad fast draws, terrain feedback-loop barriers, L1 cross-program &
+// cross-pipeline memos (key_gen - vr_prog_binds), dirty-bit dynamic state skipping, 1-slot + multi-material fragment
+// texture memos, and collision-free uber-shader Stage 1 set caching.
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,20 +44,24 @@ bool g_debug_frame = false;
 int profd = 0;
 
 static bool g_gpuprof_frame = false;
+static int nfbrun = 0;
+static uint64_t vr_prog_binds = 0;
 static uint64_t tex_gen[6], spool_gen, hc_list_gen = 1, vr_list_gen = 1;
 static uint64_t vbuf_slot_gen[16];
-static uint64_t fb_draws, stat_draws, draws_total, cum_draws, stat_fast_draws;
+static uint64_t fb_draws, stat_draws, draws_total, cum_draws, stat_fast_draws, stat_vr_pipe_hits;
 static uint64_t stat_vr_vbuf_hits, stat_vr_ftex_hits;
 static uint64_t stat_vr_stage0_calls, stat_vr_stage0_hits, stat_vr_stage1_calls, stat_vr_stage1_hits;
+static uint64_t stat_feedback_barriers, stat_feedback_loops;
 static uint64_t g_cur_fs_hash;
 
 static struct {
     bool valid;
+    uint8_t dyn_dirty;
     uint16_t ubuf0_dirty, ubuf1_dirty, vbuf_dirty;
     uint32_t mode, itype, isz, layer_draw;
     VkIndexType itype_vk;
     uint64_t eye_tag, active_eye_tag;
-} fast_draw;
+} fast_draw = {.dyn_dirty = 0xFF};
 
 typedef struct {
     ShaderInfo *vi, *fi;
@@ -65,13 +71,9 @@ typedef struct {
     uint32_t reuse_mask[2];
 } Prog;
 
-static struct {
-    struct {
-        struct {
-            struct { uint32_t used_streams; } s;
-        } k;
-    } pipe;
-} dmemo;
+typedef struct {
+    VkPipeline pipe;
+} Pipe;
 
 typedef struct { uint64_t epoch; } FrameDescPool;
 static FrameDescPool cur_fpool = {.epoch = 5};
@@ -94,6 +96,7 @@ static bool prof_enabled(void) { return false; }
 bool vk_hdr_game_enabled(void) { return false; }
 static bool rtr_on(void) { return false; }
 bool pc_vr_enabled(void) { return true; }
+bool renderer_texture_presented(const NvnTexture *t) { (void)t; return false; }
 static bool vr_lens_is_polygon(uint32_t ld, uint64_t iaddr, uint64_t count) {
     (void)ld; (void)iaddr; (void)count;
     return false;
@@ -102,6 +105,49 @@ VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0xCAFEu; }
 uint64_t renderer_present_count(void) { return 42; }
 int vdyn_marked_count(void) { return 0; }
 bool vdyn_may_copy(uint64_t addr, uint64_t size) { (void)addr; (void)size; return false; }
+
+static uint64_t mock_frame_seq = 1;
+static unsigned transient_copy_calls;
+uint64_t vr_frame_seq(void) { return mock_frame_seq; }
+VkSpan vk_transient_copy(const void *p, uint64_t size, uint64_t align) {
+    (void)p; (void)size; (void)align;
+    ++transient_copy_calls;
+    return (VkSpan){
+        .buf = (VkBuffer)(uintptr_t)0x9000u,
+        .off = (VkDeviceSize)(transient_copy_calls * 16u),
+    };
+}
+
+static NvnTexture *mock_stage1_tex[16];
+static NvnTexture *shader_texture_object(int sg, const ShaderTexture *ref) {
+    (void)sg;
+    int slot = ((int)ref->handle_offset - 0x20) / 8;
+    return (slot >= 0 && slot < 16) ? mock_stage1_tex[slot] : NULL;
+}
+static bool feedback_same_image(const NvnTexture *a, const NvnTexture *b) {
+    return a && b && (a == b || (a->backend && a->backend == b->backend));
+}
+static bool feedback_draw_writes_color(uint32_t out_mask, uint32_t channel_mask, int slot) {
+    const uint32_t m = ((out_mask >> (slot * 4)) & 0xFu) & ((channel_mask >> (slot * 4)) & 0xFu);
+    return m != 0;
+}
+static bool feedback_is_attachment(const NvnTexture *t, uint8_t det_draw) {
+    (void)det_draw;
+    if (!t) return false;
+    if (feedback_same_image(t, st.rt.depth)) return true;
+    for (int i = 0; i < st.rt.ncolor && i < 8; i++)
+        if (feedback_same_image(t, st.rt.color[i])) return true;
+    return false;
+}
+static int feedback_color_slot(Prog *pr, NvnTexture *t) {
+    int last = -1, writable = -1;
+    for (int k = 0; k < st.rt.ncolor && k < 8; k++) {
+        if (!feedback_same_image(st.rt.color[k], t)) continue;
+        last = k;
+        if (feedback_draw_writes_color(pr->fi->out_mask, st.channel_mask, k)) writable = k;
+    }
+    return writable >= 0 ? writable : last;
+}
 
 // Controlled hooks & recorded events
 static VkBuffer mock_ubo_buf = (VkBuffer)(uintptr_t)0x1111u;
@@ -142,6 +188,7 @@ void race_probe_note(uint64_t addr, uint64_t size, bool index) {
 static MvecDrawIn mock_mdp;
 static bool mock_mvec_avail = true;
 static uint32_t mock_mvec_seq = 100;
+static unsigned mock_masked_calls;
 MvecDrawIn *mvec_draw_begin(uint64_t frame) {
     (void)frame;
     if (!mock_mvec_avail) return NULL;
@@ -149,6 +196,7 @@ MvecDrawIn *mvec_draw_begin(uint64_t frame) {
     return &mock_mdp;
 }
 uint32_t mvec_draw_commit(void) { return ++mock_mvec_seq; }
+void mvec_masked(void) { ++mock_masked_calls; }
 VkDescriptorBufferInfo mvec_history_info(void) { return (VkDescriptorBufferInfo){0}; }
 
 static unsigned stage_set_calls[2];
@@ -177,7 +225,8 @@ static VkDescriptorSet stage_set_reuse(Prog *p, VkDescriptorSetLayout layout, ui
 static void vr_maybe_split_pass(void) {}
 
 // Recorded packet counters
-static unsigned rec_bind_sets_n, rec_push_mvec_n, rec_bind_ib_n, rec_bind_vb_n, rec_draw_n;
+static unsigned rec_bind_sets_n, rec_push_mvec_n, rec_bind_ib_n, rec_bind_vb_n, rec_draw_n, rec_barrier_n;
+static VkDependencyFlags rec_last_barrier_flags;
 static uint32_t rec_last_dyn[32], rec_last_ndyn, rec_last_mvec_seq;
 static uint32_t rec_last_vb_first, rec_last_vb_count;
 static VkBuffer rec_last_vb_buf;
@@ -185,6 +234,11 @@ static VkDeviceSize rec_last_vb_off;
 static uint32_t rec_last_draw_count, rec_last_draw_first;
 static int32_t rec_last_draw_base;
 
+void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
+    (void)cb;
+    ++rec_barrier_n;
+    rec_last_barrier_flags = di ? di->dependencyFlags : 0;
+}
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
                                uint32_t n, const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn) {
     (void)cb; (void)bp; (void)layout; (void)first; (void)n; (void)sets;
@@ -222,24 +276,27 @@ void rec_CmdDrawIndexed(VkCommandBuffer cb, uint32_t count, uint32_t inst, uint3
 #include "../runtime/nvn/vulkan/vr_exec_fast.inc"
 
 static void clear_packet_counts(void) {
-    rec_bind_sets_n = rec_push_mvec_n = rec_bind_ib_n = rec_bind_vb_n = rec_draw_n = 0;
+    rec_bind_sets_n = rec_push_mvec_n = rec_bind_ib_n = rec_bind_vb_n = rec_draw_n = rec_barrier_n = 0;
+    rec_last_barrier_flags = 0;
     cbuf_calls = 0;
     last_cbuf_k = -1;
     last_gw_cbuf0 = 0;
+    mock_masked_calls = 0;
 }
 
 int main(void) {
     vr_exec_fast_reset();
-    TexBackend scene_tb = {.rs_group = 1};
+    TexBackend scene_tb = {.rs_group = 1, .scalable = true, .feedback_ok = true, .feedback_seen = true};
     NvnTexture scene_rt = {.width = 1600, .height = 900, .backend = &scene_tb};
     NvnDescPool spool = {.count = 16};
+    NvnDescPool tpool = {.count = 64};
 
     ShaderInfo base_vi = {
         .cbuf_mask = (1u << 3) | (1u << 4) | (1u << 5),  // slots 0, 1, 2
         .cbuf_size = {[3] = 256, [4] = 256, [5] = 256},
     };
     ShaderInfo mvec_prog_vi = base_vi;
-    ShaderInfo fi = {.ntex = 2};
+    ShaderInfo fi = {.ntex = 2, .out_mask = 0xFu, .tex = {{.handle_offset = 0x20}, {.handle_offset = 0x28}}};
     Prog pr = {
         .vi = &mvec_prog_vi,
         .fi = &fi,
@@ -250,7 +307,9 @@ int main(void) {
     memset(&st, 0, sizeof st);
     st.rt.ncolor = 2;
     st.rt.color[0] = &scene_rt;
+    st.channel_mask = 0xFFu;
     st.spool = &spool;
+    st.tpool = &tpool;
     st.nstream = 2;
     st.stream[0][0] = 32;
     st.stream[0][1] = 0;
@@ -260,7 +319,8 @@ int main(void) {
     st.ubuf[0][2] = (Range){0x200800ULL, 256};  // non-dynamic slot 2
 
     ps.open = true;
-    dmemo.pipe.k.s.used_streams = 0x1u;
+    ps.mvec = 1;
+    ps.serial = 10;
     dc.epoch = dyn_epoch;
     dc.layout = pr.layout;
     dc.sets[0] = (VkDescriptorSet)(uintptr_t)0xA0u;
@@ -276,7 +336,7 @@ int main(void) {
 
     CmdRec arm_rec = {.x = {4, 1, 360, 0x300000ULL, 0, 0, 1}};
     const uint64_t init_skey = mvec_mix(0, st.vbuf[0].addr);
-    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, true, true, false, true, true, false,
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
                      0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
                      0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
     CHECK(fast_draw.valid);
@@ -321,13 +381,11 @@ int main(void) {
     CHECK(!fast_draw.valid);
     CHECK(cbuf_calls == 0 && rec_bind_sets_n == 0 && rec_push_mvec_n == 0 && rec_draw_n == 0);
 
-    // Re-arm for backing-buffer mismatch and hud_cut fallback checks.
-    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, true, true, false, true, true, false,
+    // 4. Backing buffer change on dynamic slot (odd address triggers alt_ubo_buf): clean fallback.
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
                      0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
                      0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
     CHECK(fast_draw.valid);
-
-    // 4. Backing buffer change on dynamic slot (odd address triggers alt_ubo_buf): clean fallback.
     clear_packet_counts();
     st.ubuf[0][1] = (Range){0x202001ULL, 256};
     fast_draw.ubuf0_dirty = 1u << 1;
@@ -336,7 +394,7 @@ int main(void) {
 
     // 5. hud_cut side effect during cbuf_info: clean fallback and drw.hud_cut cleared.
     st.ubuf[0][1] = (Range){0x202400ULL, 256};
-    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, true, true, false, true, true, false,
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
                      0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
                      0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
     clear_packet_counts();
@@ -347,7 +405,7 @@ int main(void) {
     CHECK(!fast_draw.valid && !drw.hud_cut && rec_bind_sets_n == 0 && rec_draw_n == 0);
 
     // 6. gw_check bumping gw_gen (GPU write hazard flush): clean fallback.
-    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, true, true, false, true, true, false,
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
                      0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
                      0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
     clear_packet_counts();
@@ -357,9 +415,130 @@ int main(void) {
     mock_bump_gw_on_check = false;
     CHECK(!fast_draw.valid && rec_bind_sets_n == 0 && rec_draw_n == 0);
 
-    // 7. vr_stage0_set & vr_stage1_set reuse descriptor sets across per-object dynamic UBO changes.
-    NvnProgram nvn_prog = {0};
-    st.program = &nvn_prog;
+    // 7. Submission-cached ZERO_BINDING span + ZERO_BINDING + mvec_masked_draw + 6-index quad fast draws.
+    transient_copy_calls = 0;
+    VkSpan z0 = vr_zero_vbuf_span();
+    VkSpan z1 = vr_zero_vbuf_span();
+    CHECK(transient_copy_calls == 1 && z0.buf == z1.buf && z0.off == z1.off);
+    ++mock_frame_seq;
+    VkSpan z2 = vr_zero_vbuf_span();
+    CHECK(transient_copy_calls == 2 && z2.off != z0.off);
+
+    CmdRec quad_rec = {.x = {4, 1, 6, 0x301000ULL, 0, 0, 1}};
+    vr_fast_draw_arm(&quad_rec, &pr, &base_vi, (1u << 0) | (1u << ZERO_BINDING),
+                     true, true, false, false, false, true, false,
+                     0, 0, 0, 0, 0, NULL,
+                     0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 6);
+    CHECK(fast_draw.valid);
+    clear_packet_counts();
+    CHECK(vr_fast_draw_try(&quad_rec, true));
+    CHECK(rec_draw_n == 1 && rec_last_draw_count == 6 && mock_masked_calls == 1);
+    // In an mvec pass (ps.mvec >= 0), switching from count <= 6 to count > 6 changes fullscreen status and must reject.
+    CHECK(!vr_fast_draw_try(&draw2, true));
+
+    // Outside mvec passes (ps.mvec < 0), count == 6 and count == 240 share the same fast path freely.
+    ps.mvec = -1;
+    vr_fast_draw_arm(&quad_rec, &pr, &base_vi, (1u << 0) | (1u << ZERO_BINDING),
+                     true, true, false, false, false, false, false,
+                     0, 0, 0, 0, 0, NULL,
+                     0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 6);
+    CHECK(fast_draw.valid && vr_fast_draw_try(&draw2, true));
+
+    // 8. Terrain feedback-loop fast draw: emits VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT barrier and re-marks color_unsynced.
+    fbk.draw = true;
+    ps.feedback = 0x1u;
+    ps.color_unsynced = 0x1u;
+    mock_stage1_tex[0] = &scene_rt;
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, false, false, false, false,
+                     0, 0, 0, 0, 0, NULL,
+                     0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    CHECK(fast_draw.valid && vr_fast_ext.fbk_loop_mask == 0x1u);
+    clear_packet_counts();
+    CHECK(vr_fast_draw_try(&draw2, true));
+    CHECK(rec_barrier_n == 1 && (rec_last_barrier_flags & VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT) != 0);
+    CHECK(ps.color_unsynced == 0x1u && rec_draw_n == 1);
+    // Consecutive terrain draw sees color_unsynced == 1 from previous fast draw and emits barrier again!
+    CHECK(vr_fast_draw_try(&draw2, true));
+    CHECK(rec_barrier_n == 2 && rec_draw_n == 2);
+    fbk.draw = false;
+    mock_stage1_tex[0] = NULL;
+
+    // 9. L1 cross-program & cross-pipeline memos survive CMD_BIND_PROGRAM (key_gen++, vr_prog_binds++) and invalidate on fixed state key_gen++.
+    NvnProgram np_a = {.stage_mask = 3, .stages = {[0] = {.code_addr = 0x11000ULL}, [1] = {.code_addr = 0x22000ULL}}};
+    NvnProgram np_b = {.stage_mask = 3, .stages = {[0] = {.code_addr = 0x33000ULL}, [1] = {.code_addr = 0x44000ULL}}};
+    Prog pr_b = pr;
+    Pipe pipe_a = {.pipe = (VkPipeline)(uintptr_t)0xAA01u};
+    Pipe pipe_b = {.pipe = (VkPipeline)(uintptr_t)0xBB02u};
+    st.program = &np_a;
+    vr_prog_memo_store(0, 1, false, &pr);
+    vr_pipe_memo_store(&pr, 2, false, false, &pipe_a);
+    // Simulate CMD_BIND_PROGRAM -> np_b
+    st.program = &np_b;
+    key_gen++;
+    vr_prog_binds++;
+    CHECK(vr_prog_memo_lookup(0, 1, false) == NULL);
+    vr_prog_memo_store(0, 1, false, &pr_b);
+    vr_pipe_memo_store(&pr_b, 2, false, false, &pipe_b);
+    // Switch back to np_a via CMD_BIND_PROGRAM: BOTH prog and pipe hit in L1!
+    st.program = &np_a;
+    key_gen++;
+    vr_prog_binds++;
+    CHECK(vr_prog_memo_lookup(0, 1, false) == &pr);
+    CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == &pipe_a);
+    CHECK(stat_vr_pipe_hits == 1);
+    // Simulate fixed-state mutation (e.g. CMD_BIND_BLEND: key_gen++ alone without vr_prog_binds++): must invalidate!
+    key_gen++;
+    CHECK(vr_prog_memo_lookup(0, 1, false) == NULL);
+    CHECK(vr_pipe_memo_lookup(&pr, 2, false, false) == NULL);
+
+    // 10. Dirty-bit dynamic state & viewport/scissor skip tracking.
+    fast_draw.dyn_dirty = 0xFF;
+    CHECK(!vr_dyn_state_try_skip(false, 0, 4));
+    vr_dyn_state_mark_clean(false, 0, 4);
+    CHECK(vr_dyn_state_try_skip(false, 0, 4));
+    CHECK(!vr_dyn_state_try_skip(false, 0, 5));  // topology mode changed
+    fast_draw.dyn_dirty |= VR_DYN_STATE;
+    CHECK(!vr_dyn_state_try_skip(false, 0, 4));
+    CHECK(!vr_dyn_vp_sc_try_skip(true));
+    vr_dyn_vp_sc_note(true);
+    CHECK(vr_dyn_vp_sc_try_skip(true));
+    vr_dyn_vp_sc_note(false);  // non-standard draw (e.g. world HUD) marks dirty so next standard draw restores vp/scissor
+    CHECK(!vr_dyn_vp_sc_try_skip(true));
+
+    // 11. 1-slot L1 vr_ftex_memo front-filter + multi-material vr_ftex_cache across material switches.
+    st.tex[1][0] = 0xAAA1ULL;
+    st.tex[1][1] = 0xAAA2ULL;
+    tex_gen[1] = 50;
+    VkDescriptorImageInfo fii_a[2] = {
+        {.imageView = (VkImageView)(uintptr_t)0x101u},
+        {.imageView = (VkImageView)(uintptr_t)0x102u},
+    };
+    VkDescriptorImageInfo fii_b[2] = {
+        {.imageView = (VkImageView)(uintptr_t)0x201u},
+        {.imageView = (VkImageView)(uintptr_t)0x202u},
+    };
+    VkDescriptorImageInfo fii_out[2] = {{0}, {0}};
+    drw.tex_sc[1][0][0] = drw.tex_sc[1][0][1] = 1.5f;
+    drw.tex_sc[1][1][0] = drw.tex_sc[1][1][1] = 1.0f;
+    vr_ftex_memo_store(&fi, fii_a);
+    // Same tex_gen[1]: hits 1-slot L1 front-filter without copying into fii_out!
+    CHECK(vr_ftex_memo_try(&fi, fii_out) && fii_out[0].imageView == VK_NULL_HANDLE);
+    // Switch material B on same ShaderInfo fi
+    st.tex[1][0] = 0xBBB1ULL;
+    st.tex[1][1] = 0xBBB2ULL;
+    tex_gen[1]++;
+    CHECK(!vr_ftex_memo_try(&fi, fii_out));
+    drw.tex_sc[1][0][0] = drw.tex_sc[1][0][1] = 2.0f;
+    vr_ftex_memo_store(&fi, fii_b);
+    // Switch back to material A (bumping tex_gen[1]): hits vr_ftex_cache and restores fii_a + tex_sc!
+    st.tex[1][0] = 0xAAA1ULL;
+    st.tex[1][1] = 0xAAA2ULL;
+    tex_gen[1]++;
+    CHECK(vr_ftex_memo_try(&fi, fii_out));
+    CHECK(fii_out[0].imageView == fii_a[0].imageView && drw.tex_sc[1][0][0] == 1.5f);
+
+    // 12. vr_stage0_set & collision-free uber-shader vr_stage1_set reuse across dynamic UBOs & multiple materials.
+    st.program = &np_a;
     pr.reuse_stage[0] = pr.reuse_stage[1] = true;
     pr.reuse_mask[0] = ((1u << 0) | (1u << 1) | (1u << 2)) << 3;  // VS: slots 0,1 dynamic; slot 2 static
     pr.reuse_mask[1] = ((1u << 0) | (1u << 1)) << 3;              // FS: slot 0 dynamic; slot 1 static
@@ -374,16 +553,25 @@ int main(void) {
     VkDescriptorSetLayout sl0 = (VkDescriptorSetLayout)(uintptr_t)0x70u;
     VkDescriptorSetLayout sl1 = (VkDescriptorSetLayout)(uintptr_t)0x71u;
     const float rs0[4] = {1, 1, 0, 0}, tint[8] = {0};
-    VkDescriptorImageInfo fii[2] = {{0}, {0}};
     uint32_t dyn[32];
     int ndyn = 0;
 
+    drw.tex_sc[1][0][0] = drw.tex_sc[1][0][1] = 1.0f;
+    drw.tex_sc[1][1][0] = drw.tex_sc[1][1][1] = 1.0f;
     VkDescriptorSet vs0 = vr_stage0_set(&pr, sl0, &mvec_prog_vi, dyn, &ndyn);
-    VkDescriptorSet fs0 = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii, dyn, &ndyn);
-    CHECK(stage_set_calls[0] == 1 && stage_set_calls[1] == 1);
-    CHECK(ndyn == 3 && dyn[0] == 0x0100u && dyn[1] == 0x1000u && dyn[2] == 0x0200u);
+    VkDescriptorSet fs_a = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_a, dyn, &ndyn);
+    // Populate 3 distinct materials on the SAME uber-shader fi (previously thrashed a single 2-way set!)
+    VkDescriptorImageInfo fii_c[2] = {
+        {.imageView = (VkImageView)(uintptr_t)0x301u},
+        {.imageView = (VkImageView)(uintptr_t)0x302u},
+    };
+    ndyn = 0;
+    VkDescriptorSet fs_b = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_b, dyn, &ndyn);
+    ndyn = 0;
+    VkDescriptorSet fs_c = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_c, dyn, &ndyn);
+    CHECK(stage_set_calls[0] == 1 && stage_set_calls[1] == 3);
 
-    // Change per-object dynamic VS slot 1 and dynamic FS slot 0: must HIT cache without calling stage_set!
+    // Change per-object dynamic VS slot 1 and dynamic FS slot 0, and revisit material A: ALL THREE materials hit!
     clear_packet_counts();
     st.ubuf[0][1] = (Range){0x203400ULL, 256};
     ubuf_gen[0]++;
@@ -391,10 +579,9 @@ int main(void) {
     ubuf_gen[1]++;
     ndyn = 0;
     VkDescriptorSet vs1 = vr_stage0_set(&pr, sl0, &mvec_prog_vi, dyn, &ndyn);
-    VkDescriptorSet fs1 = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii, dyn, &ndyn);
-    CHECK(vs1 == vs0 && fs1 == fs0);
-    CHECK(stage_set_calls[0] == 1 && stage_set_calls[1] == 1);
-    // Unchanged VS slot 0 reused its cached offset with 0 cbuf_info calls; only VS slot 1 + FS slot 0 ran cbuf_info!
+    VkDescriptorSet fs_a2 = vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_a, dyn, &ndyn);
+    CHECK(vs1 == vs0 && fs_a2 == fs_a && fs_b != fs_a && fs_c != fs_b);
+    CHECK(stage_set_calls[0] == 1 && stage_set_calls[1] == 3);
     CHECK(cbuf_calls == 2);
     CHECK(ndyn == 3 && dyn[0] == 0x0100u && dyn[1] == 0x3400u && dyn[2] == 0x5600u);
     CHECK(stat_vr_stage0_hits == 1 && stat_vr_stage1_hits == 1);
@@ -408,6 +595,7 @@ int main(void) {
 
     (void)stat_vr_vbuf_hits; (void)stat_vr_ftex_hits;
     (void)stat_vr_stage0_calls; (void)stat_vr_stage1_calls;
+    (void)stat_feedback_barriers; (void)stat_feedback_loops;
 
     printf("test_vr_fast_draw: %u checks OK\n", checks);
     return 0;

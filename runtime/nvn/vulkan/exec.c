@@ -146,18 +146,20 @@ ExecDraw drw = {.vp_sx = 1, .vp_sy = 1};
 // Invalidated on actual state mutations, pass end, submit, dyn_forget, or reset.
 static struct {
     bool valid;
+    uint8_t dyn_dirty;
     uint16_t ubuf0_dirty, ubuf1_dirty, vbuf_dirty;
     uint32_t mode, itype, isz, layer_draw;
     VkIndexType itype_vk;
     uint64_t eye_tag, active_eye_tag;
-} fast_draw;
-static uint64_t stat_fast_draws;
+} fast_draw = {.dyn_dirty = 0xFF};
+static uint64_t vr_prog_binds;
+static uint64_t stat_fast_draws, stat_vr_pipe_hits;
 static uint64_t stat_vr_stage0_hits, stat_vr_stage0_calls;
 static uint64_t stat_vr_stage1_hits, stat_vr_stage1_calls;
 static uint64_t stat_vr_ftex_hits, stat_vr_vbuf_hits;
 static uint64_t stat_fast_draws_prev;
 
-void vk_dyn_forget(void) { dyn_epoch++; fast_draw.valid = false; }
+void vk_dyn_forget(void) { dyn_epoch++; fast_draw.valid = false; fast_draw.dyn_dirty = 0xFF; }
 // Bumped by every command that changes what goes into the program and pipeline keys (exec_list) and by passes
 // (begin_pass): while it stays, a draw takes the last draw's program and pipeline without building and comparing the
 // keys (~1.4 KB a draw). SAVAGEWIND_VK_NO_KEY_GEN=1: keys every draw.
@@ -1541,11 +1543,13 @@ const char *renderer_stats(void) {
             stat_fast_draws_prev = stat_fast_draws;
             n = strlen(stats_text);
             snprintf(stats_text + n, sizeof stats_text - n,
-                     " | vr-fast: draw %llu s0 %llu/%llu s1 %llu/%llu ftex %llu vbuf %llu",
-                     (unsigned long long)fd, (unsigned long long)stat_vr_stage0_hits,
+                     " | vr-fast: draw %llu pipe %llu s0 %llu/%llu s1 %llu/%llu ftex %llu vbuf %llu",
+                     (unsigned long long)fd, (unsigned long long)stat_vr_pipe_hits,
+                     (unsigned long long)stat_vr_stage0_hits,
                      (unsigned long long)stat_vr_stage0_calls, (unsigned long long)stat_vr_stage1_hits,
                      (unsigned long long)stat_vr_stage1_calls, (unsigned long long)stat_vr_ftex_hits,
                      (unsigned long long)stat_vr_vbuf_hits);
+            stat_vr_pipe_hits = 0;
             stat_vr_stage0_hits = stat_vr_stage0_calls = stat_vr_stage1_hits = stat_vr_stage1_calls = 0;
             stat_vr_ftex_hits = stat_vr_vbuf_hits = 0;
         }
@@ -3160,6 +3164,7 @@ typedef struct Prog {
     bool vr_field_cloud;
     bool vr_lens_about_axis;  // (its vertex program lays the lens polygon out about the view axis: vr_lens_program.h)
     uint8_t fs_gather;  // (drw.up_fix) the fragment stage's first gathered texture: 0 not looked yet, 1 none, 2 + its slot
+    uint8_t mv0_failed, mv1_failed;  // per-slot negative cache when mvec/reactive-mask program build failed (state == 2)
     _Atomic int state;  // 0 building, 1 ready, 2 failed
     // Its motion vector variants once they are built (draw_, mvec.c), by the pass's motion target slot: [0] the motion
     // program, [1] the reactive mask's, [2] the still zero-motion variant (0x40, used for draws whose vertex shader
@@ -4249,7 +4254,7 @@ static void pipe_tab_grow(void) {
 static struct {
     struct { uint64_t gen; uint32_t origin, dmode; NvnProgram *np; Prog *pr; bool points; } prog;
     struct { uint64_t gen; Prog *pr; uint8_t cls, fb; } key;
-    struct { PipeKey k; Pipe *pp; } pipe;
+    struct { Pipe *pp; } pipe;
 } dmemo;
 
 // 8 bytes a step (PipeKey is ~700 bytes, hashed per draw); in-memory tables only - hmix values are compared with
@@ -7855,6 +7860,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (!no_key_gen && dmemo.prog.pr && dmemo.prog.gen == key_gen && dmemo.prog.np == st.program && dmemo.prog.origin == origin && dmemo.prog.dmode == dmode &&
         dmemo.prog.points == points) {
         pr = dmemo.prog.pr;
+    } else if (!no_key_gen && (pr = vr_prog_memo_lookup(origin, dmode, points)) != NULL) {
+        dmemo.prog.gen = key_gen; dmemo.prog.np = st.program; dmemo.prog.origin = origin; dmemo.prog.dmode = dmode; dmemo.prog.pr = pr; dmemo.prog.points = points;
     } else {
         ShaderKey vkey = {0}, fkey = {0};
         vkey.glsl = fkey.glsl = 1;
@@ -7865,6 +7872,7 @@ static void draw_(CmdRec *r, bool indexed) {
         for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) fkey.rt_kind[i] = (uint8_t)rt_kind(rt_format(i));
         pr = get_program(st.program, &vkey, &fkey);
         dmemo.prog.gen = key_gen; dmemo.prog.np = st.program; dmemo.prog.origin = origin; dmemo.prog.dmode = dmode; dmemo.prog.pr = pr; dmemo.prog.points = points;
+        vr_prog_memo_store(origin, dmode, points, pr);
     }
     if (pr && atomic_load(&pr->state) == 0 && (one_shot_target() || draw_must_happen())) wait_built(&pr->state);
     int program_state = pr ? atomic_load(&pr->state) : 2;
@@ -8337,6 +8345,8 @@ static void draw_(CmdRec *r, bool indexed) {
             if (mp) {
                 pr = mp;
                 mvec_draw = true;
+            } else if ((pr->mv0_failed & (1u << ps.mvec)) && pr->mv[2][ps.mvec]) {
+                pr = pr->mv[2][ps.mvec];
             } else {
                 ShaderKey mvk = {0}, mfk = {0};
                 mvk.glsl = mfk.glsl = 1;
@@ -8344,18 +8354,23 @@ static void draw_(CmdRec *r, bool indexed) {
                 mvk.depth_minus_one = dmode == 0;
                 for (int i = 0; i < st.nattrib; i++) mvk.attr_kind[i] = (uint8_t)attr_kind(st.attrib[i] & 0xFF);
                 for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) mfk.rt_kind[i] = (uint8_t)rt_kind(rt_format(i));  // (the bound view's, as fkey's)
-                mvk.mvec = 1;
-                mfk.mvec_rt = (uint8_t)(ps.mvec + 1);
-                mp = get_program(st.program, &mvk, &mfk);
-                if (mp && atomic_load(&mp->state) == 1) {  // (else built later)
+                mp = !(pr->mv0_failed & (1u << ps.mvec))
+                         ? (mvk.mvec = 1, mfk.mvec_rt = (uint8_t)(ps.mvec + 1), get_program(st.program, &mvk, &mfk))
+                         : NULL;
+                const int mp_st = mp ? atomic_load(&mp->state) : 2;
+                if (mp && mp_st == 1) {  // (else built later)
                     pr->mv[0][ps.mvec] = mp;
                     pr = mp;
                     mvec_draw = true;
                 } else {
+                    if (mp && mp_st == 2) pr->mv0_failed |= (uint8_t)(1u << ps.mvec);
                     mvk.mvec = 0;
                     mfk.mvec_rt = (uint8_t)(0x40 | (ps.mvec + 1));
                     mp = get_program(st.program, &mvk, &mfk);
-                    if (mp && atomic_load(&mp->state) == 1) pr = mp;
+                    if (mp && atomic_load(&mp->state) == 1) {
+                        if (pr->mv0_failed & (1u << ps.mvec)) pr->mv[2][ps.mvec] = mp;
+                        pr = mp;
+                    }
                 }
             }
         }
@@ -8370,7 +8385,7 @@ static void draw_(CmdRec *r, bool indexed) {
     if (show_unmatched < 0) show_unmatched = getenv("SAVAGEWIND_MVEC_SHOW_UNMATCHED") != NULL;
     if (ps.mvec >= 0 && ((!(st.ds[0] && st.ds[1]) && (st.color_state[0] & 1)) || (show_unmatched && st.ds[0] && st.ds[1] && !mvec_draw)) && !fullscreen) {
         Prog *mp = pr->mv[1][ps.mvec];
-        if (!mp) {
+        if (!mp && !(pr->mv1_failed & (1u << ps.mvec))) {
             ShaderKey mvk = {0}, mfk = {0};
             mvk.glsl = mfk.glsl = 1;
             mvk.flip_y = mfk.flip_y = origin == 0;
@@ -8379,7 +8394,9 @@ static void draw_(CmdRec *r, bool indexed) {
             for (int i = 0; i < st.rt.ncolor; i++) if (st.rt.color[i]) mfk.rt_kind[i] = (uint8_t)rt_kind(rt_format(i));  // (the bound view's, as fkey's)
             mfk.mvec_rt = (uint8_t)(0x80 | (ps.mvec + 1));
             mp = get_program(st.program, &mvk, &mfk);
-            if (mp && atomic_load(&mp->state) != 1) mp = NULL;  // (built for the next frames)
+            const int mp_st = mp ? atomic_load(&mp->state) : 0;
+            if (mp && mp_st == 2) pr->mv1_failed |= (uint8_t)(1u << ps.mvec);
+            if (mp_st != 1) mp = NULL;  // (built for the next frames)
             if (mp) pr->mv[1][ps.mvec] = mp;
         }
         if (mp) pr = mp, mvec_masked(), mvec_masked_draw = true;
@@ -8496,6 +8513,11 @@ static void draw_(CmdRec *r, bool indexed) {
         pp = dmemo.pipe.pp;
         goto have_pipe;
     }
+    if (!no_key_gen && (pp = vr_pipe_memo_lookup(pr, cls, fbk.draw, zoom_blur)) != NULL) {
+        dmemo.key.gen = key_gen; dmemo.key.pr = pr; dmemo.key.cls = cls; dmemo.key.fb = fbk.draw;
+        dmemo.pipe.pp = pp;
+        goto have_pipe;
+    }
     dmemo.key.gen = key_gen; dmemo.key.pr = pr; dmemo.key.cls = cls; dmemo.key.fb = fbk.draw;
     PipeKey k;
     memset(&k, 0, sizeof k);
@@ -8562,7 +8584,7 @@ static void draw_(CmdRec *r, bool indexed) {
     // (direct eye/HUD passes do not feed back to combined; HUD/mask passes also keep premultiplied alpha coverage)
     vr_pass_pipeline_adjust(&k.s);
     pp = dmemo.pipe.pp;
-    if (!pp || memcmp(&dmemo.pipe.k, &k, sizeof k)) {
+    if (!pp || memcmp(&pp->k, &k, sizeof k)) {
         uint64_t ph = hash_words(0xcbf29ce484222325ull, &k, sizeof k);
         if (!ph) ph = 1;
         if (!pipe_tab) pipe_tab_grow();
@@ -8585,9 +8607,9 @@ static void draw_(CmdRec *r, bool indexed) {
             if (ready) { pp->pipe = ready; atomic_store(&pp->state, 1); atomic_fetch_add(&stat_warm, 1); }
             else if (sync_shaders() || !link_now(pp, must)) run_job(build_pipeline, pp);  // (asynchronous: a link alone is done here)
         }
-        dmemo.pipe.k = k;
         dmemo.pipe.pp = pp;
     }
+    vr_pipe_memo_store(pr, cls, fbk.draw, zoom_blur, pp);
 have_pipe: {
     const bool must_draw = one_shot_target() || draw_must_happen() || vr_pass_to_hud_mask;
     if (atomic_load(&pp->state) == 0 && must_draw) wait_built(&pp->state);
@@ -8608,85 +8630,88 @@ have_pipe: {
     ProfZone pz2 = PZ_NOW();
     PZ_SPAN("exec/draw/key", pz1, pz2);
 
-    // ---- depth / stencil (dynamic)
-    static int nodt = -1;
-    if (nodt < 0) nodt = getenv("SAVAGEWIND_NO_DEPTH_TEST") != NULL;
-    bool dt = st.ds[0] && !nodt && ps.depth;
-    if (!DYN_SAME(dt, (uint32_t)dt)) rec_CmdSetDepthTestEnable(cb, dt);
-    if (!DYN_SAME(dw, (uint32_t)(dt && st.ds[1]))) rec_CmdSetDepthWriteEnable(cb, dt && st.ds[1]);
-    VkCompareOp dop = dt ? compare_fn(st.ds[2]) : VK_COMPARE_OP_ALWAYS;
-    // EQUAL against a depth pre-pass written by a different vertex shader (foliage, trees) needs both shaders to land
-    // on identical depths. They do since the translator stopped using unpackHalf2x16 (NVIDIA ran the half math after
-    // it in fp16, differently per shader: black slashes in foliage). SAVAGEWIND_VK_EQUAL_TOL=1 brings back the old
-    // workaround: LESS_OR_EQUAL with a few ulps of bias towards the camera, which also let walls paint over the
-    // plants stuck flat on them (beach) - so it is off.
-    static int tol = -1;
-    if (tol < 0) tol = getenv("SAVAGEWIND_VK_EQUAL_TOL") != NULL;
-    bool equal_tol = dop == VK_COMPARE_OP_EQUAL && tol;
-    if (equal_tol) dop = VK_COMPARE_OP_LESS_OR_EQUAL;
-    if (!DYN_SAME(dop, (uint32_t)dop)) rec_CmdSetDepthCompareOp(cb, dop);
-    bool sten = st.ds[3] && ps.stencil;
-    if (!DYN_SAME(sten, (uint32_t)sten)) rec_CmdSetStencilTestEnable(cb, sten);
-    if (sten) {
-        uint32_t ops = st.ds[5] | st.ds[6] << 8 | st.ds[7] << 16;
-        for (int f = 0; f < 2; f++) {
-            uint32_t o = f ? ops >> 12 : ops;
-            VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-            uint32_t *c = dc.sten_face[f];
-            uint32_t fail = stencil_op(o & 0xF), pass = stencil_op((o >> 8) & 0xF), zfail = stencil_op((o >> 4) & 0xF);
-            uint32_t cmp = compare_fn(f ? st.ds[4] >> 4 : st.ds[4] & 0xF);
-            if (c[0] != fail || c[1] != pass || c[2] != zfail || c[3] != cmp) {
-                rec_CmdSetStencilOp(cb, face, fail, pass, zfail, cmp);
-                c[0] = fail; c[1] = pass; c[2] = zfail; c[3] = cmp;
+    if (!vr_dyn_state_try_skip(no_dyn_cache, origin, mode)) {
+        // ---- depth / stencil (dynamic)
+        static int nodt = -1;
+        if (nodt < 0) nodt = getenv("SAVAGEWIND_NO_DEPTH_TEST") != NULL;
+        bool dt = st.ds[0] && !nodt && ps.depth;
+        if (!DYN_SAME(dt, (uint32_t)dt)) rec_CmdSetDepthTestEnable(cb, dt);
+        if (!DYN_SAME(dw, (uint32_t)(dt && st.ds[1]))) rec_CmdSetDepthWriteEnable(cb, dt && st.ds[1]);
+        VkCompareOp dop = dt ? compare_fn(st.ds[2]) : VK_COMPARE_OP_ALWAYS;
+        // EQUAL against a depth pre-pass written by a different vertex shader (foliage, trees) needs both shaders to land
+        // on identical depths. They do since the translator stopped using unpackHalf2x16 (NVIDIA ran the half math after
+        // it in fp16, differently per shader: black slashes in foliage). SAVAGEWIND_VK_EQUAL_TOL=1 brings back the old
+        // workaround: LESS_OR_EQUAL with a few ulps of bias towards the camera, which also let walls paint over the
+        // plants stuck flat on them (beach) - so it is off.
+        static int tol = -1;
+        if (tol < 0) tol = getenv("SAVAGEWIND_VK_EQUAL_TOL") != NULL;
+        bool equal_tol = dop == VK_COMPARE_OP_EQUAL && tol;
+        if (equal_tol) dop = VK_COMPARE_OP_LESS_OR_EQUAL;
+        if (!DYN_SAME(dop, (uint32_t)dop)) rec_CmdSetDepthCompareOp(cb, dop);
+        bool sten = st.ds[3] && ps.stencil;
+        if (!DYN_SAME(sten, (uint32_t)sten)) rec_CmdSetStencilTestEnable(cb, sten);
+        if (sten) {
+            uint32_t ops = st.ds[5] | st.ds[6] << 8 | st.ds[7] << 16;
+            for (int f = 0; f < 2; f++) {
+                uint32_t o = f ? ops >> 12 : ops;
+                VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+                uint32_t *c = dc.sten_face[f];
+                uint32_t fail = stencil_op(o & 0xF), pass = stencil_op((o >> 8) & 0xF), zfail = stencil_op((o >> 4) & 0xF);
+                uint32_t cmp = compare_fn(f ? st.ds[4] >> 4 : st.ds[4] & 0xF);
+                if (c[0] != fail || c[1] != pass || c[2] != zfail || c[3] != cmp) {
+                    rec_CmdSetStencilOp(cb, face, fail, pass, zfail, cmp);
+                    c[0] = fail; c[1] = pass; c[2] = zfail; c[3] = cmp;
+                }
+                if (c[4] != (st.stencil_vmask[f] & 0xFF)) rec_CmdSetStencilCompareMask(cb, face, c[4] = st.stencil_vmask[f] & 0xFF);
+                if (c[5] != (st.stencil_mask[f] & 0xFF)) rec_CmdSetStencilWriteMask(cb, face, c[5] = st.stencil_mask[f] & 0xFF);
+                if (c[6] != (uint32_t)st.stencil_ref[f]) rec_CmdSetStencilReference(cb, face, c[6] = st.stencil_ref[f]);
             }
-            if (c[4] != (st.stencil_vmask[f] & 0xFF)) rec_CmdSetStencilCompareMask(cb, face, c[4] = st.stencil_vmask[f] & 0xFF);
-            if (c[5] != (st.stencil_mask[f] & 0xFF)) rec_CmdSetStencilWriteMask(cb, face, c[5] = st.stencil_mask[f] & 0xFF);
-            if (c[6] != (uint32_t)st.stencil_ref[f]) rec_CmdSetStencilReference(cb, face, c[6] = st.stencil_ref[f]);
         }
-    }
-    if (memcmp(dc.blend, st.blend_color, sizeof dc.blend)) {
-        rec_CmdSetBlendConstants(cb, st.blend_color);
-        memcpy(dc.blend, st.blend_color, sizeof dc.blend);
-    }
+        if (memcmp(dc.blend, st.blend_color, sizeof dc.blend)) {
+            rec_CmdSetBlendConstants(cb, st.blend_color);
+            memcpy(dc.blend, st.blend_color, sizeof dc.blend);
+        }
 
-    // ---- rasterizer
-    uint8_t cull = st.poly[0];
-    VkCullModeFlags cm = cull == 1 ? VK_CULL_MODE_FRONT_BIT : cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-    if (!DYN_SAME(cull, (uint32_t)cm)) rec_CmdSetCullMode(cb, cm);
-    bool ccw = st.poly[1] == 1;
-    static int flipw = -1;  // SAVAGEWIND_VK_FLIP_WINDING: invert the front-face mapping (A/B against Metal)
-    if (flipw < 0) flipw = getenv("SAVAGEWIND_VK_FLIP_WINDING") != NULL;
-    bool front_ccw = (ccw != vkey_flip) != (flipw != 0);
-    VkFrontFace ff = front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-    if (!DYN_SAME(front, (uint32_t)ff)) rec_CmdSetFrontFace(cb, ff);
-    VkPrimitiveTopology pt = native ? topo : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    if (!DYN_SAME(topo, (uint32_t)pt)) rec_CmdSetPrimitiveTopology(cb, pt);
-    bool restart = st.prim_restart && native && (mode == 3 || mode == 5);
-    if (!DYN_SAME(restart, (uint32_t)restart)) rec_CmdSetPrimitiveRestartEnable(cb, restart);
-    {   // nvnCommandBufferSetLineWidth, at the target's scale (BOTW's noise meter strokes its wave at 3 px, then 1.5 px)
-        float lw = 1.0f;
-        if (cls == 1 && g_vk.wide_lines) {
-            const float *range = g_vk.props.limits.lineWidthRange;
-            lw = st.line_width * ps.sy;
-            lw = lw < range[0] ? range[0] : lw > range[1] ? range[1] : lw;
+        // ---- rasterizer
+        uint8_t cull = st.poly[0];
+        VkCullModeFlags cm = cull == 1 ? VK_CULL_MODE_FRONT_BIT : cull == 2 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+        if (!DYN_SAME(cull, (uint32_t)cm)) rec_CmdSetCullMode(cb, cm);
+        bool ccw = st.poly[1] == 1;
+        static int flipw = -1;  // SAVAGEWIND_VK_FLIP_WINDING: invert the front-face mapping (A/B against Metal)
+        if (flipw < 0) flipw = getenv("SAVAGEWIND_VK_FLIP_WINDING") != NULL;
+        bool front_ccw = (ccw != vkey_flip) != (flipw != 0);
+        VkFrontFace ff = front_ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+        if (!DYN_SAME(front, (uint32_t)ff)) rec_CmdSetFrontFace(cb, ff);
+        VkPrimitiveTopology pt = native ? topo : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        if (!DYN_SAME(topo, (uint32_t)pt)) rec_CmdSetPrimitiveTopology(cb, pt);
+        bool restart = st.prim_restart && native && (mode == 3 || mode == 5);
+        if (!DYN_SAME(restart, (uint32_t)restart)) rec_CmdSetPrimitiveRestartEnable(cb, restart);
+        {   // nvnCommandBufferSetLineWidth, at the target's scale (BOTW's noise meter strokes its wave at 3 px, then 1.5 px)
+            float lw = 1.0f;
+            if (cls == 1 && g_vk.wide_lines) {
+                const float *range = g_vk.props.limits.lineWidthRange;
+                lw = st.line_width * ps.sy;
+                lw = lw < range[0] ? range[0] : lw > range[1] ? range[1] : lw;
+            }
+            if (dc.line_w != lw) {  // (NaN after dyn_check: always set)
+                rec_CmdSetLineWidth(cb, lw);
+                dc.line_w = lw;
+            }
         }
-        if (dc.line_w != lw) {  // (NaN after dyn_check: always set)
-            rec_CmdSetLineWidth(cb, lw);
-            dc.line_w = lw;
+        {
+            float f[3] = {0, 0, 0};
+            static int off = -1;
+            if (off < 0) off = getenv("SAVAGEWIND_NO_DEPTH_BIAS") != NULL;
+            bool on = (st.poly[3] & 4) && !off;
+            if (on) memcpy(f, st.poly_offset, sizeof f);
+            if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
+            if (!DYN_SAME(bias_on, (uint32_t)on)) rec_CmdSetDepthBiasEnable(cb, on);
+            if (memcmp(dc.bias, f, sizeof f)) {
+                rec_CmdSetDepthBias(cb, f[1], f[2], f[0]);
+                memcpy(dc.bias, f, sizeof f);
+            }
         }
-    }
-    {
-        float f[3] = {0, 0, 0};
-        static int off = -1;
-        if (off < 0) off = getenv("SAVAGEWIND_NO_DEPTH_BIAS") != NULL;
-        bool on = (st.poly[3] & 4) && !off;
-        if (on) memcpy(f, st.poly_offset, sizeof f);
-        if (equal_tol) { f[1] -= 8; on = true; }  // (see the EQUAL comment above: a few depth ulps nearer)
-        if (!DYN_SAME(bias_on, (uint32_t)on)) rec_CmdSetDepthBiasEnable(cb, on);
-        if (memcmp(dc.bias, f, sizeof f)) {
-            rec_CmdSetDepthBias(cb, f[1], f[2], f[0]);
-            memcpy(dc.bias, f, sizeof f);
-        }
+        vr_dyn_state_mark_clean(no_dyn_cache, origin, mode);
     }
 
     // ---- textures first (their scales feed the widescreen decision and the rscale table), then the viewport
@@ -8715,7 +8740,7 @@ have_pipe: {
     static VkDescriptorImageInfo fii[64] __attribute__((aligned(64)));
     uint64_t prof_tx_ = profd ? SDL_GetTicksNS() : 0;
     drw.sdw_fix.s = 0;
-    if (!vr_ftex_memo_try(pr->fi)) {
+    if (!vr_ftex_memo_try(pr->fi, fii)) {
         shadow_copy_note(pr->fi);
         if (stage_cpu_opts() & 64) tex_prefetch(1, pr->fi, 1);
         for (int i = 0; i < pr->fi->ntex && i < 64; i++) {
@@ -8737,7 +8762,7 @@ have_pipe: {
                 if (t && vk_texture_scale_group(t) == RS_SHADOW) { drw.sdw_fix.gw = wh[0]; drw.sdw_fix.gh = wh[1]; drw.sdw_fix.s = sc[0]; }
             }
         }
-        vr_ftex_memo_store(pr->fi);
+        vr_ftex_memo_store(pr->fi, fii);
     }
     drw.up_fix.sx = 0;
     {   // a scaled scene's half-size buffers brought back by nearest depth: the texel grid and step scaled (drw.up_fix)
@@ -8828,7 +8853,10 @@ have_pipe: {
             }
         }
     }
-    {
+    const bool vr_std_vp_sc = pc_vr_enabled() && !no_dyn_cache && !ps.out && !vr_pass_redirected() &&
+                              !vr_world_hud.active && !g_debug_frame &&
+                              drw.vp_sx == ps.sx && drw.vp_sy == ps.sy && drw.vp_ox == 0 && drw.vp_oy == 0;
+    if (!vr_dyn_vp_sc_try_skip(vr_std_vp_sc)) {
         float k = 1.0f;  // (horizontal stretch of a camera-attached effect: none, the view keeps its 16:9 shape)
         // (in guest pixels. PC VR moves a world-tied HUD draw onto its marker's point in its vertices:
         // vr_world_hud_patch)
@@ -8841,9 +8869,10 @@ have_pipe: {
                 sr.extent.width, sr.extent.height, st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3], ps.w, ps.h,
                 drw.vp_sx, drw.vp_sy, zn, zf);
         }
+        apply_scissor();
+        vr_world_hud_scissor();
+        vr_dyn_vp_sc_note(vr_std_vp_sc);
     }
-    apply_scissor();
-    vr_world_hud_scissor();
     float rs0[4] = {drw.vp_sx, drw.vp_sy, drw.vp_ox, drw.vp_oy};
     vr_world_hud_rscale(rs0);
     uint64_t prof_t1_ = profd ? SDL_GetTicksNS() : 0;
@@ -8884,7 +8913,7 @@ have_pipe: {
         uint64_t geo = mvec_mix(mvec_mix(indexed ? r->x[3] : 0, indexed ? (uint64_t)(uint32_t)r->x[4] : r->x[1]), r->x[2] << 8 | (uint64_t)rt_cap_kind);
         geo = mvec_mix(geo, indexed ? r->x[6] : r->x[4]);
         geo = mvec_mix(geo, st.program->stages[0].code_addr);
-        for (uint32_t m = dmemo.pipe.k.s.used_streams & 0xFFFF; m; m &= m - 1) geo = mvec_mix(geo, st.vbuf[__builtin_ctz(m)].addr);
+        for (uint32_t m = pp->k.s.used_streams & 0xFFFF; m; m &= m - 1) geo = mvec_mix(geo, st.vbuf[__builtin_ctz(m)].addr);
         rtr_capture(renderer_present_count(), geo, rt_has_cam ? (const float *)(uintptr_t)st.ubuf[0][0].addr : NULL, indexed ? r->x[3] : 0, (uint32_t)r->x[1],
                     (uint32_t)r->x[2], indexed ? 0 : (uint32_t)r->x[1], indexed ? (int32_t)r->x[4] : 0,
                     (uint32_t)(indexed ? r->x[6] : r->x[4]), (uint32_t)(indexed ? r->x[5] : r->x[3]), !pr->fi->uses_discard || rt_skin_cut, !st.poly[0] ? 0 : ((st.poly[0] == 1) == (st.poly[1] == 1)) ? 1 : 2, rt_cap_kind, rpc);
@@ -8903,8 +8932,8 @@ have_pipe: {
     // (vr_lens_mask.h): their indices and stream 0 vertices in place of the game's
     VrLensDraw lens;
     const bool lens_draw = indexed && native &&
-        (lens_polygon || pr->vr_lens_about_axis || dmemo.pipe.k.s.stride[0] == sizeof(VrLensVertex)) &&
-        vr_lens_draw(vr_draw_layer_draw, r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)dmemo.pipe.k.s.stride[0],
+        (lens_polygon || pr->vr_lens_about_axis || pp->k.s.stride[0] == sizeof(VrLensVertex)) &&
+        vr_lens_draw(vr_draw_layer_draw, r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)pp->k.s.stride[0],
                      pr->vr_lens_about_axis, &lens);
     VkSpan lens_vb = {0};
     bool lens_cached = false;
@@ -8995,12 +9024,12 @@ have_pipe: {
     VkDeviceSize voffs[17];
     uint32_t vdirty = 0;
     bool all_vbuf_direct = true;
-    for (uint32_t sm = dmemo.pipe.k.s.used_streams & ((1u << 17) - 1); sm; sm &= sm - 1) {
+    for (uint32_t sm = pp->k.s.used_streams & ((1u << 17) - 1); sm; sm &= sm - 1) {
         int s = __builtin_ctz(sm);
         VkSpan sp;
         if (s == ZERO_BINDING) {
-            static const float zero[4] = {0, 0, 0, 1};
-            sp = vk_transient_copy(zero, 16, 16);
+            if (pc_vr_enabled()) sp = vr_zero_vbuf_span();
+            else { static const float zero[4] = {0, 0, 0, 1}; sp = vk_transient_copy(zero, 16, 16); }
         } else if (lens_draw && s == 0) {
             // Host-owned replacement vertices (vr_lens_mask.c): reuse the submission-cached transient span.
             sp = lens_cached ? lens_vb : vk_transient_copy((const void *)(uintptr_t)lens.vertex_address, lens.vertex_size, 16);
@@ -9038,9 +9067,9 @@ have_pipe: {
                 if (base_vertex > 0) max_index += (uint32_t)base_vertex;
                 scan_src = NULL;
             }
-            uint64_t stride = dmemo.pipe.k.s.stride[s], need;
+            uint64_t stride = pp->k.s.stride[s], need;
             if (!stride) need = 256;
-            else if (dmemo.pipe.k.s.divisor[s]) need = ((uint64_t)base_inst + inst + dmemo.pipe.k.s.divisor[s] - 1) / dmemo.pipe.k.s.divisor[s] * stride + 256;
+            else if (pp->k.s.divisor[s]) need = ((uint64_t)base_inst + inst + pp->k.s.divisor[s] - 1) / pp->k.s.divisor[s] * stride + 256;
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
@@ -9102,8 +9131,8 @@ have_pipe: {
                                                (unsigned long long)g_cur_fs_hash);
     }
     cum_draws++;
-    vr_fast_draw_arm(r, pr, base_vi, indexed, native, lens_draw, mvec_draw, mdp != NULL,
-                     mvec_masked_draw || had_special_fix || !ndyn_ok,
+    vr_fast_draw_arm(r, pr, base_vi, pp->k.s.used_streams, indexed, native, lens_draw, mvec_draw, mdp != NULL,
+                     mvec_masked_draw, had_special_fix || !ndyn_ok,
                      mvec_pkey, mvec_skey, mvec_vs_streams, mvec_flags, mvec_ninst, mvec_in,
                      rt_cap_kind, oq, ib_direct, all_vbuf_direct, lst_on || rt_spike_period(),
                      mode, itype_vk, count);
@@ -11538,7 +11567,7 @@ void vk_list_stats_frame(void) {
 
 static void exec_list(uint64_t handle, int depth) {
     uint64_t p = handle;
-    if (depth == 0) { tex_gen[0]++; tex_gen[1]++; vr_list_gen++; fast_draw.valid = false; }
+    if (depth == 0) { tex_gen[0]++; tex_gen[1]++; vr_list_gen++; fast_draw.valid = false; fast_draw.dyn_dirty = 0xFF; }
     if (lst_on < 0) lst_on = getenv("SAVAGEWIND_VK_LIST_STATS") != NULL;
     if (lst_on) lst_begin(depth);
     for (int guard = 0; guard < 10000000; guard++) {
@@ -11579,7 +11608,7 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         case CMD_BIND_PROGRAM: {
             NvnProgram *np = (NvnProgram *)(uintptr_t)r->x[0];
-            if (st.program != np) { st.program = np; key_gen++; fast_draw.valid = false; }
+            if (st.program != np) { st.program = np; key_gen++; vr_prog_binds++; fast_draw.valid = false; }
             break;
         }
         case CMD_BIND_BLEND: {
@@ -11594,13 +11623,13 @@ static void exec_list(uint64_t handle, int depth) {
             if (memcmp(st.color_state, x, 4)) { memcpy(st.color_state, x, 4); key_gen++; fast_draw.valid = false; }
             break;
         case CMD_BIND_DEPTH_STENCIL:
-            if (memcmp(st.ds, x, 8)) { memcpy(st.ds, x, 8); fast_draw.valid = false; }
+            if (memcmp(st.ds, x, 8)) { memcpy(st.ds, x, 8); fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         case CMD_BIND_MULTISAMPLE:
             if (memcmp(st.ms, x, 0x18)) { memcpy(st.ms, x, 0x18); key_gen++; fast_draw.valid = false; }
             break;
         case CMD_BIND_POLYGON:
-            if (memcmp(st.poly, x, 4)) { memcpy(st.poly, x, 4); key_gen++; fast_draw.valid = false; }
+            if (memcmp(st.poly, x, 4)) { memcpy(st.poly, x, 4); key_gen++; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         case CMD_BIND_VERTEX_ATTRIB: {
             int na = (int)r->x[0] > 16 ? 16 : (int)r->x[0];
@@ -11766,7 +11795,7 @@ static void exec_list(uint64_t handle, int depth) {
                     changed = true;
                 }
             }
-            if (changed) fast_draw.valid = false;
+            if (changed) { fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_VP_SC; }
             break;
         }
         case CMD_SET_SCISSORS: {
@@ -11777,7 +11806,7 @@ static void exec_list(uint64_t handle, int depth) {
                     changed = true;
                 }
             }
-            if (changed) fast_draw.valid = false;
+            if (changed) { fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_VP_SC; }
             break;
         }
         case CMD_SET_DEPTH_RANGES: {
@@ -11788,11 +11817,11 @@ static void exec_list(uint64_t handle, int depth) {
                     changed = true;
                 }
             }
-            if (changed) fast_draw.valid = false;
+            if (changed) { fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_VP_SC; }
             break;
         }
         case CMD_SET_BLEND_COLOR:
-            if (memcmp(st.blend_color, x, 16)) { memcpy(st.blend_color, x, 16); fast_draw.valid = false; }
+            if (memcmp(st.blend_color, x, 16)) { memcpy(st.blend_color, x, 16); fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         case CMD_SET_STENCIL: {
             int face = (int)r->x[0];
@@ -11803,11 +11832,11 @@ static void exec_list(uint64_t handle, int depth) {
                 uint32_t *dst = r->x[6] == 0 ? &st.stencil_ref[f] : r->x[6] == 1 ? &st.stencil_mask[f] : &st.stencil_vmask[f];
                 if (*dst != v) { *dst = v; changed = true; }
             }
-            if (changed) fast_draw.valid = false;
+            if (changed) { fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         }
         case CMD_SET_LINE_WIDTH:
-            if (st.line_width != r->f[0]) { st.line_width = r->f[0]; fast_draw.valid = false; }
+            if (st.line_width != r->f[0]) { st.line_width = r->f[0]; fast_draw.valid = false; fast_draw.dyn_dirty |= VR_DYN_STATE; }
             break;
         case CMD_SET_DEPTH_CLAMP: {
             // BOTW draws its sun shadow cascades (and its sun occlusion query) with depth clamp: casters nearer the
@@ -11836,6 +11865,7 @@ static void exec_list(uint64_t handle, int depth) {
             if (memcmp(st.poly_offset, r->f, sizeof st.poly_offset)) {
                 memcpy(st.poly_offset, r->f, sizeof st.poly_offset);
                 fast_draw.valid = false;
+                fast_draw.dyn_dirty |= VR_DYN_STATE;
             }
             break;
         case CMD_SET_PRIMITIVE_RESTART: {
@@ -11845,6 +11875,7 @@ static void exec_list(uint64_t handle, int depth) {
                 st.prim_restart = pr_on;
                 st.restart_index = ri;
                 fast_draw.valid = false;
+                fast_draw.dyn_dirty |= VR_DYN_STATE;
             }
             break;
         }
