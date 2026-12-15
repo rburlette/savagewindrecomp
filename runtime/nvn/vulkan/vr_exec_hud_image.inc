@@ -2,6 +2,8 @@
 // Included where it stands by exec.c, so it compiles in exec.c's translation unit as before.
 #include "vr_field_cloud_shader.h"
 #include "vr_lens_program.h"
+#include "vr_lens_mask.h"
+#include "vr_fs_ham.h"
 #include "vr_eyes.h"
 #include "vr_vrs.h"
 #include "../pc_vr_command_tags.h"
@@ -44,6 +46,75 @@ static int vr_draw_to_eye = -1, vr_pass_to_eye = -1;
 static int vr_draw_vrs_eye = -1, vr_pass_vrs_eye = -1;
 static float vr_draw_vrs_fov[4], vr_pass_vrs_fov[4];
 static bool vr_pass_vrs_active;
+
+static inline bool vr_ham_passes_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *env = getenv("SAVAGEWIND_PC_VR_NO_HAM_PASSES");
+        enabled = !(env && atoi(env) != 0);
+    }
+    return enabled != 0;
+}
+
+// Per-draw Hidden-Area Mask (HAM) state for unmasked full-screen game passes (vr_fs_ham.h):
+// prepared in vr_ham_draw_prepare() before begin_pass(), cleared via LOAD_OP_CLEAR in vr_ham_pass_clear_apply()
+// (or via vkCmdClearAttachments in vr_ham_after_begin_pass() when a prior clear() already opened the pass),
+// and substituted into draw_'s index/vertex path via vr_ham_draw_mesh().
+static struct {
+    bool pending, ready;
+    VrFsHamAction action;
+    VrLensDraw lens;
+    uint32_t rt_w, rt_h;
+    uint64_t hits[4], open_hits[4], total;
+} vr_draw_ham;
+
+static void vr_ham_note_hit(bool open_pass) {
+    const VrFsHamKind kind = vr_draw_ham.action.kind;
+    if ((unsigned)kind >= 4u) return;
+    const uint64_t n = ++vr_draw_ham.hits[kind];
+    if (open_pass) ++vr_draw_ham.open_hits[kind];
+    const uint64_t total = ++vr_draw_ham.total;
+    if (n == 1) {
+        const char *via = (!vr_draw_ham.action.clear_color0 && !vr_draw_ham.action.clear_depth)
+            ? "no_clear" : (open_pass ? "clear_attachments" : "load_op_clear");
+        LOG("[pc-vr-ham] first game pass masked: %s %ux%u padded=%d via=%s\n",
+            vr_fs_ham_kind_name(kind), vr_draw_ham.rt_w, vr_draw_ham.rt_h,
+            (int)vr_draw_ham.action.padded, via);
+    }
+    else if (total >= 16384 && !(total & (total - 1)))
+        LOG("[pc-vr-ham] game passes masked=%llu (lin_depth=%llu down_depth=%llu[in_pass=%llu] mat_depth=%llu)\n",
+            (unsigned long long)total,
+            (unsigned long long)vr_draw_ham.hits[VR_FS_HAM_LIN_DEPTH],
+            (unsigned long long)vr_draw_ham.hits[VR_FS_HAM_DOWN_DEPTH],
+            (unsigned long long)vr_draw_ham.open_hits[VR_FS_HAM_DOWN_DEPTH],
+            (unsigned long long)vr_draw_ham.hits[VR_FS_HAM_MAT_DEPTH]);
+}
+
+static __attribute__((noinline)) void vr_ham_pass_clear_apply_slow(VkRenderingAttachmentInfo *ca, uint32_t ncolor,
+                                                                   int mvec_slot, VkRenderingAttachmentInfo *da,
+                                                                   bool has_d) {
+    vr_draw_ham.pending = false;
+    vr_draw_ham.ready = false;
+    const VrFsHamAction *a = &vr_draw_ham.action;
+    if (a->clear_color0 && (!ncolor || !ca[0].imageView || mvec_slot == 0)) return;
+    if (a->clear_depth && (!has_d || !da || !da->imageView)) return;
+    if (a->clear_color0) {
+        ca[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca[0].clearValue.color = (VkClearColorValue){.float32 = {0.0f, 0.0f, 0.0f, 0.0f}};
+    }
+    if (a->clear_depth) {
+        da->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da->clearValue.depthStencil.depth = 0.0f;
+    }
+    vr_draw_ham.ready = true;
+    vr_ham_note_hit(false);
+}
+
+static inline void vr_ham_pass_clear_apply(VkRenderingAttachmentInfo *ca, uint32_t ncolor, int mvec_slot,
+                                           VkRenderingAttachmentInfo *da, bool has_d) {
+    if (__builtin_expect(!vr_draw_ham.pending, 1)) return;
+    vr_ham_pass_clear_apply_slow(ca, ncolor, mvec_slot, da, has_d);
+}
 
 static bool vr_hud_alloc_image(VrHudAuxImage *target, uint32_t width, uint32_t height, VkFormat format,
                                VkImageUsageFlags usage, VkCommandBuffer commands) {
@@ -116,13 +187,6 @@ static inline void vr_hud_pass_sync(void) {
     vr_pass_vrs_eye = vr_draw_vrs_eye;
     if (vr_pass_vrs_eye >= 0) memcpy(vr_pass_vrs_fov, vr_draw_vrs_fov, sizeof vr_pass_vrs_fov);
     vr_pass_vrs_active = false;
-}
-
-static inline void vr_draw_route_end_pass_begin(void) {
-    vr_draw_to_hud_image = false;
-    vr_draw_to_hud_mask = false;
-    vr_draw_to_eye = -1;
-    vr_draw_vrs_eye = -1;
 }
 
 static inline bool vr_pass_redirected(void) {

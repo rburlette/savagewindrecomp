@@ -273,10 +273,212 @@ static void test_hidden_overlap_filter(void) {
     areas[0][0] = areas[1][0] = NULL;
 }
 
+static void test_ham_visible_and_post(void) {
+    vr_lens_mask_reset();
+    CHECK(vr_lens_hidden_masked_tag() == 0);
+    CHECK(sizeof(VrLensPostVertex) == 8);
+
+    const float fov[4] = {-1.3764f, 0.8391f, 0.9657f, -1.4281f};
+    const VrEyeTag eye0_tag11 = vr_eye_tag_make(11, 0);
+    const VrEyeTag eye1_tag11 = vr_eye_tag_make(11, 1);
+    stereo_frame = (VrStereoFrame){0};
+    atomic_store(&stereo_frame.serial, 11);
+    atomic_store(&stereo_frame.ready_eyes, 3);
+    memcpy(stereo_frame.eyes[0].fov_tangents, fov, sizeof fov);
+    memcpy(stereo_frame.eyes[1].fov_tangents, fov, sizeof fov);
+    stereo_known = true;
+
+    // Symmetric square inside the FOV (centroid exact at tangent (0, 0), plus 1 CW and 1 CCW triangle).
+    static const float vis_xy[] = {-0.5f, 0.5f, 0.5f, 0.5f, 0.5f, -0.5f, -0.5f, -0.5f};
+    static const uint32_t vis_idx[] = {0, 1, 2, 0, 3, 2};  // tri0 CW, tri1 CCW in y-up
+    static const XrMaskArea vis = {4, 6, vis_xy, vis_idx};
+    static const float hid_xy[] = {-1.3764f, 0.9657f, -0.9f, 0.9657f, -1.3764f, 0.6f};
+    static const uint32_t hid_idx[] = {0, 1, 2};
+    static const XrMaskArea hid = {3, 3, hid_xy, hid_idx};
+
+    areas[0][0] = areas[1][0] = areas[0][1] = areas[1][1] = NULL;
+    VrLensDraw out;
+    // Without masks: both helpers return false, and hidden fallback does not mark hidden_masked_tag.
+    CHECK(!vr_lens_visible_draw(0, false, &out));
+    CHECK(!vr_lens_visible_draw(eye0_tag11, false, &out));
+    CHECK(!vr_lens_visible_draw(eye0_tag11, true, &out));
+    CHECK(!vr_lens_post_draw(0, fov, &out));
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_EYE, DEPTH, 48, eye0_tag11, stride, false, &out));
+    CHECK(vr_lens_hidden_masked_tag() == 0);
+
+    // With real masks on eye 0: hidden depth mask latches eye0_tag11; visible draw does not clear it.
+    areas[0][0] = &vis;
+    areas[1][0] = &hid;
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_EYE, DEPTH, 48, eye0_tag11, stride, false, &out));
+    CHECK(vr_lens_hidden_masked_tag() == eye0_tag11);
+    VrLensDraw labo_vis;
+    CHECK(vr_lens_draw(PC_VR_LAYER_DRAW_LENS | PC_VR_LAYER_DRAW_EYE, LENS, 48, eye0_tag11, stride, false, &labo_vis));
+    CHECK(vr_lens_hidden_masked_tag() == eye0_tag11);
+
+    // Exact visible mesh reuses the cached Labo visible mesh slot directly.
+    VrLensDraw exact, padded, padded_again, post, post_again;
+    CHECK(vr_lens_visible_draw(eye0_tag11, false, &exact));
+    CHECK(exact.vertex_address == labo_vis.vertex_address && exact.index_count == 6 && exact.version == labo_vis.version);
+
+    // Padded visible mesh: distinct buffer, CCW winding, affine-exact UV = (pos.x + 0.5, 0.5 - pos.y),
+    // expanded outward from UV centroid by VR_LENS_HAM_PAD_SCALE.
+    CHECK(vr_lens_visible_draw(eye0_tag11, true, &padded));
+    CHECK(padded.vertex_address != exact.vertex_address && padded.index_count == 6 &&
+          padded.vertex_size == 4 * sizeof(VrLensVertex));
+    CHECK(vr_lens_visible_draw(eye0_tag11, true, &padded_again) &&
+          padded_again.vertex_address == padded.vertex_address && padded_again.version == padded.version);
+    const VrLensVertex *pv = (const VrLensVertex *)(uintptr_t)padded.vertex_address;
+    const VrLensVertex center_v = vr_lens_vertex(0.0f, 0.0f, fov);
+    for (unsigned i = 0; i < 4; ++i) {
+        const VrLensVertex base = vr_lens_vertex(vis_xy[2 * i], vis_xy[2 * i + 1], fov);
+        const float exp_u = center_v.texture[0] + (base.texture[0] - center_v.texture[0]) * VR_LENS_HAM_PAD_SCALE;
+        const float exp_v = center_v.texture[1] + (base.texture[1] - center_v.texture[1]) * VR_LENS_HAM_PAD_SCALE;
+        CHECK(near(pv[i].texture[0], exp_u) && near(pv[i].texture[1], exp_v));
+        CHECK(near(pv[i].position[0], pv[i].texture[0] - 0.5f));
+        CHECK(near(pv[i].position[1], 0.5f - pv[i].texture[1]));
+        CHECK(pv[i].constants[3] == 1.0f);
+    }
+    // Both triangles wound CCW in y-up space.
+    for (unsigned t = 0; t < 6; t += 3) {
+        const VrLensVertex *a = &pv[padded.indices[t]];
+        const VrLensVertex *b = &pv[padded.indices[t + 1]];
+        const VrLensVertex *c = &pv[padded.indices[t + 2]];
+        const float cross = (b->position[0] - a->position[0]) * (c->position[1] - a->position[1]) -
+                            (b->position[1] - a->position[1]) * (c->position[0] - a->position[0]);
+        CHECK(cross > 0.0f);
+    }
+
+    // Post-pass mesh: positive-height Vulkan NDC xy = (2*su - 1, 2*sv - 1) matching padded mesh UVs.
+    const float bad_fov[4] = {0.5f, 0.5f, 1.0f, -1.0f};
+    CHECK(!vr_lens_post_draw(2, fov, &post));
+    CHECK(!vr_lens_post_draw(0, NULL, &post));
+    CHECK(!vr_lens_post_draw(0, bad_fov, &post));
+    CHECK(!vr_lens_post_draw(1, fov, &post));  // eye 1 has no mask
+    CHECK(vr_lens_post_draw(0, fov, &post));
+    CHECK(post.index_count == 6 && post.vertex_size == 4 * sizeof(VrLensPostVertex));
+    CHECK(vr_lens_post_draw(0, fov, &post_again) &&
+          post_again.vertex_address == post.vertex_address && post_again.version == post.version);
+    const VrLensPostVertex *post_v = (const VrLensPostVertex *)(uintptr_t)post.vertex_address;
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(near(post_v[i].ndc[0], pv[i].texture[0] * 2.0f - 1.0f));
+        CHECK(near(post_v[i].ndc[1], pv[i].texture[1] * 2.0f - 1.0f));
+    }
+
+    // Changing FOV rebuilds padded & post meshes with bumped versions; eye 1 without mask returns false.
+    const float fov2[4] = {-1.2f, 0.9f, 0.95f, -1.3f};
+    VrLensDraw post2;
+    CHECK(vr_lens_post_draw(0, fov2, &post2) &&
+          post2.vertex_address != post.vertex_address && post2.version != post.version);
+    CHECK(!vr_lens_visible_draw(eye1_tag11, false, &out));
+
+    // Reset clears hidden_masked_tag.
+    vr_lens_mask_reset();
+    CHECK(vr_lens_hidden_masked_tag() == 0);
+    areas[0][0] = areas[1][0] = NULL;
+}
+
+static void test_mwt_and_outer_hull_fan(void) {
+    // Real Quest 3 eye-0 48-spoke radial fan (49 verts, 48 tris, including 2 slight concavities at v14 & v36):
+    //  - Exact visible mesh retriangulates into 46 hub-free CCW triangles with identical area and >40% less interior edge.
+    //  - Padded & post meshes simplify to <=12 vertices (<=10 CCW triangles) strictly enclosing every 1.008x-padded ring vertex.
+    static const float q3_xy[98] = {
+         0.0000f,-0.4625f,  0.0000f, 0.9657f,  0.1765f, 0.8781f,  0.3364f, 0.7931f,  0.4822f, 0.7016f,
+         0.6098f, 0.5938f,  0.7096f, 0.4623f,  0.7672f, 0.3048f,  0.7937f, 0.1466f,  0.8141f, 0.0075f,
+         0.8303f,-0.1185f,  0.8391f,-0.2369f,  0.8391f,-0.3510f,  0.8391f,-0.4625f,  0.8324f,-0.5721f,
+         0.8309f,-0.6851f,  0.8263f,-0.8047f,  0.8096f,-0.9299f,  0.7728f,-1.0555f,  0.7106f,-1.1731f,
+         0.6175f,-1.2671f,  0.5010f,-1.3302f,  0.3753f,-1.3684f,  0.2491f,-1.3921f,  0.1253f,-1.4140f,
+         0.0000f,-1.4281f, -0.1340f,-1.4281f, -0.2761f,-1.4281f, -0.4241f,-1.4281f, -0.5766f,-1.4281f,
+        -0.7333f,-1.4181f, -0.8945f,-1.3569f, -1.0395f,-1.2601f, -1.1470f,-1.1247f, -1.2224f,-0.9688f,
+        -1.2766f,-0.8045f, -1.3241f,-0.6368f, -1.3764f,-0.4625f, -1.3764f,-0.2739f, -1.3764f,-0.0728f,
+        -1.3764f, 0.1345f, -1.3764f, 0.3401f, -1.2994f, 0.5346f, -1.1703f, 0.7078f, -1.0089f, 0.8524f,
+        -0.8231f, 0.9633f, -0.6199f, 0.9657f, -0.4080f, 0.9657f, -0.1976f, 0.9657f,
+    };
+    uint32_t q3_idx[144];
+    for (uint32_t i = 0; i < 48u; ++i) {
+        q3_idx[3 * i + 0] = i + 1u;
+        q3_idx[3 * i + 1] = 0u;
+        q3_idx[3 * i + 2] = (i == 47u) ? 1u : (i + 2u);
+    }
+    const XrMaskArea q3_vis = {49u, 144u, q3_xy, q3_idx};
+    const float fov[4] = {-1.3764f, 0.8391f, 0.9657f, -1.4281f};
+    const VrEyeTag tag = vr_eye_tag_make(12, 0);
+    stereo_frame = (VrStereoFrame){0};
+    atomic_store(&stereo_frame.serial, 12);
+    atomic_store(&stereo_frame.ready_eyes, 3);
+    memcpy(stereo_frame.eyes[0].fov_tangents, fov, sizeof fov);
+    stereo_known = true;
+    areas[0][0] = &q3_vis;
+    areas[1][0] = areas[0][1] = areas[1][1] = NULL;
+
+    // 1. Exact visible MWT: 46 triangles (138 indices), hub vertex 0 unused, all CCW, exact area preserved.
+    VrLensDraw exact;
+    CHECK(vr_lens_visible_draw(tag, false, &exact));
+    CHECK(exact.index_count == 46u * 3u);
+    const VrLensVertex *ev = (const VrLensVertex *)(uintptr_t)exact.vertex_address;
+    double mwt_area = 0.0, fan_area = 0.0;
+    bool uses_hub = false;
+    for (uint32_t i = 0; i < exact.index_count; i += 3u) {
+        const uint16_t a = exact.indices[i], b = exact.indices[i + 1], c = exact.indices[i + 2];
+        if (a == 0 || b == 0 || c == 0) uses_hub = true;
+        const double pa[2] = {ev[a].position[0], ev[a].position[1]};
+        const double pb[2] = {ev[b].position[0], ev[b].position[1]};
+        const double pc[2] = {ev[c].position[0], ev[c].position[1]};
+        const double cr = mask_cross2(pa, pb, pc);
+        CHECK(cr > 0.0);
+        mwt_area += 0.5 * cr;
+    }
+    CHECK(!uses_hub);
+    for (uint32_t i = 0; i < 48u; ++i) {
+        const uint32_t a = q3_idx[3 * i], b = q3_idx[3 * i + 1], c = q3_idx[3 * i + 2];
+        const double pa[2] = {ev[a].position[0], ev[a].position[1]};
+        const double pb[2] = {ev[b].position[0], ev[b].position[1]};
+        const double pc[2] = {ev[c].position[0], ev[c].position[1]};
+        fan_area += 0.5 * fabs(mask_cross2(pa, pb, pc));
+    }
+    CHECK(fabs(mwt_area - fan_area) < 1e-5);
+
+    // 2. Padded & post outer 12-gon: <=12 vertices, <=10 CCW triangles, strictly encloses all 48 padded ring vertices.
+    VrLensDraw padded, post;
+    CHECK(vr_lens_visible_draw(tag, true, &padded));
+    CHECK(vr_lens_post_draw(0, fov, &post));
+    const uint32_t nv = (uint32_t)(padded.vertex_size / sizeof(VrLensVertex));
+    CHECK(nv >= 4u && nv <= VR_LENS_OUTER_MAX_VERTS);
+    CHECK(padded.index_count == (nv - 2u) * 3u);
+    CHECK(post.vertex_size == nv * sizeof(VrLensPostVertex) && post.index_count == padded.index_count);
+    const VrLensVertex *pv = (const VrLensVertex *)(uintptr_t)padded.vertex_address;
+    const VrLensPostVertex *postv = (const VrLensPostVertex *)(uintptr_t)post.vertex_address;
+    for (uint32_t i = 0; i < nv; ++i) {
+        CHECK(near(pv[i].position[0], pv[i].texture[0] - 0.5f));
+        CHECK(near(pv[i].position[1], 0.5f - pv[i].texture[1]));
+        CHECK(near(postv[i].ndc[0], pv[i].texture[0] * 2.0f - 1.0f));
+        CHECK(near(postv[i].ndc[1], pv[i].texture[1] * 2.0f - 1.0f));
+    }
+    // Every 1.008x-padded ring vertex lies inside or on the boundary of the CCW outer polygon pv[0..nv-1].
+    float cu = 0.5f, cv = 0.5f;
+    lens_uv_centroid(&q3_vis, fov, &cu, &cv);
+    const float sx = fov[1] - fov[0], sy = fov[2] - fov[3];
+    for (uint32_t k = 1u; k <= 48u; ++k) {
+        const float u = (q3_xy[2 * k] - fov[0]) / sx;
+        const float v = (fov[2] - q3_xy[2 * k + 1]) / sy;
+        const double su = cu + (u - cu) * VR_LENS_HAM_PAD_SCALE;
+        const double sv = cv + (v - cv) * VR_LENS_HAM_PAD_SCALE;
+        const double pt[2] = {su - 0.5, 0.5 - sv};
+        for (uint32_t e = 0; e < nv; ++e) {
+            const uint32_t e2 = (e + 1u) % nv;
+            const double a[2] = {pv[e].position[0], pv[e].position[1]};
+            const double b[2] = {pv[e2].position[0], pv[e2].position[1]};
+            CHECK(mask_cross2(a, b, pt) >= -1e-5);
+        }
+    }
+    areas[0][0] = NULL;
+}
+
 int main(void) {
     test_vertex();
     test_draw();
     test_hidden_overlap_filter();
+    test_ham_visible_and_post();
+    test_mwt_and_outer_hull_fan();
     printf("vr_lens_mask fixture: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }

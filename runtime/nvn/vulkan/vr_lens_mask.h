@@ -56,6 +56,17 @@ static inline VrLensVertex vr_lens_vertex_about_axis(float tangent_x, float tang
     return vertex;
 }
 
+// Outward centroid-relative scale used for padded visible-area meshes (half-res game depth/material passes and PC VR
+// post passes such as colour grading, motion-vector fill, and CAS): preserves every triangle's orientation while giving
+// a ~5-7 px guard band at 1404x1516 (~3 px at 702x758) for bilinear upsampling and DLSS/SGSR2/CAS spatial taps.
+#define VR_LENS_HAM_PAD_SCALE 1.008f
+
+// One vertex of a padded visible-area mesh for PC VR's own full-screen post passes (8 bytes: NDC xy for a
+// positive-height Vulkan viewport {0, 0, w, h}, where (-1, -1) is top-left and (+1, +1) is bottom-right).
+typedef struct {
+    float ndc[2];
+} VrLensPostVertex;
+
 // What the renderer draws in place of the game's lens polygon: 16-bit indices and their vertices, in memory the module
 // keeps for the process (the draw copies them when it is recorded).
 typedef struct {
@@ -75,6 +86,21 @@ typedef struct {
 // stereo eye. Runs inside the executor's draw, serialised by gpu_lock as all draw recording is.
 bool vr_lens_draw(uint32_t layer_draw, uint64_t index_address, uint64_t index_count, uint64_t eye_tag,
                   uint32_t vertex_stride, bool about_axis, VrLensDraw *out);
+
+// Visible-area VrLensVertex mesh for an unmasked full-screen game pass (32-byte VrLensVertex layout, CCW y-up) in the
+// tagged stereo eye. padded=false reuses the exact cached Labo visible mesh; padded=true scales radially about the
+// area-weighted centroid by VR_LENS_HAM_PAD_SCALE (with affine-exact UVs). Returns false when the eye has no stereo
+// frame or headset visible-area mask (caller keeps its original draw).
+bool vr_lens_visible_draw(uint64_t eye_tag, bool padded, VrLensDraw *out);
+
+// Padded visible-area VrLensPostVertex mesh (NDC xy for positive-height Vulkan viewports) for PC VR's own post passes
+// (grade_lut, grade, cas, mvec_fill_mask, mvec_fill). Returns false when the eye has no headset visible-area mask.
+bool vr_lens_post_draw(unsigned eye, const float fov_tangents[4], VrLensDraw *out);
+
+// The stereo eye tag (VrEyeTag) for which vr_lens_draw most recently applied a real headset hidden-area depth mask
+// (0 if none yet or after reset). Used to confirm the active eye's depth/G-buffer carry the headset mask before
+// masking downstream unmasked full-screen game passes.
+uint64_t vr_lens_hidden_masked_tag(void);
 
 // Whether an indexed draw is one of the game's two Labo lens geometries (its screen-quad polygon or its depth mask),
 // either tagged directly or matching a cached geometry from earlier tagged draws this boot.

@@ -3321,6 +3321,7 @@ static void begin_pass(void) {
     }
     if (cca_b && ps.mvec < 0) cca_pass(cb, cca_b, cca_ly, &da, clear_fold.d);  // (pass_clear_fold_apply: whether the depth clear became the load op)
     else if (cca.chain) cca_end("another pass");
+    vr_ham_pass_clear_apply(ca, ps.ncolor, ps.mvec, &da, has_d);
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {minw, minh}}, .layerCount = 1,
                           .colorAttachmentCount = ps.ncolor, .pColorAttachments = ca,
                           .pDepthAttachment = has_d ? &da : NULL, .pStencilAttachment = has_s ? &sa : NULL};
@@ -9268,7 +9269,7 @@ static void draw_(CmdRec *r, bool indexed) {
         rtr_reflect_done(vk_cmd());
         st.rt_dirty = true;
     }
-    if (!vr_draw_route_begin(&pr)) { stat_skipped++; return; }
+    if (!vr_draw_route_begin(&pr, r, indexed)) { stat_skipped++; return; }
     // (sun contact shadows, contact.c: the scene's light buffer darkened after its lighting composite; off in PC VR)
     if (!pc_vr_enabled()) contact_draw(pr->vkey.flip_y, pr->vkey.depth_minus_one);
     begin_pass();
@@ -9970,8 +9971,8 @@ have_pipe: {
     VrLensDraw lens;
     const bool lens_draw = indexed && native &&
         (lens_polygon || pr->vr_lens_about_axis || pp->k.s.stride[0] == sizeof(VrLensVertex)) &&
-        vr_lens_draw(vr_draw_layer_draw, r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)pp->k.s.stride[0],
-                     pr->vr_lens_about_axis, &lens);
+        vr_lens_draw_or_ham(vr_draw_layer_draw, r->x[3], r->x[2], vr_draw_eye_tag, (uint32_t)pp->k.s.stride[0],
+                            pr->vr_lens_about_axis, &lens);
     VkSpan lens_vb = {0};
     bool lens_cached = false;
     // ---- indices (copied; the largest index bounds the vertex data copied below)

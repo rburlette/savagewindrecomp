@@ -31,7 +31,8 @@ bool vk_camera_motion_vectors(VkCommandBuffer cb, const float *camera, const dou
 // reprojection (vr_math.h vr_eye_reprojection), the offsets' difference taken out: into vectors (RG16F at depth's size,
 // clip-space NDC differences) and effects_mask (when non-NULL, R8 at motion's size).
 void vk_object_motion_vectors(VkCommandBuffer cb, TexBackend *motion, TexBackend *depth, const float reprojection[16],
-                              const float jitter[2], TexBackend *vectors, TexBackend *effects_mask);
+                              const float jitter[2], TexBackend *vectors, TexBackend *effects_mask, unsigned eye,
+                              const float fov_tangents[4], uint32_t *vectors_ham_ver, uint32_t *effects_ham_ver);
 
 enum { VR_DLAA_CAMERA_FLOATS = 58 };  // (a camera candidate's floats, exec.c FG_CAMERA_FLOATS)
 
@@ -52,14 +53,16 @@ typedef struct {
 
 static struct {
     VrDlaaHistory eyes[2];
-    // Its own images, shared by the eyes in turn (each eye's placement draws the output before the next eye's DLAA
-    // writes it again, with a full barrier between): the camera vectors and DLSS's output.
-    TexBackend vectors, output;
+    // Per-eye motion vectors & effects mask (each cleared once per visibility-mask version so steady HAM-masked
+    // passes use LOAD_OP_LOAD with zero full-screen clear writes and zero cross-eye leakage into DLSS/SGSR2);
+    // output is shared by the eyes in turn with a full barrier between.
+    TexBackend vectors[2], output;
     // The eyes' scenes' motion target (vr_dlaa_motion_target), drawn by each eye's scene in turn and read at its
     // placement, before the other eye's scene clears it
     TexBackend motion;
-    // The effects mask made from it for each eye's DLSS in turn (vk_eye_effects_mask)
-    TexBackend effects_mask;
+    // The effects mask made from it for each eye's DLSS in turn
+    TexBackend effects_mask[2];
+    uint32_t vectors_ham_ver[2], effects_ham_ver[2];
     uint64_t runs, resets, first_logged[2], object_vector_runs, effects_mask_runs;
     uint64_t skipped[VR_DLAA_SKIP_COUNT];
 } vr_dlaa;
@@ -127,6 +130,8 @@ static unsigned vr_dlaa_quality(double ratio) {
 
 void vr_dlaa_reset(void) {
     vr_dlaa.eyes[0].valid = vr_dlaa.eyes[1].valid = false;
+    vr_dlaa.vectors_ham_ver[0] = vr_dlaa.vectors_ham_ver[1] = 0;
+    vr_dlaa.effects_ham_ver[0] = vr_dlaa.effects_ham_ver[1] = 0;
     vr_sgsr2_reset();
     vr_drs_reset();
 }
@@ -209,8 +214,10 @@ static TexBackend *vr_dlaa_run(VkCommandBuffer cb, unsigned eye, TexBackend *col
     for (unsigned i = 0; i < 16; ++i) camera_floats[12 + i] = (float)camera.view_projection[i];
     const double *previous = reset ? camera.view_projection : history->camera.view_projection;
     const bool link = !reset && stereo->has_link && history->has_link;
-    TexBackend *vectors = vr_dlaa_image(&vr_dlaa.vectors, width, height, VK_FORMAT_R16G16_SFLOAT,
+    const VkImage prev_vec_img = vr_dlaa.vectors[eye].image;
+    TexBackend *vectors = vr_dlaa_image(&vr_dlaa.vectors[eye], width, height, VK_FORMAT_R16G16_SFLOAT,
                                         VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    if (vectors->image != prev_vec_img) vr_dlaa.vectors_ham_ver[eye] = 0;
     // The object vectors when this eye's scene drew the motion target this frame and its previous frame is known: the
     // draws that moved carry their own (upstream's mvec.c), the rest the camera's motion by the reprojection.
     float reprojection[16], offset_change[2];
@@ -227,10 +234,16 @@ static TexBackend *vr_dlaa_run(VkCommandBuffer cb, unsigned eye, TexBackend *col
     TexBackend *effects_mask = NULL;
     bool moved = true;
     if (objects) {
-        if (vr_dlaa_effects_mask_wanted())
-            effects_mask = vr_dlaa_image(&vr_dlaa.effects_mask, width, height, VK_FORMAT_R8_UNORM, 0);
-        vk_object_motion_vectors(cb, object_motion, depth, reprojection, offset_change, vectors, effects_mask);
+        if (vr_dlaa_effects_mask_wanted()) {
+            const VkImage prev_mask_img = vr_dlaa.effects_mask[eye].image;
+            effects_mask = vr_dlaa_image(&vr_dlaa.effects_mask[eye], width, height, VK_FORMAT_R8_UNORM, 0);
+            if (effects_mask->image != prev_mask_img) vr_dlaa.effects_ham_ver[eye] = 0;
+        }
+        vk_object_motion_vectors(cb, object_motion, depth, reprojection, offset_change, vectors, effects_mask,
+                                 eye, eye_view->fov_tangents, &vr_dlaa.vectors_ham_ver[eye],
+                                 effects_mask ? &vr_dlaa.effects_ham_ver[eye] : NULL);
     } else {
+        vr_dlaa.vectors_ham_ver[eye] = 0;
         moved = vk_camera_motion_vectors(cb, camera_floats, previous, link ? stereo->link_position : NULL,
                                          history->link_position, depth, vectors);
     }

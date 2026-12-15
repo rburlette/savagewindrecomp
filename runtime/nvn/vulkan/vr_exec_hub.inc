@@ -1360,14 +1360,18 @@ static inline void vr_fxaa_bypass_apply(Prog **program_ptr) {
     if (pr->vr_fxaa_bypass) *program_ptr = pr->vr_fxaa_bypass;
 }
 
+static inline void vr_ham_draw_prepare(const Prog *pr, const CmdRec *r, bool indexed);
+static inline void vr_ham_after_begin_pass(void);
+
 // Routes a draw before begin_pass(); returns false if the draw should be skipped (handled/left out).
-static bool vr_draw_route_begin(Prog **program_ptr) {
+static bool vr_draw_route_begin(Prog **program_ptr, const CmdRec *r, bool indexed) {
     Prog *program = *program_ptr;
     vr_draw_field_cloud = program->vr_field_cloud;
     vr_backdrop_pictures_black = vr_backdrop_erase = vr_offscreen_capture_clear = false;
     vr_draw_to_hud_mask = false;
     vr_draw_to_eye = -1;
     vr_draw_vrs_eye = -1;
+    vr_draw_ham.pending = vr_draw_ham.ready = false;
     // Track the active stereo eye from its first tagged draw (lens_hidden) until eye_final closes the eye.
     if (vr_eye_layer_draw(vr_draw_layer_draw, PC_VR_LAYER_DRAW_FINAL)) {
         vr_active_eye_tag = 0;
@@ -1417,7 +1421,16 @@ static bool vr_draw_route_begin(Prog **program_ptr) {
     vr_hud_erase_key_sync();
     vr_audit_ui_pane_reach();
     vr_draw_vrs_eye = vr_vrs_select_eye(vr_draw_vrs_fov);
+    vr_ham_draw_prepare(*program_ptr, r, indexed);
     return true;
+}
+
+static inline void vr_draw_route_end_pass_begin(void) {
+    vr_draw_to_hud_image = false;
+    vr_draw_to_hud_mask = false;
+    vr_draw_to_eye = -1;
+    vr_draw_vrs_eye = -1;
+    vr_ham_after_begin_pass();
 }
 
 // Submission-local GPU staging cache for PC VR's static headset visibility-mask meshes (~370-400 draws/frame).
@@ -1427,7 +1440,7 @@ static struct {
     uint32_t index_count, version, max_index;
     uint64_t vertex_address, vertex_size;
     VkSpan ib, vb;
-} vr_lens_gpu_cache[4];
+} vr_lens_gpu_cache[16];
 static unsigned vr_lens_gpu_next;
 
 static void vr_lens_gpu_reset(void) {
@@ -1438,7 +1451,7 @@ static void vr_lens_gpu_reset(void) {
 static void vr_lens_stage_draw(const VrLensDraw *lens, uint32_t restart, VkSpan *ib_out, VkSpan *vb_out,
                                uint32_t *max_index_out) {
     const uint64_t seq = vr_frame_seq();
-    for (unsigned idx = 0; idx < 4; ++idx) {
+    for (unsigned idx = 0; idx < 16; ++idx) {
         if (vr_lens_gpu_cache[idx].seq == seq && vr_lens_gpu_cache[idx].indices == lens->indices &&
             vr_lens_gpu_cache[idx].index_count == lens->index_count &&
             vr_lens_gpu_cache[idx].vertex_address == lens->vertex_address &&
@@ -1461,7 +1474,7 @@ static void vr_lens_stage_draw(const VrLensDraw *lens, uint32_t restart, VkSpan 
         if ((!st.prim_restart || v != (uint16_t)restart) && v > max_index) max_index = v;
     }
     const VkSpan vb = vk_transient_copy((const void *)(uintptr_t)lens->vertex_address, lens->vertex_size, 16);
-    const unsigned slot = vr_lens_gpu_next++ & 3u;
+    const unsigned slot = vr_lens_gpu_next++ & 15u;
     vr_lens_gpu_cache[slot] = (__typeof__(vr_lens_gpu_cache[0])){
         .seq = seq, .indices = lens->indices, .index_count = lens->index_count,
         .version = lens->version, .max_index = max_index,
@@ -1470,6 +1483,135 @@ static void vr_lens_stage_draw(const VrLensDraw *lens, uint32_t restart, VkSpan 
     *ib_out = ib;
     *vb_out = vb;
     *max_index_out = max_index;
+}
+
+// Prepares Hidden-Area Masking for BOTW's unmasked 3-vertex full-screen depth/material passes (vr_fs_ham.h).
+// Cold path stays out-of-line so draw_()'s hot stack frame and I-cache stay untouched on the 99.9% non-candidate draws.
+static __attribute__((noinline)) void vr_ham_draw_prepare_slow(const Prog *pr, const CmdRec *r) {
+    if (!vr_ham_passes_enabled() || fbk.draw || vr_draw_to_hud_image || vr_draw_to_hud_mask ||
+        vr_draw_to_eye >= 0)
+        return;
+    if ((vr_draw_layer_draw & (PC_VR_LAYER_DRAW_LENS | PC_VR_LAYER_DRAW_LENS_HIDDEN | PC_VR_LAYER_DRAW_UNBOUND)) != 0 ||
+        (vr_draw_layer_draw & PC_VR_LAYER_DRAW_KIND) != PC_VR_LAYER_DRAW_NONE)
+        return;
+    const VrEyeTag tag = vr_draw_eye_tag ? vr_draw_eye_tag : vr_active_eye_tag;
+    if (!tag || tag != vr_lens_hidden_masked_tag()) return;
+
+    NvnTexture *c0 = st.rt.ncolor > 0 ? st.rt.color[0] : NULL;
+    NvnTexture *dt = st.rt.depth;
+    const bool c0_ok = c0 && c0->target == 1 && c0->samples <= 1 && !(c0->flags & 0x40) &&
+        !(st.rt.has_cview[0] && (st.rt.cview[0].setmask & 1) && st.rt.cview[0].base_level != 0) &&
+        !(st.rt.has_cview[0] && (st.rt.cview[0].setmask & 2) && st.rt.cview[0].min_layer != 0);
+    const bool dt_ok = dt && dt->target == 1 && dt->samples <= 1 &&
+        !(st.rt.has_dview && (st.rt.dview.setmask & 1) && st.rt.dview.base_level != 0) &&
+        !(st.rt.has_dview && (st.rt.dview.setmask & 2) && st.rt.dview.min_layer != 0);
+    const bool attrs_stream0 = st.nattrib >= 2 && st.nstream > 0 &&
+        (st.attrib[0] & 0xFFu) != 0u && ((st.attrib[0] >> 8) & 0x1Fu) == 0u &&
+        (st.attrib[1] & 0xFFu) != 0u && ((st.attrib[1] >> 8) & 0x1Fu) == 0u;
+
+    const VrFsHamQuery q = {
+        .fs_hash = g_cur_fs_hash,
+        .indexed = true,
+        .mode = (uint32_t)r->x[0],
+        .count = (uint32_t)r->x[2],
+        .vs_attr_mask = pr->vi->attr_mask,
+        .stream0_stride = st.nstream > 0 ? st.stream[0][0] : 0u,
+        .stream0_div = st.nstream > 0 ? st.stream[0][1] : 0u,
+        .attrs_stream0 = attrs_stream0,
+        .fs_ntex = pr->fi->ntex,
+        .fs_out_mask = pr->fi->out_mask,
+        .fs_writes_depth = pr->fi->writes_depth,
+        .fs_uses_discard = pr->fi->uses_discard,
+        .ncolor = st.rt.ncolor,
+        .has_color0 = c0 != NULL,
+        .color0_format = c0 ? c0->format : 0u,
+        .color0_rs_group = c0 ? vk_texture_scale_group(c0) : 0u,
+        .color0_ok = c0_ok,
+        .color0_w = c0 ? c0->width : 0u,
+        .color0_h = c0 ? c0->height : 0u,
+        .has_depth = dt != NULL,
+        .depth_format = dt ? dt->format : 0u,
+        .depth_rs_group = dt ? vk_texture_scale_group(dt) : 0u,
+        .depth_ok = dt_ok,
+        .depth_w = dt ? dt->width : 0u,
+        .depth_h = dt ? dt->height : 0u,
+        .color_state0 = st.color_state[0],
+        .channel_mask = st.channel_mask,
+        .ds_test = st.ds[0],
+        .ds_write = st.ds[1],
+        .ds_func = st.ds[2],
+        .ds_stencil = st.ds[3],
+        .vp = {st.viewport[0][0], st.viewport[0][1], st.viewport[0][2], st.viewport[0][3]},
+        .scissor = {st.scissor[0][0], st.scissor[0][1], st.scissor[0][2], st.scissor[0][3]},
+    };
+    VrFsHamAction action;
+    if (!vr_fs_ham_classify(&q, &action)) return;
+    VrLensDraw mesh;
+    if (!vr_lens_visible_draw(tag, action.padded, &mesh)) return;
+    vr_draw_ham.pending = true;
+    vr_draw_ham.ready = false;
+    vr_draw_ham.action = action;
+    vr_draw_ham.lens = mesh;
+    vr_draw_ham.rt_w = action.kind == VR_FS_HAM_MAT_DEPTH ? q.depth_w : q.color0_w;
+    vr_draw_ham.rt_h = action.kind == VR_FS_HAM_MAT_DEPTH ? q.depth_h : q.color0_h;
+}
+
+static inline void vr_ham_draw_prepare(const Prog *pr, const CmdRec *r, bool indexed) {
+    if (__builtin_expect(!indexed || r->x[2] != 3u || !vr_fs_ham_is_candidate_hash(g_cur_fs_hash) || !pc_vr_enabled(), 1))
+        return;
+    vr_ham_draw_prepare_slow(pr, r);
+}
+
+// Handles the already-open render pass case (e.g. c93c917911a2356d preceded by a folded clear()): emits an in-pass
+// vkCmdClearAttachments(0) without splitting the render pass, and guarantees vr_draw_ham.pending never leaks.
+static __attribute__((noinline)) void vr_ham_after_begin_pass_slow(void) {
+    vr_draw_ham.pending = false;
+    if (ps.void_ || !ps.open || !ps.w || !ps.h) return;
+    const VrFsHamAction *a = &vr_draw_ham.action;
+    if (a->clear_color0 && (!ps.ncolor || ps.color[0] == VK_FORMAT_UNDEFINED || ps.mvec == 0)) return;
+    if (a->clear_depth && ps.depth == VK_FORMAT_UNDEFINED) return;
+    VkClearAttachment atts[2];
+    uint32_t n = 0;
+    if (a->clear_color0) {
+        atts[n++] = (VkClearAttachment){
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .colorAttachment = 0,
+            .clearValue = {.color = {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}}},
+        };
+        ps.color_unsynced |= 1u;
+        pass_color_unsynced_other |= 1u;
+        fbk.det_written |= 1u;
+    }
+    if (a->clear_depth) {
+        atts[n++] = (VkClearAttachment){
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .clearValue = {.depthStencil = {0.0f, 0}},
+        };
+    }
+    if (n) {
+        const VkClearRect rect = {{{0, 0}, {ps.w, ps.h}}, 0, 1};
+        rec_CmdClearAttachments(vk_cmd(), n, atts, 1, &rect);
+    }
+    vr_draw_ham.ready = true;
+    vr_ham_note_hit(n > 0);
+}
+
+static inline void vr_ham_after_begin_pass(void) {
+    if (__builtin_expect(!vr_draw_ham.pending, 1)) return;
+    vr_ham_after_begin_pass_slow();
+}
+
+static inline bool vr_lens_draw_or_ham(uint32_t layer_draw, uint64_t index_address, uint64_t index_count,
+                                       uint64_t eye_tag, uint32_t stride0, bool about_axis, VrLensDraw *out) {
+    if (vr_lens_draw(layer_draw, index_address, index_count, eye_tag, stride0, about_axis, out)) {
+        vr_draw_ham.ready = false;
+        return true;
+    }
+    if (__builtin_expect(!vr_draw_ham.ready, 1)) return false;
+    vr_draw_ham.ready = false;
+    if (stride0 != sizeof(VrLensVertex) || !out) return false;
+    *out = vr_draw_ham.lens;
+    return true;
 }
 
 // Split passes (D063; PC VR default; SAVAGEWIND_VK_SPLIT_PASSES=0/1): flush long G-buffer passes while GPU is idle.
@@ -1492,6 +1634,7 @@ static void vr_exec_reset(void) {
     vr_draw_to_eye = vr_pass_to_eye = -1;
     vr_draw_vrs_eye = vr_pass_vrs_eye = -1;
     vr_pass_vrs_active = false;
+    vr_draw_ham.pending = vr_draw_ham.ready = false;
     vr_active_eye_tag = 0;
     vr_hud_backdrop.drawn = 0;
     vr_hud_mask.drawn = 0;
