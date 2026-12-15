@@ -91,6 +91,8 @@ void gw_note(int stage) {
 }
 static void contact_flush(void) {}
 void vk_end_pass(void) {}
+static void depth_twin_flush(void) {}
+static int df_n = -1;
 
 static unsigned full_barrier_n, chain_barrier_n, bind_pipe_n, bind_sets_n, update_sets_n, dispatch_n;
 static uint32_t last_dx, last_dy, last_dz;
@@ -260,6 +262,7 @@ int main(void) {
     const uint64_t stride = 3u * 32u * 16u;
     const uint64_t base_s0 = HEAP_BASE + 0x100000ULL;
     barr.after_dispatch = false;
+    df_n = 3;
     for (unsigned j = 0; j < 57; j++) {
         set_job_sbufs(base_s0 + (uint64_t)j * 9u * stride);
         st.ubuf[5][7].addr = HEAP_BASE + 0x90000ULL + (uint64_t)j * 0x200ULL;
@@ -268,12 +271,13 @@ int main(void) {
         vr_particle_batch_before_op(&uub_ok);
         CHECK(vr_particle_batch_try(&cp, 3, 1, 1));
     }
-    CHECK(vr_pbatch.n == 57 && dispatch_n == 0 && full_barrier_n == 1 && gw_note_calls == 57);
+    CHECK(vr_pbatch.n == 57 && dispatch_n == 0 && full_barrier_n == 1 && gw_note_calls == 57 && df_n == -1);
 
     // First draw flushes all 57 particle updates as ONE vkCmdDispatch(3, 57, 1)!
+    df_n = 4;
     CmdRec draw_op = {.op = CMD_DRAW_ELEMENTS};
     vr_particle_batch_before_op(&draw_op);
-    CHECK(vr_pbatch.n == 0);
+    CHECK(vr_pbatch.n == 0 && df_n == -1);
     CHECK(dispatch_n == 1 && last_dx == 3 && last_dy == 57 && last_dz == 1);
     CHECK(update_sets_n == 1 && bind_pipe_n == 1 && bind_sets_n == 1);
     CHECK(last_cb0_bi.range == 64u * 1024u);

@@ -45,6 +45,7 @@
 #include "../perfcount.h"
 #include "../platform.h"
 #include "../game_place.h"
+#include "../map_stamps.h"
 
 #define FS_PATH_NOT_FOUND MAKE_RESULT(2, 1)
 #define FS_PATH_EXISTS MAKE_RESULT(2, 2)
@@ -1979,6 +1980,23 @@ static void rstb_pack_floor(uint8_t *d, uint32_t ncrc, uint32_t nname) {
                     "game crashed at start)\n", raised);
 }
 
+// The biggest pack DungeonPackMgr may load from the mods in use (kernel.c shrine_extra). It asks at start, before the
+// add-on content is mounted, so this looks in the overlay folders themselves.
+uint64_t fs_shrine_pack_max(void) {
+    static const char *const subs[] = {"", "aoc/0010"}, *const more[] = {"RemainsFire", "RemainsWater", "RemainsWind", "RemainsElectric", "FinalTrial"};
+    uint64_t most = 0;
+    for (size_t k = 0; k < 2; k++)
+        for (int i = 0; i < 137 + 5; i++) {  // (Dungeon000-136: 120 up are the DLC's)
+            char p[64], host[4096];
+            struct stat sb;
+            if (i < 137) snprintf(p, sizeof p, "Pack/Dungeon%03d.pack", i);
+            else snprintf(p, sizeof p, "Pack/%s.pack", more[i - 137]);
+            if (mods_find_file(subs[k], p, host, sizeof host, NULL, 0) && !stat(host, &sb) && (uint64_t)sb.st_size > most)
+                most = (uint64_t)sb.st_size;
+        }
+    return most;
+}
+
 // A RomFS with the DLC merged into it (#188, #242): some dumping guides copy the DLC's RomFS over the game's, so its
 // main-map files (Map/MainField/D-7/D-7_Dynamic.smubin...) are the DLC's versions, a few KB bigger than the game's.
 // On the console the game reads those from the DLC (aoc:/0010/...), sized by their own "Aoc/0010/<path>" entries,
@@ -2420,7 +2438,9 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
         // stopped every game thread of that core, the main one too, and with it the frame (#1580)
         kernel_host_work_begin();
         uint64_t ft0 = plat_now_ns();
+        guest_os_write_begin(b->addr, size);  // (opt tex_track: pread into read-only pages fails)
         ssize_t n = romfs_read(m, (uint8_t *)(uintptr_t)b->addr, size, off);
+        guest_os_write_end();
         perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
         if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         if (n < 0) LOG("[fs] storage read failed at %llx: %s\n", off, strerror(errno));
@@ -2724,8 +2744,10 @@ typedef struct { int fd; char path[1100]; uint8_t *patched; uint64_t patched_siz
 // read the save now, as played - before the game may load it back (after Ganon's end it does at once)
 static void save_written(const char *path) {
     size_t n = strlen(path);
-    if (n >= 13 && !strcmp(path + n - 13, "game_data.sav")) ach_game_wrote(path);
-    else if (n >= 11 && !strcmp(path + n - 11, "caption.sav") && n < 1100) {
+    if (n >= 13 && !strcmp(path + n - 13, "game_data.sav")) {
+        ach_game_wrote(path);
+        map_stamps_save_written(path);
+    } else if (n >= 11 && !strcmp(path + n - 11, "caption.sav") && n < 1100) {
         char g[1100];
         snprintf(g, sizeof g, "%.*sgame_data.sav", (int)(n - 11), path);
         if (!access(g, F_OK)) ach_game_wrote(g);
@@ -2861,7 +2883,9 @@ static void file_op(Service *s, IpcReq *req, IpcResp *resp) {
             n = 0;
         } else {
             uint64_t ft0 = plat_now_ns();
+            guest_os_write_begin(b->addr, size > 0 ? (uint64_t)size : 0);  // (opt tex_track: pread into read-only pages fails)
             n = pread(f->fd, (void *)(uintptr_t)b->addr, (size_t)size, off);
+            guest_os_write_end();
             perfcount_add(PC_FILE_READS, 1), perfcount_add(PC_FILE_NS, plat_now_ns() - ft0);
             if (n > 0) perfcount_add(PC_FILE_BYTES, (uint64_t)n);
         }
@@ -3075,6 +3099,12 @@ static void filesystem_op(Service *s, IpcReq *req, IpcResp *resp) {
                 free(f->patched);
                 f->patched = NULL;
             }
+        }
+        if (pl >= 13 && !strcmp(p + pl - 13, "game_data.sav") && !(mode & 2)) {
+            char from[1300] = "";  // (a manual checkpoint's folder: save_convert.c sc_history_read)
+            if (f->patched && fs->save_history)
+                snprintf(from, sizeof from, "%s-manual-history/%s", sp_session_save_dir(), history_play.id);
+            map_stamps_save_read(p, f->patched, f->patched_size, *from ? from : NULL);
         }
         Service *fsvc = service_new("IFile", file, f);
         fsvc->on_close = file_close;

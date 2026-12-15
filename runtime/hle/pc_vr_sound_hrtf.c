@@ -541,7 +541,7 @@ static void render_stop(uint64_t processor, const Stop *stop, uint64_t frame) {
 void pc_vr_sound_hrtf_process(Cpu *cpu, GuestFn process) {
     if (!atomic_load_explicit(&sound_active, memory_order_relaxed) ||
         g_settings.audio_output != AUDIO_OUT_HEADPHONES_3D) {
-        process(cpu);
+        GUEST_CALL(process, cpu);
         return;
     }
     const uint64_t processor = cpu->x[0], link = cpu->x[30];
@@ -555,7 +555,7 @@ void pc_vr_sound_hrtf_process(Cpu *cpu, GuestFn process) {
     const unsigned found = find_stops(processor, frame);
     uint32_t total = 0;
     if (!found || !read_u32(processor + PROCESSOR_COUNT, &total)) {
-        process(cpu);
+        GUEST_CALL(process, cpu);
         return;
     }
     for (unsigned stop = 0; stop < found; ++stop) {
@@ -564,7 +564,7 @@ void pc_vr_sound_hrtf_process(Cpu *cpu, GuestFn process) {
         uint32_t reached = 0;
         labo_guest_copy(processor + PROCESSOR_COUNT, (void *)&until, sizeof until, true);
         cpu->x[0] = processor, cpu->x[30] = link;
-        process(cpu);
+        GUEST_CALL(process, cpu);
         if (!read_u32(processor + PROCESSOR_INDEX, &reached) || reached != until) {
             // (its time ran out: the rest of the frame is not run, as the processor itself would leave it)
             labo_guest_copy(processor + PROCESSOR_COUNT, &total, sizeof total, true);
@@ -574,7 +574,7 @@ void pc_vr_sound_hrtf_process(Cpu *cpu, GuestFn process) {
     }
     labo_guest_copy(processor + PROCESSOR_COUNT, &total, sizeof total, true);
     cpu->x[0] = processor, cpu->x[30] = link;
-    process(cpu);
+    GUEST_CALL(process, cpu);
 }
 
 void pc_vr_sound_hrtf_mix(float *out, uint32_t count, uint32_t channels) {

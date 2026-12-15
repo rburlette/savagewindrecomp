@@ -83,7 +83,7 @@ static struct {
     uint16_t used_streams;
     uint16_t static_ubuf_mask[2];
     VrDynUboBindings dyn_bind[2];
-    bool has_mdp, mvec_draw, mvec_masked, in_mvec_pass, short_quad;
+    bool has_mdp, mvec_draw, mvec_masked, in_mvec_pass, short_quad, is_terrain_fb;
     uint8_t mvec_flags, mvec_ninst;
     uint8_t fbk_loop_mask, fbk_loop_count, color_write_mask;
     uint16_t mvec_vs_streams, mvec_cb_mask;
@@ -111,7 +111,8 @@ static inline void vr_emit_feedback_loop_barrier(VkCommandBuffer cb) {
         .pMemoryBarriers = &mb,
     };
     rec_CmdPipelineBarrier2(cb, &di);
-    ps.color_unsynced = 0;
+    ps.color_unsynced = pass_color_unsynced_other = 0;
+    fb_or_state = 0;
     stat_feedback_barriers++;
 }
 
@@ -254,8 +255,16 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     const uint32_t inst = (uint32_t)r->x[6] ? (uint32_t)r->x[6] : 1;
 
     VkCommandBuffer cb = vk_cmd();
+    uint64_t fb_key = 2;
     if (vr_fast_ext.fbk_loop_mask) {
-        if (ps.color_unsynced & vr_fast_ext.fbk_loop_mask) vr_emit_feedback_loop_barrier(cb);
+        if (vr_fast_ext.is_terrain_fb) fb_key = fb_or_key(0);
+        const int fb_mode = OPT_VAL(FB_BARRIER);
+        const uint8_t unsynced = fb_mode == 1 ? ps.color_unsynced
+                               : fb_mode == 2 ? pass_color_unsynced_other
+                               : fb_mode == 3 ? (uint8_t)(pass_color_unsynced_other |
+                                                          ((fb_or_state & 1) && fb_or_state == fb_key ? 0 : ps.color_unsynced))
+                                              : 0;
+        if (unsynced & vr_fast_ext.fbk_loop_mask) vr_emit_feedback_loop_barrier(cb);
         stat_feedback_loops += vr_fast_ext.fbk_loop_count;
     }
     if (vr_fast_ext.mvec_masked) mvec_masked();
@@ -296,7 +305,7 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
 
     uint32_t first_idx = 0;
     VkDeviceSize bind_off = ib_off;
-    if (ib_off % fast_draw.isz == 0 && (ib_off / fast_draw.isz) <= UINT32_MAX) {
+    if (OPT_ON(IB_FIRST_INDEX) && ib_off % fast_draw.isz == 0 && (ib_off / fast_draw.isz) + count <= 0x7FFFFFFFu) {
         first_idx = (uint32_t)(ib_off / fast_draw.isz);
         bind_off = 0;
     }
@@ -327,6 +336,11 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     }
     rec_CmdDrawIndexed(cb, count, inst, first_idx, base_vertex, base_inst);
     ps.color_unsynced |= vr_fast_ext.color_write_mask;
+    if (vr_fast_ext.fbk_loop_mask) {
+        if (ps.color_unsynced) fb_or_state = !fb_or_state || fb_or_state == fb_key ? fb_key : 2;
+    } else {
+        pass_color_unsynced_other |= vr_fast_ext.color_write_mask;
+    }
     fb_draws++;
     stat_draws++;
     draws_total++;
@@ -469,6 +483,7 @@ static inline void vr_fast_draw_arm(CmdRec *r, Prog *pr, const ShaderInfo *base_
     vr_fast_ext.short_quad = count <= 6;
     vr_fast_ext.fbk_loop_mask = fbk_loop_mask;
     vr_fast_ext.fbk_loop_count = fbk_loop_count;
+    vr_fast_ext.is_terrain_fb = fbk_loop_mask == 1u && g_cur_fs_hash == UINT64_C(0x50fc37edcd79cf02);
     vr_fast_ext.color_write_mask = color_write_mask;
     vr_fast_ext.mvec_flags = mvec_flags;
     vr_fast_ext.mvec_ninst = mvec_ninst;
@@ -706,7 +721,7 @@ typedef struct {
     uint64_t code0, code1, rt_kinds;
     Prog *pr;
     uint32_t intern_epoch, stage_mask;
-    uint8_t vlayout_id, flags;
+    uint8_t vlayout_id, flags, lean;
 } VrProgMemoEnt;
 
 static VrProgMemoEnt vr_prog_memo[VR_KEY_MEMO_SETS][VR_KEY_MEMO_WAYS];
@@ -726,11 +741,12 @@ static inline Prog *vr_prog_memo_lookup(uint32_t origin, uint32_t dmode, bool po
     const uint32_t ep = vr_intern_epoch;
     const uint64_t rtk = vr_rt_kinds_now();
     const uint8_t flags = (uint8_t)((origin == 0 ? 1u : 0u) | (dmode == 0 ? 2u : 0u) | (points ? 4u : 0u));
+    const uint8_t lean = (uint8_t)(OPT_VAL(XLATE_LEAN) & MAXWELL_LEAN_ALL);
     const unsigned set = vr_prog_memo_set(np, vlid, flags);
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
         const VrProgMemoEnt *e = &vr_prog_memo[set][w];
         if (e->pr && e->intern_epoch == ep && e->np == np && e->vlayout_id == vlid &&
-            e->flags == flags && e->rt_kinds == rtk && e->stage_mask == np->stage_mask &&
+            e->flags == flags && e->lean == lean && e->rt_kinds == rtk && e->stage_mask == np->stage_mask &&
             e->code0 == np->stages[0].code_addr && e->code1 == np->stages[1].code_addr)
             return e->pr;
     }
@@ -744,11 +760,13 @@ static inline void vr_prog_memo_store(uint32_t origin, uint32_t dmode, bool poin
     const uint32_t ep = vr_intern_epoch;
     const uint64_t rtk = vr_rt_kinds_now();
     const uint8_t flags = (uint8_t)((origin == 0 ? 1u : 0u) | (dmode == 0 ? 2u : 0u) | (points ? 4u : 0u));
+    const uint8_t lean = (uint8_t)(OPT_VAL(XLATE_LEAN) & MAXWELL_LEAN_ALL);
     const unsigned set = vr_prog_memo_set(np, vlid, flags);
     int victim = -1;
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
         const VrProgMemoEnt *e = &vr_prog_memo[set][w];
-        if (!e->pr || e->intern_epoch != ep || (e->np == np && e->vlayout_id == vlid && e->flags == flags)) {
+        if (!e->pr || e->intern_epoch != ep ||
+            (e->np == np && e->vlayout_id == vlid && e->flags == flags && e->lean == lean)) {
             victim = w;
             break;
         }
@@ -767,6 +785,7 @@ static inline void vr_prog_memo_store(uint32_t origin, uint32_t dmode, bool poin
         .stage_mask = np->stage_mask,
         .vlayout_id = vlid,
         .flags = flags,
+        .lean = lean,
     };
 }
 

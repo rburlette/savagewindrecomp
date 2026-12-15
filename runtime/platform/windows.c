@@ -403,6 +403,7 @@ void pc_vr_elevate_thread(PcVrThreadRole role) {
 }
 
 void plat_thread_elevate(void) { pc_vr_elevate_thread(PC_VR_OTHER); }
+void plat_thread_background(void) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); }
 
 // ---- process
 // Release builds are GUI-subsystem executables (no console window): stdout / stderr go to savagewind.log next to the
@@ -584,6 +585,8 @@ void plat_cpu_placement(void) {
             wine && !x ? " (Wine)" : hybrid && !x ? " (hybrid architecture)" : "");
     if (on) SetProcessAffinityMask(GetCurrentProcess(), one);
 }
+
+int plat_core_count(void) { return 0; }  // (not asked for here: the spin defaults stay as they were)
 
 int plat_cpu_count(void) {
     DWORD_PTR proc, sys;

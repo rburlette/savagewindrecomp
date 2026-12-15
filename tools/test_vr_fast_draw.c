@@ -10,6 +10,8 @@
 #include <string.h>
 
 #include "test_pc_vr_rt_log.h"
+#include "../runtime/benchopt.h"
+#include "../runtime/nvn/maxwell/shader.h"
 #include "../runtime/nvn/vulkan/exec/internal.h"
 #include "../runtime/nvn/vulkan/vr_vs_dyn.h"
 #include "../runtime/nvn/vulkan/mvec.h"
@@ -52,6 +54,21 @@ static uint64_t stat_vr_vbuf_hits, stat_vr_ftex_hits;
 static uint64_t stat_vr_stage0_calls, stat_vr_stage0_hits, stat_vr_stage1_calls, stat_vr_stage1_hits;
 static uint64_t stat_feedback_barriers, stat_feedback_loops;
 static uint64_t g_cur_fs_hash;
+static uint8_t pass_color_unsynced_other;
+static uint64_t fb_or_state;
+int g_opt[OPT_COUNT] = {
+    [OPT_IB_FIRST_INDEX] = 1,
+    [OPT_FB_BARRIER] = 3,
+    [OPT_XLATE_LEAN] = MAXWELL_LEAN_ALL,
+};
+static uint64_t fb_or_key(int ci) {
+    if (ci != 0 || g_cur_fs_hash != UINT64_C(0x50fc37edcd79cf02)) return 2;
+    const Range u = st.ubuf[1][3];
+    if (!u.addr || u.size < 0x20c) return 2;
+    uint32_t k;
+    memcpy(&k, (const uint8_t *)(uintptr_t)u.addr + 0x208, 4);
+    return 1 | (uint64_t)k << 8;
+}
 
 static struct {
     bool valid;

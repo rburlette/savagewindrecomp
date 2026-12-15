@@ -15,33 +15,37 @@ static inline bool nvn_direct_integer_draw(uint32_t op) {
     return op == CMD_DRAW_ARRAYS || op == CMD_DRAW_ELEMENTS;
 }
 
+static inline bool nvn_has_vr_tags(const CmdRec *command) {
+    return command && nvn_direct_integer_draw(command->op) && (!command->hdr || command->hdr >= sizeof(CmdRec));
+}
+
 static inline void nvn_set_eye_tag(CmdRec *command, uint64_t eye_tag) {
-    if (command && nvn_direct_integer_draw(command->op))
+    if (nvn_has_vr_tags(command))
         memcpy(&command->f[2], &eye_tag, sizeof eye_tag);
 }
 
 static inline uint64_t nvn_eye_tag(const CmdRec *command) {
     uint64_t eye_tag = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&eye_tag, &command->f[2], sizeof eye_tag);
+    if (nvn_has_vr_tags(command)) memcpy(&eye_tag, &command->f[2], sizeof eye_tag);
     return eye_tag;
 }
 
 // D088: the game UI screen that recorded an integer draw, its id + 1 (0: none; runtime/pc_vr_hud.c), in f[0]
 // bits 0..11 (a draw's s0, which nothing reads).
 static inline void nvn_set_screen_tag(CmdRec *command, uint32_t tag) {
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&command->f[0], &tag, sizeof tag);
+    if (nvn_has_vr_tags(command)) memcpy(&command->f[0], &tag, sizeof tag);
 }
 
 static inline uint32_t nvn_screen_tag(const CmdRec *command) {
     uint32_t tag = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&tag, &command->f[0], sizeof tag);
+    if (nvn_has_vr_tags(command)) memcpy(&tag, &command->f[0], sizeof tag);
     return tag & 0xfff;
 }
 
 // Rolling 4-bit capture-backdrop epoch (1..15; 0: none; runtime/pc_vr_hud.c) in the screen tag's bits 12..15.
 static inline uint32_t nvn_capture_epoch(const CmdRec *command) {
     uint32_t tag = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&tag, &command->f[0], sizeof tag);
+    if (nvn_has_vr_tags(command)) memcpy(&tag, &command->f[0], sizeof tag);
     return tag >> 12 & 0xf;
 }
 
@@ -49,7 +53,7 @@ static inline uint32_t nvn_capture_epoch(const CmdRec *command) {
 // in the screen tag's bits 16..19.
 static inline uint32_t nvn_pane_role(const CmdRec *command) {
     uint32_t tag = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&tag, &command->f[0], sizeof tag);
+    if (nvn_has_vr_tags(command)) memcpy(&tag, &command->f[0], sizeof tag);
     return tag >> 16 & 0xf;
 }
 
@@ -57,25 +61,25 @@ static inline uint32_t nvn_pane_role(const CmdRec *command) {
 // runtime/hle/pc_vr_stereo.h PC_VR_LAYER_DRAW_BITS; 0: nothing), in the screen tag's bits 20..31.
 static inline uint32_t nvn_layer_draw(const CmdRec *command) {
     uint32_t tag = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&tag, &command->f[0], sizeof tag);
+    if (nvn_has_vr_tags(command)) memcpy(&tag, &command->f[0], sizeof tag);
     return tag >> 20;
 }
 
 // D088: the marker report an integer draw's pane was positioned at (runtime/pc_vr_hud.c pc_vr_marker_drawing;
 // 0: none), in f[1] (a draw's s1, which nothing reads).
 static inline void nvn_set_marker_tag(CmdRec *command, uint32_t seq) {
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&command->f[1], &seq, sizeof seq);
+    if (nvn_has_vr_tags(command)) memcpy(&command->f[1], &seq, sizeof seq);
 }
 
 static inline uint32_t nvn_marker_tag(const CmdRec *command) {
     uint32_t seq = 0;
-    if (command && nvn_direct_integer_draw(command->op)) memcpy(&seq, &command->f[1], sizeof seq);
+    if (nvn_has_vr_tags(command)) memcpy(&seq, &command->f[1], sizeof seq);
     return seq;
 }
 
 // Called from cmdbuf.c record() to stamp PC VR tags onto recorded direct draw commands.
 static inline void pc_vr_cmdbuf_tag(CmdRec *command, uint32_t op, uint64_t cmdbuf) {
-    if (!nvn_direct_integer_draw(op)) return;
+    if (!nvn_direct_integer_draw(op) || (command->hdr && command->hdr < sizeof(CmdRec))) return;
     if (!pc_vr_enabled()) {
         memset(command->f, 0, sizeof command->f);
         return;

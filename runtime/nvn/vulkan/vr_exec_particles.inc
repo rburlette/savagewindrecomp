@@ -212,6 +212,7 @@ static void vr_particle_batch_flush(void) {
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, 0, 1, &ds, 0, NULL);
     rec_CmdDispatch(cb, 3, n, 1);
     barr.after_dispatch = true;
+    df_n = -1;
 
     stat_vr_pbatch_jobs += n;
     if (++stat_vr_pbatch_launches == 100 || (stat_vr_pbatch_launches % 5000) == 0)
@@ -292,6 +293,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     gw_check((const uint32_t[6]){0, 0, 0, 0, 0, cp->si->cbuf_mask}, false, 0, 0);
     contact_flush();
     vk_end_pass();
+    depth_twin_flush();
     VkCommandBuffer cb = vk_cmd();
 
     extern uint32_t vk_view_gen;
@@ -381,6 +383,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
             vk_full_barrier(cb);
         }
         barr.after_dispatch = true;
+        df_n = -1;
 
         vr_pbatch.cp = cp;
         vr_pbatch.cb = cb;
