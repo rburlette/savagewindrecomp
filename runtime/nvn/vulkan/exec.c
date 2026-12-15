@@ -1029,7 +1029,9 @@ void vk_translator_setup(void) {
     // same (translate.c plain_helper): RADV. SAVAGEWIND_XLATE_PLAIN_MINMAX=0 / 1: off / on with any driver.
     maxwell_lean = OPT_VAL(XLATE_LEAN) & MAXWELL_LEAN_ALL;  // (benchopt.h; SAVAGEWIND_OPT_OFF=xlate_lean: what precompilation makes too)
     const char *plain = getenv("SAVAGEWIND_XLATE_PLAIN_MINMAX");
-    maxwell_plain_minmax = plain ? atoi(plain) != 0 : drv.driverID == VK_DRIVER_ID_MESA_RADV;
+    maxwell_plain_minmax = plain ? atoi(plain) != 0 :
+        drv.driverID == VK_DRIVER_ID_MESA_RADV ||
+        (pc_vr_shader_variants() && drv.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY);
     if (maxwell_plain_minmax) LOG("[vk] translated shaders: saturate / fmin / fmax and float -> integer as the driver's own\n");
     maxwell_cbuf_flat = g_vk.scalar_block;  // (constant buffers read at a computed offset as words: translate.c flat_cbufs)
     if (maxwell_wet_fix) LOG("[vk] wet grass fix on\n");
@@ -5540,7 +5542,9 @@ static void *pipe_upgrader(void *a) {
         // A compile (not a cache hit) is followed by a pause of PIPE_WHOLE_PACE times its length: the thread takes at
         // most 1 / (1 + pace) of a core (a fifth by default) however many pipelines a new area brings.
         static int pace = -1;
-        if (pace < 0) pace = getenv("SAVAGEWIND_PIPE_WHOLE_PACE") ? atoi(getenv("SAVAGEWIND_PIPE_WHOLE_PACE")) : 4;
+        if (pace < 0)
+            pace = getenv("SAVAGEWIND_PIPE_WHOLE_PACE") ? atoi(getenv("SAVAGEWIND_PIPE_WHOLE_PACE"))
+                 : (pc_vr_enabled() && plat_core_count() > 4) ? 1 : 4;
         if (dt >= 2000000 && pace > 0) SDL_DelayNS(dt * (uint64_t)pace);
     }
     return NULL;

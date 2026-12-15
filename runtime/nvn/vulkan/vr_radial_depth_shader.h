@@ -161,8 +161,9 @@ static inline bool vr_radial_depth_parse_cut(const char *source, const char *cut
     return true;
 }
 
-// Finds the perspective varying vK whose Z component feeds `rZ = as_u(vK[2] * gl_FragCoord.w`
-// before `limit`, verifying vK is declared as an ordinary perspective `in vec4 vK;`.
+// Finds the perspective varying vK whose Z component feeds `rZ = as_u(vK[2]);` (with ipa_track)
+// or `rZ = as_u(vK[2] * gl_FragCoord.w...` before `limit`, verifying vK is declared as an
+// ordinary perspective `in vec4 vK;`.
 static inline int vr_radial_depth_find_view_varying(const char *source, const char *limit, const char *reg_z) {
     char pattern[40];
     snprintf(pattern, sizeof pattern, " %s = as_u(v", reg_z);
@@ -175,13 +176,16 @@ static inline int vr_radial_depth_find_view_varying(const char *source, const ch
     }
     if (!last_match) return -1;
 
-    int varying_index = -1, component = -1;
+    int varying_index = -1, component = -1, consumed = 0;
     const char *after_v = last_match + pattern_len;
-    if (sscanf(after_v, "%d[%d]", &varying_index, &component) != 2 || varying_index < 0 || component != 2)
+    if (sscanf(after_v, "%d[%d]%n", &varying_index, &component, &consumed) != 2 ||
+        varying_index < 0 || component != 2 || consumed <= 0)
         return -1;
-    const char *line_end = strchr(after_v, '\n');
-    const char *frag_w = strstr(after_v, " * gl_FragCoord.w");
-    if (!frag_w || (line_end && frag_w > line_end)) return -1;
+    const char *tail = after_v + consumed;
+    const char *line_end = strchr(tail, '\n');
+    const bool plain_ipa = strncmp(tail, ");", 2u) == 0;
+    const char *frag_w = strstr(tail, " * gl_FragCoord.w");
+    if (!plain_ipa && (!frag_w || (line_end && frag_w > line_end))) return -1;
 
     char decl[32];
     snprintf(decl, sizeof decl, "in vec4 v%d;\n", varying_index);

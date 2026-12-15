@@ -419,6 +419,7 @@ static void pick_device(void) {
 #ifdef __linux__
     if (g_vk.props.vendorID == 0x1002) lean_default = 2;
 #endif
+    if (pc_vr_enabled() && !lean_default) lean_default = 2;
 #ifdef _WIN32
     // Intel's last Windows drivers for its older integrated GPUs (API 1.3.215: UHD 620, UHD 10th gen) read 0x298 in
     // vkCmdBeginRendering at a 192x192 R16 terrain target (#596, #622). Off there as a likely cause, not a confirmed one.

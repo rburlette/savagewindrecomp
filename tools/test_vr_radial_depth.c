@@ -97,6 +97,40 @@ static void test_forward_shadow(void) {
     assert(strstr(info.msl, "(length(v3.xyz) > uintBitsToFloat(cb3[58][1])))"));
     free(info.msl);
 
+    // Lean ipa_track form (attr / w * w folded to plain v3[2]) must also patch.
+    const char *lean_ipa_src =
+        "#version 460\n"
+        "layout(set = 1, binding = 38) uniform sampler2DArrayShadow t6;\n"
+        "layout(location = 3) in vec4 v3;\n"
+        "void main() {\n"
+        "  r30 = as_u(v3[2]);\n"
+        "  r27 = (((((-uintBitsToFloat(r30)) > uintBitsToFloat(cb3[58][0]))) && true) ? 0xFFFFFFFFu : 0u);\n"
+        "  r0 = (((((-uintBitsToFloat(r30)) > uintBitsToFloat(cb3[58][1]))) && true) ? 0xFFFFFFFFu : 0u);\n"
+        "}\n";
+    ShaderInfo lean_info = make_shader(lean_ipa_src);
+    assert(vr_radial_depth_patch(&lean_info, VR_RADIAL_DEPTH_SHADOW_CUTS));
+    assert(vr_radial_depth_patched(&lean_info));
+    assert(strstr(lean_info.msl, "(length(v3.xyz) > uintBitsToFloat(cb3[58][0])))"));
+    assert(strstr(lean_info.msl, "(length(v3.xyz) > uintBitsToFloat(cb3[58][1])))"));
+    free(lean_info.msl);
+
+    // Divided varying (MAXWELL_LEAN_IPA_W: v3[2] / v4[3]) is not view-space Z and must be rejected.
+    const char *div_src =
+        "#version 460\n"
+        "layout(set = 1, binding = 38) uniform sampler2DArrayShadow t6;\n"
+        "layout(location = 3) in vec4 v3;\n"
+        "layout(location = 4) in vec4 v4;\n"
+        "void main() {\n"
+        "  r30 = as_u(v3[2] / v4[3]);\n"
+        "  r27 = (((((-uintBitsToFloat(r30)) > uintBitsToFloat(cb3[58][0]))) && true) ? 0xFFFFFFFFu : 0u);\n"
+        "  r0 = (((((-uintBitsToFloat(r30)) > uintBitsToFloat(cb3[58][1]))) && true) ? 0xFFFFFFFFu : 0u);\n"
+        "}\n";
+    ShaderInfo div_rejected = make_shader(div_src);
+    char *div_ptr = div_rejected.msl;
+    assert(!vr_radial_depth_patch(&div_rejected, VR_RADIAL_DEPTH_SHADOW_CUTS));
+    assert(div_rejected.msl == div_ptr && strcmp(div_rejected.msl, div_src) == 0);
+    free(div_rejected.msl);
+
     // Non-perspective varying must be rejected without modifying info->msl.
     const char *flat_src =
         "#version 460\n"

@@ -59,6 +59,7 @@ static uint64_t fb_or_state;
 int g_opt[OPT_COUNT] = {
     [OPT_IB_FIRST_INDEX] = 1,
     [OPT_FB_BARRIER] = 3,
+    [OPT_SET_BIND_ONE] = 1,
     [OPT_XLATE_LEAN] = MAXWELL_LEAN_ALL,
 };
 static uint64_t fb_or_key(int ci) {
@@ -246,7 +247,8 @@ static void vr_maybe_split_pass(void) {}
 // Recorded packet counters
 static unsigned rec_bind_sets_n, rec_push_mvec_n, rec_bind_ib_n, rec_bind_vb_n, rec_draw_n, rec_barrier_n;
 static VkDependencyFlags rec_last_barrier_flags;
-static uint32_t rec_last_dyn[32], rec_last_ndyn, rec_last_mvec_seq;
+static uint32_t rec_last_dyn[32], rec_last_ndyn, rec_last_bind_first, rec_last_bind_n, rec_last_mvec_seq;
+static VkDescriptorSet rec_last_bind_set0;
 static uint32_t rec_last_vb_first, rec_last_vb_count;
 static VkBuffer rec_last_vb_buf;
 static VkDeviceSize rec_last_vb_off;
@@ -260,8 +262,11 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo *di) {
 }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, uint32_t first,
                                uint32_t n, const VkDescriptorSet *sets, uint32_t ndyn, const uint32_t *dyn) {
-    (void)cb; (void)bp; (void)layout; (void)first; (void)n; (void)sets;
+    (void)cb; (void)bp; (void)layout;
     ++rec_bind_sets_n;
+    rec_last_bind_first = first;
+    rec_last_bind_n = n;
+    rec_last_bind_set0 = (sets && n) ? sets[0] : VK_NULL_HANDLE;
     rec_last_ndyn = ndyn;
     if (ndyn) memcpy(rec_last_dyn, dyn, ndyn * sizeof dyn[0]);
 }
@@ -345,6 +350,7 @@ int main(void) {
     dc.sets[0] = (VkDescriptorSet)(uintptr_t)0xA0u;
     dc.sets[1] = (VkDescriptorSet)(uintptr_t)0xA1u;
     dc.ndyn = 2;
+    dc.ndyn0 = 2;
     dc.dyn[0] = 0x0100u;
     dc.dyn[1] = 0x0400u;
 
@@ -370,7 +376,8 @@ int main(void) {
     CHECK(fast_draw.ubuf0_dirty == 0);
     CHECK(cbuf_calls == 1 && last_cbuf_k == 4);
     CHECK(last_gw_cbuf0 == (1u << 4));
-    CHECK(rec_bind_sets_n == 1 && rec_last_ndyn == 2);
+    CHECK(rec_bind_sets_n == 1 && rec_last_bind_first == 0 && rec_last_bind_n == 1 && rec_last_bind_set0 == dc.sets[0]);
+    CHECK(rec_last_ndyn == 2);
     CHECK(rec_last_dyn[0] == 0x0100u && rec_last_dyn[1] == 0x1800u);
     CHECK(dc.dyn[0] == 0x0100u && dc.dyn[1] == 0x1800u);
     CHECK(rec_push_mvec_n == 1 && rec_last_mvec_seq == 101);
@@ -378,6 +385,54 @@ int main(void) {
     CHECK(mock_mdp.h.ncb == 3 && mock_mdp.cb[1].addr == 0x201800ULL && mock_mdp.cb[1].slot == 4);
     CHECK(rec_draw_n == 1 && rec_last_draw_count == 480 && rec_last_draw_base == 12 && rec_last_draw_first == 0x200u);
     CHECK(fb_draws == 1 && stat_draws == 1 && cum_draws == 1 && stat_fast_draws == 1);
+
+    // 1b. OPT_SET_BIND_ONE with both stage 0 and stage 1 dynamic UBOs: single-stage and dual-stage rebinds.
+    st.ubuf[1][0] = (Range){0x400200ULL, 256};
+    pr.reuse_mask[1] = (1u << 0) << 3;
+    dc.ndyn = 3;
+    dc.ndyn0 = 2;
+    dc.dyn[2] = 0x0200u;
+    vr_vs_dyn_clear(1);
+    vr_vs_dyn_note(1, 3, mock_ubo_buf, 256);
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
+                     0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
+                     0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    // Stage 1 only changes -> rebinds only set 1 with its single dynamic offset.
+    clear_packet_counts();
+    st.ubuf[1][0] = (Range){0x400900ULL, 256};
+    fast_draw.ubuf1_dirty = 1u << 0;
+    CHECK(vr_fast_draw_try(&draw1, true));
+    CHECK(rec_bind_sets_n == 1 && rec_last_bind_first == 1 && rec_last_bind_n == 1 && rec_last_bind_set0 == dc.sets[1]);
+    CHECK(rec_last_ndyn == 1 && rec_last_dyn[0] == 0x0900u);
+    CHECK(dc.dyn[0] == 0x0100u && dc.dyn[1] == 0x1800u && dc.dyn[2] == 0x0900u);
+    // Both stage 0 and stage 1 change -> rebinds sets 0..1 together.
+    clear_packet_counts();
+    st.ubuf[0][1] = (Range){0x201C00ULL, 256};
+    st.ubuf[1][0] = (Range){0x400A00ULL, 256};
+    fast_draw.ubuf0_dirty = 1u << 1;
+    fast_draw.ubuf1_dirty = 1u << 0;
+    CHECK(vr_fast_draw_try(&draw1, true));
+    CHECK(rec_bind_sets_n == 1 && rec_last_bind_first == 0 && rec_last_bind_n == 2 && rec_last_bind_set0 == dc.sets[0]);
+    CHECK(rec_last_ndyn == 3 && rec_last_dyn[1] == 0x1C00u && rec_last_dyn[2] == 0x0A00u);
+    // With OPT_SET_BIND_ONE off, single-stage change binds both sets.
+    g_opt[OPT_SET_BIND_ONE] = 0;
+    clear_packet_counts();
+    st.ubuf[1][0] = (Range){0x400B00ULL, 256};
+    fast_draw.ubuf1_dirty = 1u << 0;
+    CHECK(vr_fast_draw_try(&draw1, true));
+    CHECK(rec_bind_sets_n == 1 && rec_last_bind_first == 0 && rec_last_bind_n == 2 && rec_last_ndyn == 3);
+    g_opt[OPT_SET_BIND_ONE] = 1;
+    // Restore original stage-0-only state for subsequent checks.
+    pr.reuse_mask[1] = 0;
+    dc.ndyn = 2;
+    dc.ndyn0 = 2;
+    vr_vs_dyn_clear(1);
+    st.ubuf[0][1] = (Range){0x201800ULL, 256};
+    dc.dyn[1] = 0x1800u;
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, true, true, false, false,
+                     0x99887766ULL, init_skey, 0x1u, 0, 0, NULL,
+                     0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    fb_draws = stat_draws = draws_total = cum_draws = stat_fast_draws = 1;
 
     // 2. Direct vertex buffer stream update (stream 0 changes address) + mvec skey refresh.
     clear_packet_counts();

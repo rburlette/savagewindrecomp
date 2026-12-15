@@ -117,6 +117,19 @@ static inline void vr_emit_feedback_loop_barrier(VkCommandBuffer cb) {
 }
 
 static uint32_t vr_fast_sampler_gen;
+static inline void vr_fast_bind_sets(VkCommandBuffer cb, uint8_t rebind_mask, const uint32_t *new_dyn) {
+    const uint32_t n_vs_dyn = (uint32_t)__builtin_popcount(vr_fast_ext.dyn_bind[0].mask);
+    if (OPT_ON(SET_BIND_ONE) && dc.ndyn0 == n_vs_dyn && dc.ndyn0 <= dc.ndyn && rebind_mask != 3u) {
+        if (rebind_mask == 1u)
+            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.layout, 0, 1, &dc.sets[0], dc.ndyn0, new_dyn);
+        else
+            rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.layout, 1, 1, &dc.sets[1],
+                                      dc.ndyn - dc.ndyn0, new_dyn + dc.ndyn0);
+    } else {
+        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.layout, 0, 2, dc.sets, dc.ndyn, new_dyn);
+    }
+}
+
 static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     if (!indexed || !fast_draw.valid || dc.epoch != dyn_epoch || dc.layout != vr_fast_ext.layout ||
         vr_fast_sampler_gen != vr_sampler_generation() ||
@@ -140,7 +153,7 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     const uint16_t udirty0 = fast_draw.ubuf0_dirty & vr_fast_ext.dyn_bind[0].mask;
     const uint16_t udirty1 = fast_draw.ubuf1_dirty & vr_fast_ext.dyn_bind[1].mask;
     uint32_t new_dyn[32];
-    bool rebind_sets = false;
+    uint8_t rebind_sets = 0;
     if (udirty0 || udirty1) {
         const uint32_t cbufs[6] = {(uint32_t)udirty0 << 3, (uint32_t)udirty1 << 3, 0, 0, 0, 0};
         gw_check(cbufs, false, 0, 0);
@@ -179,7 +192,7 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
                 }
                 if (new_dyn[dyn_idx] != (uint32_t)b.offset) {
                     new_dyn[dyn_idx] = (uint32_t)b.offset;
-                    rebind_sets = true;
+                    rebind_sets |= (uint8_t)(1u << stage);
                 }
             }
         }
@@ -269,7 +282,7 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
     }
     if (vr_fast_ext.mvec_masked) mvec_masked();
     if (rebind_sets) {
-        rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dc.layout, 0, 2, dc.sets, dc.ndyn, new_dyn);
+        vr_fast_bind_sets(cb, rebind_sets, new_dyn);
         memcpy(dc.dyn, new_dyn, (size_t)dc.ndyn * sizeof new_dyn[0]);
     }
     if (mdp) {
