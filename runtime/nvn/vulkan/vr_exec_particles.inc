@@ -5,9 +5,6 @@
 #define VR_PARTICLE_BATCH_MAX 64u
 #define VR_PARTICLE_CB0_VEC4S 64u
 #define VR_PARTICLE_CB0_BYTES (VR_PARTICLE_CB0_VEC4S * 16u)
-#define VR_PARTICLE_XLATE_ID  0xe6bb3532c469b304ull
-#define VR_PARTICLE_GLSL_LEN  103131u
-#define VR_PARTICLE_GLSL_HMIX 0x4891a36ef3c4c028ull
 
 // Verifies that the reflected compute descriptor bindings match the exact 8 bindings
 // (CB0, CB1, GMem, GSnap, t0..t3) written by vr_particle_batch_flush().
@@ -28,29 +25,49 @@ static bool vr_particle_bindings_ok(const VkBindingInfo *binds, int nbinds) {
     return seen == 0xFFu;
 }
 
-// Rewrites only the audited particle update GLSL so each workgroup slice gl_WorkGroupID.y reads its own CB0 block.
+// Rewrites a 1D-workgroup compute GLSL so each workgroup slice gl_WorkGroupID.y reads its own 1 KB CB0 block.
+// Verifies structurally that the shader only indexes gl_WorkGroupID.x (never .y/.z/NumWorkGroups/GlobalInvocationID)
+// and declares a single 1 KB CB0 uniform block (either std140 uvec4[64] or scalar uint[256]).
 static char *vr_particle_patch_glsl(const char *source, uint32_t batch_cap) {
     if (!source || batch_cap < 2 || batch_cap > VR_PARTICLE_BATCH_MAX) return NULL;
-    if (strlen(source) != VR_PARTICLE_GLSL_LEN ||
-        hmix(1469598103934665603ull, source, VR_PARTICLE_GLSL_LEN) != VR_PARTICLE_GLSL_HMIX)
+    if (strstr(source, "gl_NumWorkGroups") || strstr(source, "gl_GlobalInvocationID"))
         return NULL;
-    if (strstr(source, "gl_WorkGroupID.y") || strstr(source, "gl_WorkGroupID.z") ||
-        strstr(source, "gl_NumWorkGroups") || strstr(source, "gl_GlobalInvocationID"))
-        return NULL;
-    static const char target[] = "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n";
-    const size_t tlen = sizeof(target) - 1;
-    const char *pos = strstr(source, target);
+    for (const char *wg = strstr(source, "gl_WorkGroupID"); wg; wg = strstr(wg + 14, "gl_WorkGroupID")) {
+        if (wg[14] != '.' || wg[15] != 'x' ||
+            (wg[16] >= 'a' && wg[16] <= 'z') || (wg[16] >= 'A' && wg[16] <= 'Z') ||
+            (wg[16] >= '0' && wg[16] <= '9') || wg[16] == '_')
+            return NULL;
+    }
+    static const char target_v4[] = "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n";
+    static const char target_u32[] = "layout(scalar, set = 0, binding = 0) uniform CB0w { uint cb0w[256]; };\n";
+    const char *target = target_v4;
+    size_t tlen = sizeof(target_v4) - 1;
+    bool is_u32 = false;
+    const char *pos = strstr(source, target_v4);
+    if (!pos) {
+        target = target_u32;
+        tlen = sizeof(target_u32) - 1;
+        is_u32 = true;
+        pos = strstr(source, target_u32);
+    }
     if (!pos || strstr(pos + tlen, "uniform CB0")) return NULL;
+    (void)target;
 
-    char repl[160];
-    const int rlen = snprintf(repl, sizeof repl,
-                              "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 vr_cb0_[%u][64]; };\n"
-                              "#define cb0 vr_cb0_[gl_WorkGroupID.y]\n",
-                              batch_cap);
+    char repl[180];
+    const int rlen = is_u32
+        ? snprintf(repl, sizeof repl,
+                   "layout(scalar, set = 0, binding = 0) uniform CB0w { uint vr_cb0w_[%u][256]; };\n"
+                   "#define cb0w vr_cb0w_[gl_WorkGroupID.y]\n",
+                   batch_cap)
+        : snprintf(repl, sizeof repl,
+                   "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 vr_cb0_[%u][64]; };\n"
+                   "#define cb0 vr_cb0_[gl_WorkGroupID.y]\n",
+                   batch_cap);
     if (rlen <= 0 || (size_t)rlen >= sizeof repl) return NULL;
 
+    const size_t slen = strlen(source);
     const size_t prefix = (size_t)(pos - source);
-    const size_t suffix = VR_PARTICLE_GLSL_LEN - prefix - tlen;
+    const size_t suffix = slen - prefix - tlen;
     char *out = malloc(prefix + (size_t)rlen + suffix + 1);
     if (!out) return NULL;
     memcpy(out, source, prefix);
@@ -65,7 +82,6 @@ static void vr_particle_cs_make(CsBuild *c) {
     if (!pc_vr_enabled() || !c || !c->si || !c->si->msl || !c->layout ||
         c->local[0] != 32 || c->local[1] != 1 || c->local[2] != 1 ||
         maxwell_gmem_bda || maxwell_gmem_split || !maxwell_gmem_snap ||
-        vk_translate_id(c->si) != VR_PARTICLE_XLATE_ID ||
         c->si->cbuf_mask != 0x3 || c->si->ntex != 4 || !c->si->uses_gmem || !c->si->writes_gmem ||
         !vr_particle_bindings_ok(c->binds, c->nbinds))
         return;

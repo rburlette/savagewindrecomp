@@ -59,12 +59,6 @@ static uint32_t vr_sampler_generation(void) { return 7; }
 uint64_t vk_pending_seq(void) { return mock_seq; }
 VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0xBEEFu; }
 
-static uint64_t mock_hmix_result = 0x4891a36ef3c4c028ull;
-static uint64_t hmix(uint64_t h, const void *p, size_t n) {
-    (void)h; (void)p; (void)n;
-    return mock_hmix_result;
-}
-
 static uint8_t transient_mem[256 * 1024];
 static uint64_t transient_off;
 static VkBuffer mock_transient_buf = (VkBuffer)(uintptr_t)0x3333u;
@@ -205,25 +199,35 @@ int main(void) {
     CHECK(!vr_particle_bindings_ok(binds, 8));
     binds[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 
-    // 2. GLSL CB0 patcher: rewrites exact audited 103131-byte source, rejects mismatched hash or gl_WorkGroupID.y.
-    char *fake_src = malloc(VR_PARTICLE_GLSL_LEN + 1);
-    CHECK(fake_src != NULL);
-    static const char hdr[] =
+    // 2. GLSL CB0 patcher: rewrites std140 CB0 and scalar CB0w sources; rejects gl_WorkGroupID.y/.xy/NumWorkGroups.
+    static const char src_v4[] =
         "#version 460\n"
         "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
         "void main() { uint r41 = gl_WorkGroupID.x; }\n";
-    memcpy(fake_src, hdr, sizeof(hdr) - 1);
-    memset(fake_src + sizeof(hdr) - 1, ' ', VR_PARTICLE_GLSL_LEN - (sizeof(hdr) - 1));
-    fake_src[VR_PARTICLE_GLSL_LEN] = '\0';
-    char *patched = vr_particle_patch_glsl(fake_src, 64);
+    char *patched = vr_particle_patch_glsl(src_v4, 64);
     CHECK(patched != NULL);
     CHECK(strstr(patched, "uniform CB0 { uvec4 vr_cb0_[64][64]; };\n#define cb0 vr_cb0_[gl_WorkGroupID.y]\n") != NULL);
     free(patched);
 
-    mock_hmix_result = 0x1234ULL;
-    CHECK(vr_particle_patch_glsl(fake_src, 64) == NULL);
-    mock_hmix_result = VR_PARTICLE_GLSL_HMIX;
-    free(fake_src);
+    static const char src_u32[] =
+        "#version 460\n"
+        "layout(scalar, set = 0, binding = 0) uniform CB0w { uint cb0w[256]; };\n"
+        "void main() { uint r41 = gl_WorkGroupID.x; }\n";
+    patched = vr_particle_patch_glsl(src_u32, 64);
+    CHECK(patched != NULL);
+    CHECK(strstr(patched, "uniform CB0w { uint vr_cb0w_[64][256]; };\n#define cb0w vr_cb0w_[gl_WorkGroupID.y]\n") != NULL);
+    free(patched);
+
+    static const char bad_wgy[] =
+        "#version 460\n"
+        "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
+        "void main() { uint r41 = gl_WorkGroupID.y; }\n";
+    CHECK(vr_particle_patch_glsl(bad_wgy, 64) == NULL);
+    static const char bad_swiz[] =
+        "#version 460\n"
+        "layout(std140, set = 0, binding = 0) uniform CB0 { uvec4 cb0[64]; };\n"
+        "void main() { uvec2 r41 = gl_WorkGroupID.xy; }\n";
+    CHECK(vr_particle_patch_glsl(bad_swiz, 64) == NULL);
 
     // 3. Coalesce 57 ascending 3x1x1 dispatches into a single vkCmdDispatch(3, 57, 1).
     vr_particle_batch_reset();
