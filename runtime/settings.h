@@ -169,10 +169,12 @@ typedef struct {
     bool disable_keyboard;     // Controls: ignore keyboard gameplay inputs for controller-only play (hle/input.c)
     int gpu;             // Vulkan adapter index from the startup log; -1: automatic (restart required)
     bool quick_replace_chests;  // native full-inventory replacement when opening chests (1.9.0)
+    bool equip_armor_sets;     // offer Equip Set in the armor inventory
     bool quick_replace_ground;  // native full-inventory replacement for loose/ground equipment (1.9.0)
     int day_cycle_length; // multiple of the original 24-minute day/night cycle
     int rain_frequency, storm_frequency;  // FORECAST_*
     int rain_intensity;                   // RAIN_*
+    bool show_durability;  // equipment durability numbers in the inventory and Quick Replace (pc_cursor.c); a key hides them
     bool quick_drop;      // native dropping from the quick equipment selector
     bool quick_sort;      // native sorting in the quick equipment selector
     bool menu_wrap;      // the game's menus wrap around: past the last button to the first (runtime/menu_wrap.c)
@@ -187,6 +189,7 @@ typedef struct {
     bool manual_reward_claim;  // claim unlocked achievement rewards manually from the Achievements tab (achievements_rewards.c)
     bool achievement_rewards; // Options > Gameplay > Achievement rewards: some achievements reward the player.
     bool autosave_achievements; // Options > Gameplay > Autosave after an achievement (achievements_autosave.c, #1275)
+    bool ach_pause_on_cheats;   // Options > Gameplay > Pause achievements when cheats are used (#1561)
     bool dpad_move;      // the d-pad (and arrow keys) also act as the left stick while it is at rest
     bool stick_cam_on;   // Controls > Controller camera speed: stick_cam_x and _y apply (off: the game's own speed)
     int stick_cam_x, stick_cam_y;  // the right stick's camera speed, left and right / up and down, percent of the game's
@@ -332,6 +335,7 @@ typedef struct {
     bool health_regen;       // Link's hearts slowly refill over time after taking damage (rupees.c rt_hearts_tick)
     bool show_health;        // show Link's numeric health on screen in play (menu.mm, rupees.c)
     bool enemy_hp_numbers;   // show the HP numbers the Champion's Tunic adds without wearing it (assists.c)
+    bool korok_sensor;       // offer undiscovered Koroks as a Sheikah Sensor target
     bool no_fall_damage;     // Link takes no fall damage (assists.c)
     int game_speed;          // gameplay speed percent (50..200, 100 = normal)
     bool one_hit_kill;       // whatever else takes damage loses all its life at once

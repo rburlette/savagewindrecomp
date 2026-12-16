@@ -20,6 +20,38 @@ def _word(gen, a):
     return struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
 
 
+def _korok_radar_begin(gen, a):
+    assert _word(gen, a) == 0xb9405c08  # ldr w8, [x0, #0x5c]
+    return ('{ extern void rt_korok_radar_restore(uint64_t); rt_korok_radar_restore(c->x[0]); '
+            'c->x[8] = LD32(c->x[0] + 0x5c); }')
+
+
+def _korok_panel_focus(gen, a):
+    assert _word(gen, a) == _sub_sp(0x80)
+    return ('{ extern _Bool rt_korok_panel_focus(Cpu *); if (rt_korok_panel_focus(c)) return; '
+            'c->sp -= 0x80; }')
+
+
+def _korok_panel_select(gen, a):
+    assert _word(gen, a) == 0xa9bc7bfd  # stp x29, x30, [sp, #-0x40]!
+    return ('{ extern void rt_korok_panel_select(Cpu *); rt_korok_panel_select(c); '
+            'c->sp -= 0x40; ST64(c->sp, c->x[29]); ST64(c->sp + 8, c->x[30]); }')
+
+
+def _korok_radar_update(gen, a):
+    assert _word(gen, a) == 0x9400016e
+    target = a + 0x16e * 4
+    return ('{ extern void rt_korok_radar_update(Cpu *, uint64_t); '
+            f'c->x[30] = {a + 4:#x}ull; rt_korok_radar_update(c, {target:#x}ull); }}')
+
+
+def _korok_search_found(gen, a):
+    # These branches set the detection bit but leave the mask's target vector alone.
+    assert _word(gen, a) == 0x39012268
+    return ('{ extern void rt_korok_search_found(uint64_t, uint64_t); '
+            'ST8(c->x[19] + 0x48, c->x[8]); rt_korok_search_found(c->x[19], c->x[21]); }')
+
+
 def _dialogue_fast_tick(gen, a):
     # fmadd s0, s1, s0, s2 accumulates the text writer's rate times the game
     # update step. Only the active conversation's text gets twice the rate.
@@ -493,7 +525,9 @@ def _title_msg(gen, a):
     assert _word(gen, a) == _sub_sp(0x40), hex(_word(gen, a))
     title = gen.sites['title_msg_file']
     return ('{ extern int rt_title_msg(uint64_t, uint64_t); '
-            f'if (c->x[0] == {title:#x}ull && rt_title_msg(c->x[1], c->x[2])) {{ c->x[0] = 0; return; }} '
+            'extern _Bool rt_korok_message(uint64_t, uint64_t, uint64_t); '
+            f'if ((c->x[0] == {title:#x}ull && rt_title_msg(c->x[1], c->x[2])) || '
+            'rt_korok_message(c->x[0], c->x[1], c->x[2])) { c->x[0] = 0; return; } '
             'c->sp -= 0x40; }'
             f'  /* {a:#x}: sub sp, sp, #0x40 (message lookup) */')
 
@@ -1175,6 +1209,32 @@ def _cam_pitch_aim(gen, a):
     return ('{ extern uint32_t rt_cam_pitch_scale(uint32_t, uint32_t); '
             f'c->v[1] = rt_cam_pitch_scale(LD32(c->x[8]), LD32(LD64(c->x[19] + {lng:#x}))); }}'
             f'  /* {a:#x}: ldr s1, [x8] (camera: latStickScale) */')
+
+
+# CameraAiming (the bow, its zoom, the scope) keeps its direction as the eye and the point it looks at. The scope's point
+# is 0.1 m from the eye, so in world coordinates (a float there has steps of 0.12 or 0.24 mm) the direction comes in
+# steps of 0.07 or 0.14 degrees; worse, each frame the camera reads its angles back from those two points and adds the
+# frame's turn, so a turn smaller than a step is lost. At 30 fps a frame's turn was above most steps; at 60 or 120 it
+# isn't, and the scope moved in jumps. The runtime keeps the offset the camera computed, before it is added to the
+# point (rt_aim_offset), and gives it back for the next frame's angles (rt_aim_angles) and for the view (rt_lookat).
+
+def _aim_angles(gen, a):
+    w = _word(gen, a)
+    assert w >> 26 == 0x25, hex(w)  # bl <a vector's length and angles>: x0 = where to, x1 = eye - at
+    t = a + sext(w & 0x3FFFFFF, 26) * 4
+    return (f'{{ extern void f_{t:x}(Cpu *); extern void rt_aim_angles(uint64_t, uint64_t); '
+            f'rt_aim_angles(c->x[20], c->x[1]); c->x[30] = {a + 4:#x}ull; f_{t:x}(c); }}'
+            f'  /* {a:#x}: bl {t:#x} (CameraAiming: its angles from eye - at) */')
+
+
+def _aim_offset(gen, a):
+    w = _word(gen, a)
+    assert w >> 26 == 0x25, hex(w)  # bl <the vector of a length and angles>: s0, s1, s2 = eye - at
+    t = a + sext(w & 0x3FFFFFF, 26) * 4
+    return (f'{{ extern void f_{t:x}(Cpu *); extern void rt_aim_offset(uint32_t, uint32_t, uint32_t); '
+            f'c->x[30] = {a + 4:#x}ull; f_{t:x}(c); '
+            'rt_aim_offset((uint32_t)c->v[0], (uint32_t)c->v[1], (uint32_t)c->v[2]); }'
+            f'  /* {a:#x}: bl {t:#x} (CameraAiming: eye - at from its angles) */')
 
 
 # The game's Camera X-axis / Y-axis options (Inverted) are applied by the cameras' controller (the one the camera
@@ -2041,6 +2101,46 @@ def _camera_leave(gen, a):
             f'  /* {a:#x}: ldr x0, [x8] (Camera::leave: clear pending crouch state) */')
 
 
+
+# The armor popup has a native three-row layout for other items. On armor its
+# middle row becomes Equip Set. Keep the usual Equip/Remove and Cancel answers.
+def _equip_set_open(gen, a):
+    assert _word(gen, a) == 0xd63f0100  # blr x8
+    return ('{ extern void rt_equip_set_open(Cpu *, uint64_t); extern void rt_equip_set_enable(Cpu *); '
+            'rt_equip_set_open(c, c->x[19]); '
+            f'c->pc = c->x[8]; c->x[30] = {a + 4:#x}ull; rt_dispatch(c); rt_equip_set_enable(c); }}')
+
+
+def _equip_set_layout(gen, a):
+    assert _word(gen, a) == 0x5400022c  # b.gt to two-row layout
+    target = gen.lift(a).target
+    return ('{ extern int rt_equip_set_menu(uint64_t); '
+            f'if (COND_GT(c) && !rt_equip_set_menu(c->x[19])) goto L_{target:x}; }}')
+
+
+def _equip_set_text(gen, a):
+    w = _word(gen, a)
+    assert w in (0x9400b0a6, 0x9400af1e)
+    dest = gen.lift(a).target
+    return (f'{{ extern void f_{dest:x}(Cpu *); extern int rt_equip_set_menu(uint64_t); '
+            'extern void rt_equip_set_text(uint64_t); '
+            'if (rt_equip_set_menu(c->x[19])) rt_equip_set_text(c->x[2]); '
+            f'c->x[30] = {a + 4:#x}ull; f_{dest:x}(c); }}')
+
+
+def _equip_set_choose(gen, a):
+    assert _word(gen, a) == 0xb9404688  # ldr w8, [x20, #0x44]
+    return ('{ extern void rt_equip_set_choose(uint64_t, uint32_t); '
+            'c->x[8] = LD32(c->x[20] + 0x44); rt_equip_set_choose(c->x[19], c->x[8]); }')
+
+
+def _equip_set_answer(gen, a):
+    assert _word(gen, a) == 0x9400627c
+    dest = gen.lift(a).target
+    return (f'{{ extern void f_{dest:x}(Cpu *); extern void rt_equip_set_answer(Cpu *, uint64_t); '
+            f'c->x[30] = {a + 4:#x}ull; f_{dest:x}(c); rt_equip_set_answer(c, c->x[19]); }}')
+
+
 PATCHES = {
     'silent_link': _silent_link,
     'enemy_hp_numbers': _enemy_hp_numbers,
@@ -2080,6 +2180,8 @@ PATCHES = {
     'quick_sort_enter': _quick_sort_enter,
     'quick_sort_menu': _quick_sort_menu,
     'lookat_update': _lookat_update,
+    'aim_angles': _aim_angles,
+    'aim_offset': _aim_offset,
     'pc_map_focus': _pc_map_focus(False),
     'pc_map_focus_target': _pc_map_focus(True),
     'pc_map_focus_now': _pc_map_focus(True),
@@ -2108,11 +2210,24 @@ PATCHES = {
     'opt_back_call': _opt_back,
     'dialogue_fast_tick': _dialogue_fast_tick,
     'dialogue_reveal': _dialogue_reveal,
+    'equip_set_open': _equip_set_open,
+    'equip_set_layout_equip': _equip_set_layout,
+    'equip_set_layout_remove': _equip_set_layout,
+    'equip_set_text_equip': _equip_set_text,
+    'equip_set_text_remove': _equip_set_text,
+    'equip_set_choose': _equip_set_choose,
+    'equip_set_answer': _equip_set_answer,
     'dialog_texts': _dialog_texts,
     'dialog_back': _dialog_back,
     'title_update': _title_tick,
     'title_button': _title_event,
     'pause_button': _pause_button,
+    'korok_radar_begin': _korok_radar_begin,
+    'korok_panel_focus': _korok_panel_focus,
+    'korok_panel_select': _korok_panel_select,
+    'korok_radar_update': _korok_radar_update,
+    'korok_search_npc': _korok_search_found,
+    'korok_search_linked': _korok_search_found,
     'native_history_tick': _native_history_tick,
     'native_history_open': _native_history_open,
     'native_history_pick': _native_history_pick,

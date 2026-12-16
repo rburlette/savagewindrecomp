@@ -62,6 +62,19 @@ PAD_QUERY = ('a9be7bfd a9014ff4 910003fd 7100a43f 90000008/9f00001f 91000108/ffc
 OPT_TWO_SITES = ('opt_two_redraw', 'opt_two_select', 'opt_two_state', 'opt_two_decide', 'opt_two_after', 'opt_two_row_state', 'opt_two_update_control', 'opt_two_initial_control', 'opt_two_left', 'opt_two_right', 'opt_two_text', 'opt_two_help', 'opt_two_pane_calc')
 
 SITES = [
+
+    # Inventory's armor popup: the two equip/remove builders share the three-row button layout.
+    Site('equip_set_open', 'code', 'f95b2663 f9427108 d63f0100 aa1303e0 a9414ff4 a8c27bfd 17fffc86', 2),
+    Site('equip_set_layout_equip', 'code', '5400000c/ff00001f 71000b1f 54000000/ff00001f 1e231000 d63f0100 d2800bc9 5286db88 2a1f03e0 f2c00b89 f8286a69 94000000/fc000000 2a0003f6', 0),
+    Site('equip_set_layout_remove', 'code', '5400000c/ff00001f 71000b1f 54000000/ff00001f 1e231000 d63f0100 d2800bc9 5286db88 2a1f03e0 f2c00b89 f8286a69 94000000/fc000000 2a0003f5', 0),
+    Site('equip_set_text_equip', 'code', 'd10203a2 a93c63a8 94000000/fc000000 90000000/9f00001f 91266000 d10183a1 d10203a2 94000000/fc000000 f95b3a60', 2),
+    Site('equip_set_text_remove', 'code', '9100c3e2 a90067e8 94000000/fc000000 90000000/9f00001f 91266000 910043e1 9100c3e2 94000000/fc000000 f95b3a60', 2),
+    Site('equip_set_choose', 'code', 'b9404688 51016508 7100191f 54000008/ff00001f d0004409 9109a129 1000008a 3868692b', 0),
+    Site('equip_set_answer', 'code', '94000000/fc000000 36000000/fff8001f 94000000/fc000000 51000c08 7100251f 54000008/ff00001f f00044c9 9106e929', 2),
+    Site('inventory_preview_owner', 'ref', '90000008/9f00001f 91000108/ffc003ff f9400114 b4000014/ff00001f f95b1660 94000000/fc000000 b81fc3a0 d10013a1 aa1403e0', 1),
+    Site('inventory_equip_preview', 'code', 'a9be7bfd a9014ff4 910003fd 90000008/9f00001f aa0003f4 f9453d08 aa0103f3 f9400100 94000000/fc000000 b4000000/ff00001f b9401a60', 0),
+    Site('pouch_equip_armor', 'code', 'a9bd7bfd a90157f6 a9024ff4 910003fd 9100a013 aa0003f4 2a0203f5 aa1303e0 2a0103f6', 0),
+    Site('armor_series', 'code', '90000003/9f00001f 90000002/9f00001f 91173c42 f9422c63 52800024 14000000/fc000000 f0002c42 910f5042', 0),
     # Text writer's elapsed-time accumulation (dialogue Fast multiplier).
     Site('dialogue_fast_tick', 'code', '1f000820 bd404a6a bd005660 f9401a68 2a1503f6 2a1503fb 1e204148 8b354515', 0),
     # While MessageDialog is revealing text, the native fast-reveal path is gated by a button.
@@ -378,6 +391,10 @@ SITES = [
     # CameraAiming (the bow, its zoom, the scope): the load of its latStickScale for the vertical part
     Site('cam_pitch_aim', 'code', 'f9400268/ffc003ff 1e200923 910083e0 910063a1 bd400101 1e210860 bd4057e1 1e210809',
          4),
+    # CameraAiming again (tools/patches.py _aim_angles, _aim_offset; runtime/hle/freecam.c): its calls that turn eye - at
+    # into angles and the new angles into eye - at
+    Site('aim_angles', 'code', '94000000/fc000000 f85b43a8 9101c3e0 3901c3ff f9003fff 390203ff f81a83a8 b85bc3a8', 0),
+    Site('aim_offset', 'code', '94000000/fc000000 bd486e83 1e202863 bd487280 bd487684 1e242842 1e212801 bd086283', 0),
     # ... and CameraAiming2's (the camera for a held item)
     Site('cam_pitch_item', 'code', '94000000/fc000000 1e20400b 94000000/fc000000 f9400268/ffc003ff 1e200960 bd400101 '
          '90000008/9f00001f 1e210800', 5),
@@ -804,6 +821,17 @@ SITES = [
     # Linkle) gives index 0xff: both read past their arrays (SWMMPlus #8)
     Site('mat_texture_get', 'call', '94000000/fc000000 39400308 f8687a69 f100013f 9a890009 b4000009/ff00001f f94002ca d1006301', 0),
     Site('mat_texture_override', 'code', '39400308 f8687a69 f100013f 9a890009 b4000009/ff00001f f94002ca d1006301 d10013a2', 1),
+    # Radar target evaluation and the Korok Mask's live actor search (Switch 1.9.0).
+    Site('korok_radar_begin', 'code', 'b9405c08 7100011f 5400004d d65f03c0 d10303ff 6d0433ed f90043f9', 0),
+    Site('korok_panel_focus', 'code', 'd10203ff a9067bfd a9074ff4 910183fd b9410408 52800029 7100191f 1ac82128', 0),
+    Site('korok_panel_select', 'code', '54000060 d65f03c0 14000088 14000001 a9bc7bfd a9015ff8 a90257f6 a9034ff4 910003fd f9409413 aa0103f5 aa0003f4', 4),
+    Site('korok_panel_set_text', 'call', '910023e1 910063e2 a900d7f6 f9401100 9402ca9a f940ca68 f00042a1 9137b821', 4),
+    Site('korok_panel_messages', 'ref', 'b0008240 9124c000 910023e1 a900a3f6 910063e2 9402ca6c f940ca68', 1),
+    Site('korok_slate_state', 'ref', '2a1f03f5 b0008228 913be108 f9400100 97fee956 6b0002bf 54000080', 2),
+    Site('korok_radar_update', 'code', '1e212000 1a9fd7e1 aa1303e0 9400016e 91030260 97e8c892 f9006a60', 3),
+    Site('korok_search', 'code', '9000b348 91062108 f9400108 b4002c68 d10483ff fd005be8 a90c7bfd', 0),
+    Site('korok_search_npc', 'code', '54ffe6c8 52800028 39012268 f943e6a8 f9402108 b4ffe628 f9402d18', 2),
+    Site('korok_search_linked', 'code', '3707d360 52800028 39012268 17fffe98 aa1a03fc 3607d2cc 17fffff5', 2),
     Site('main_data', 'data', '', 0),
     Site('main_end', 'end', '', 0),
 ]
@@ -815,6 +843,11 @@ SITES = [
 # second group it turns it without the game's camera inversion options. Without the pause System page's sites it
 # has no Achievements button (Achievements are still in Options).
 OPTIONAL_GROUPS = [
+    ('equip_set_open', 'equip_set_layout_equip', 'equip_set_layout_remove', 'equip_set_text_equip',
+     'equip_set_text_remove', 'equip_set_choose', 'equip_set_answer', 'pouch_equip_armor', 'armor_series',
+     'inventory_equip_preview', 'inventory_preview_owner'),
+    ('korok_radar_begin', 'korok_radar_update', 'korok_search', 'korok_search_npc', 'korok_search_linked',
+     'korok_panel_focus', 'korok_panel_select', 'korok_panel_set_text', 'korok_panel_messages', 'korok_slate_state'),
     ('native_history_tick', 'native_history_focus', 'native_history_mode', 'native_history_open',
      'native_history_pick', 'native_history_button', 'native_history_accept'),
     ('history_pause_poll', 'history_title_update', 'history_slot_info', 'history_save_manager', 'history_dialog_row',
@@ -863,6 +896,7 @@ OPTIONAL_GROUPS = [
     ('pc_cursor_manager', 'pc_cursor_activate', 'pc_pane_bounds'),
     ('menu_wrap', 'ui_control_layer'),  # (without them the menus stop at their ends, as in the game)
     ('cam_stick', 'cam_pitch_chase', 'cam_pitch_surf', 'cam_pitch_wakeboard', 'cam_pitch_aim', 'cam_pitch_item'),
+    ('aim_angles', 'aim_offset'),  # (without them the scope turns in steps at high frame rates)
     ('cam_reverse_x', 'cam_reverse_y'),
     ('pause_button', 'msg_find', 'pause_upgrade_offer', 'pause_upgrade_owned', 'pause_upgrade_text'),
     ('cam_stick_end',),  # (Controls > Controller camera speed: without it the setting does nothing)
@@ -978,6 +1012,17 @@ KNOWN = {
         'quick_drop_tick': 0x7000e68168,
         'quick_drop_actor_call': 0x7001223f50,
         'player_drop_forbidden': 0x7000cc0334,
+        'equip_set_open': 0x7000e409ac,
+        'equip_set_layout_equip': 0x7000e5835c,
+        'equip_set_layout_remove': 0x7000e58984,
+        'equip_set_text_equip': 0x7000e586a8,
+        'equip_set_text_remove': 0x7000e58cc8,
+        'equip_set_choose': 0x7000e59984,
+        'equip_set_answer': 0x7000e40a28,
+        'pouch_equip_armor': 0x7000d96fd8,
+        'inventory_equip_preview': 0x7000e3c2d0,
+        'inventory_preview_owner': 0x7001e15fb8,
+        'armor_series': 0x700108d000,
         'actor_info_lookup': 0x700108dc0c,
         'actor_info_has_tag': 0x700108e7a0,
         'pouch_discard': 0x7000d9784c,
@@ -1145,6 +1190,8 @@ KNOWN = {
         'cam_pitch_surf': 0x7000c1a52c,
         'cam_pitch_wakeboard': 0x7000c22104,
         'cam_pitch_aim': 0x7000bf0bfc,
+        'aim_angles': 0x7000bf096c,
+        'aim_offset': 0x7000bf118c,
         'cam_pitch_item': 0x7000bf2c0c,
         'cam_reverse_x': 0x7000d17024,
         'cam_reverse_y': 0x7000d1703c,
@@ -1368,6 +1415,21 @@ def compile_pattern(p):
     return re.compile(b''.join(parts), re.DOTALL)
 
 
+def fixed_run(p):
+    """(bytes, offset) of the longest run of words without masked bits in a pattern; (b'', 0) when it has none"""
+    best, at, run, start = b'', 0, b'', 0
+    for i, (v, m) in enumerate(parse_pattern(p)):
+        if m != 0xFFFFFFFF:
+            run = b''
+            continue
+        if not run:
+            start = 4 * i
+        run += struct.pack('<I', v)
+        if len(run) > len(best):
+            best, at = run, start
+    return best, at
+
+
 # ------------------------------------------------------------------ a main module
 
 class Main:
@@ -1382,15 +1444,28 @@ class Main:
     def find(self, pattern, limit=2):
         """Addresses (word-aligned, in .text) where the pattern matches; at most `limit`."""
         rx, out, pos = compile_pattern(pattern), [], 0
+        key, off = fixed_run(pattern)
         while len(out) < limit:
-            m = rx.search(self.text, pos)
-            if not m:
-                break
-            if m.start() % 4:
-                pos = m.start() + 1
-                continue
-            out.append(self.base + self.text_off + m.start())
-            pos = m.start() + 4
+            # (the longest run of whole words looked for first: the regular expression alone over the 30 MB of code
+            # took a third of the setup's "Reading the game code", #1551)
+            if key:
+                hit = self.text.find(key, pos + off)
+                if hit < 0:
+                    break
+                start = hit - off
+                if start % 4 or not rx.match(self.text, start):
+                    pos = start + 1
+                    continue
+            else:
+                m = rx.search(self.text, pos)
+                if not m:
+                    break
+                start = m.start()
+                if start % 4:
+                    pos = start + 1
+                    continue
+            out.append(self.base + self.text_off + start)
+            pos = start + 4
         return out
 
     def target(self, kind, a):
