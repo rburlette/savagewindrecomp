@@ -104,6 +104,7 @@ static bool hidden_tri_overlaps_visible(const double htri[3][2], const XrMaskAre
 }
 
 #define VR_LENS_MAX_RING 96u
+#define VR_LENS_MAX_HULL_IN 256u
 #define VR_LENS_OUTER_MAX_VERTS 12u
 static bool lens_fov_valid(const float fov[4]);
 static uint32_t lens_extract_boundary_ring(const XrMaskArea *area, uint16_t *ring_out);
@@ -447,8 +448,8 @@ static bool lens_line_intersect(const double a[2], const double b[2], const doub
 // (in y-up (u, 1-v) coordinates). Guarantees every input vertex remains inside or on the boundary.
 static uint32_t lens_outer_enclosing_poly(const double (*in_pts)[2], uint32_t in_n, uint32_t max_verts,
                                           double (*out_pts)[2]) {
-    if (in_n < 3u || in_n > VR_LENS_MAX_RING || max_verts < 4u) return 0;
-    double sorted[VR_LENS_MAX_RING][2];
+    if (in_n < 3u || in_n > VR_LENS_MAX_HULL_IN || max_verts < 4u) return 0;
+    double sorted[VR_LENS_MAX_HULL_IN][2];
     memcpy(sorted, in_pts, in_n * sizeof sorted[0]);
     for (uint32_t i = 1u; i < in_n; ++i) {
         const double kx = sorted[i][0], ky = sorted[i][1];
@@ -461,7 +462,7 @@ static uint32_t lens_outer_enclosing_poly(const double (*in_pts)[2], uint32_t in
         sorted[j][0] = kx;
         sorted[j][1] = ky;
     }
-    double hull[VR_LENS_MAX_RING * 2u][2];
+    double hull[VR_LENS_MAX_HULL_IN * 2u][2];
     uint32_t k = 0;
     for (uint32_t i = 0; i < in_n; ++i) {
         while (k >= 2u && mask_cross2(hull[k - 2u], hull[k - 1u], sorted[i]) <= 1e-12) --k;
@@ -477,7 +478,7 @@ static uint32_t lens_outer_enclosing_poly(const double (*in_pts)[2], uint32_t in
         ++k;
     }
     uint32_t n = k > 0u ? k - 1u : 0u;
-    if (n < 3u || n > VR_LENS_MAX_RING) return 0;
+    if (n < 3u || n > VR_LENS_MAX_HULL_IN) return 0;
     // Greedily merge edges by intersecting adjacent lines outward until n <= max_verts.
     while (n > max_verts) {
         double best_area = 1e30, best_x[2] = {0, 0};
@@ -511,6 +512,7 @@ static uint32_t lens_outer_enclosing_poly(const double (*in_pts)[2], uint32_t in
         }
         --n;
     }
+    if (n > VR_LENS_MAX_RING) return 0;
     memcpy(out_pts, hull, n * sizeof out_pts[0]);
     return n;
 }
@@ -542,55 +544,63 @@ static void lens_uv_centroid(const XrMaskArea *area, const float fov_tangents[4]
     }
 }
 
-static uint32_t lens_copy_ccw_indices(const XrMaskArea *area, uint16_t *indices) {
-    uint32_t out_indices = 0;
-    for (uint32_t i = 0; i + 2 < area->index_count; i += 3) {
-        const uint32_t a = area->indices[i], b = area->indices[i + 1], c = area->indices[i + 2];
-        if (a >= area->vertex_count || b >= area->vertex_count || c >= area->vertex_count) continue;
-        const float *pa = &area->tangents_xy[2 * a], *pb = &area->tangents_xy[2 * b], *pc = &area->tangents_xy[2 * c];
-        const double htri[3][2] = {{pa[0], pa[1]}, {pb[0], pb[1]}, {pc[0], pc[1]}};
-        const bool clockwise = mask_cross2(htri[0], htri[1], htri[2]) < 0;
-        indices[out_indices++] = (uint16_t)a;
-        indices[out_indices++] = (uint16_t)(clockwise ? c : b);
-        indices[out_indices++] = (uint16_t)(clockwise ? b : c);
-    }
-    return out_indices;
-}
-
-// Builds the padded enclosing polygon in y-up (u, 1-v) space for padded game/post HAM passes.
-// For multi-triangle meshes (>= 6 tris), produces a tight <=12-vertex outer convex polygon (<=10 MWT triangles,
-// strictly enclosing 100% of the 1.008x-padded visible ring while cutting quad-helper edges by ~70%).
+// Builds the padded enclosing convex polygon in y-up (u, 1-v) space for padded game/post HAM passes.
+// Uses the extracted boundary ring when available, otherwise the convex hull of all referenced vertices scaled
+// about the area centroid, and explicitly verifies containment of every unscaled vertex. Returns 0 if containment
+// cannot be verified (callers then fall back conservatively to the full-screen quad).
 static uint32_t lens_build_padded_poly(const XrMaskArea *area, const float fov_tangents[4],
                                        double (*uv_yup_out)[2], uint16_t *indices_out, uint32_t *index_count_out) {
+    if (!area || !area->tangents_xy || !area->indices) return 0;
     float cu = 0.5f, cv = 0.5f;
     lens_uv_centroid(area, fov_tangents, &cu, &cv);
     const double span_x = (double)fov_tangents[1] - (double)fov_tangents[0];
     const double span_y = (double)fov_tangents[2] - (double)fov_tangents[3];
-    uint16_t ring[VR_LENS_MAX_RING];
-    const uint32_t ring_n = lens_extract_boundary_ring(area, ring);
-    if (ring_n >= 4u) {
-        double scaled[VR_LENS_MAX_RING][2];
-        for (uint32_t i = 0; i < ring_n; ++i) {
-            const uint32_t vi = ring[i];
-            const double u = ((double)area->tangents_xy[2 * vi] - (double)fov_tangents[0]) / span_x;
-            const double v = ((double)fov_tangents[2] - (double)area->tangents_xy[2 * vi + 1]) / span_y;
-            const double su = (double)cu + (u - (double)cu) * (double)VR_LENS_HAM_PAD_SCALE;
-            const double sv = (double)cv + (v - (double)cv) * (double)VR_LENS_HAM_PAD_SCALE;
-            scaled[i][0] = su;
-            scaled[i][1] = 1.0 - sv;
-        }
-        const uint32_t outer_n = lens_outer_enclosing_poly(scaled, ring_n, VR_LENS_OUTER_MAX_VERTS, uv_yup_out);
-        if (outer_n >= 3u) {
-            uint16_t identity[VR_LENS_MAX_RING];
-            for (uint32_t i = 0; i < outer_n; ++i) identity[i] = (uint16_t)i;
-            const uint32_t ic = lens_triangulate_mwt(uv_yup_out, outer_n, identity, indices_out);
-            if (ic >= 3u) {
-                *index_count_out = ic;
-                return outer_n;
+    uint16_t verts[VR_LENS_MAX_HULL_IN];
+    uint32_t n_pts = lens_extract_boundary_ring(area, verts);
+    if (n_pts < 4u) {
+        n_pts = 0;
+        for (uint32_t i = 0; i + 2u < area->index_count; i += 3u) {
+            const uint32_t tri[3] = {area->indices[i], area->indices[i + 1u], area->indices[i + 2u]};
+            if (tri[0] >= area->vertex_count || tri[1] >= area->vertex_count || tri[2] >= area->vertex_count) continue;
+            for (unsigned k = 0; k < 3u; ++k) {
+                bool dup = false;
+                for (uint32_t j = 0; j < n_pts; ++j) {
+                    if (verts[j] == (uint16_t)tri[k]) { dup = true; break; }
+                }
+                if (dup) continue;
+                if (n_pts >= VR_LENS_MAX_HULL_IN) return 0;
+                verts[n_pts++] = (uint16_t)tri[k];
             }
         }
     }
-    return 0;
+    if (n_pts < 3u) return 0;
+    double orig[VR_LENS_MAX_HULL_IN][2], scaled[VR_LENS_MAX_HULL_IN][2];
+    for (uint32_t i = 0; i < n_pts; ++i) {
+        const uint32_t vi = verts[i];
+        const double u = ((double)area->tangents_xy[2 * vi] - (double)fov_tangents[0]) / span_x;
+        const double v = ((double)fov_tangents[2] - (double)area->tangents_xy[2 * vi + 1]) / span_y;
+        const double su = (double)cu + (u - (double)cu) * (double)VR_LENS_HAM_PAD_SCALE;
+        const double sv = (double)cv + (v - (double)cv) * (double)VR_LENS_HAM_PAD_SCALE;
+        orig[i][0] = u;
+        orig[i][1] = 1.0 - v;
+        scaled[i][0] = su;
+        scaled[i][1] = 1.0 - sv;
+    }
+    const uint32_t outer_n = lens_outer_enclosing_poly(scaled, n_pts, VR_LENS_OUTER_MAX_VERTS, uv_yup_out);
+    if (outer_n < 3u) return 0;
+    for (uint32_t e = 0; e < outer_n; ++e) {
+        const double *a = uv_yup_out[e], *b = uv_yup_out[(e + 1u) % outer_n];
+        if (mask_cross2(a, b, uv_yup_out[(e + 2u) % outer_n]) <= 1e-12) return 0;
+        for (uint32_t i = 0; i < n_pts; ++i) {
+            if (mask_cross2(a, b, orig[i]) < -1e-6) return 0;
+        }
+    }
+    uint16_t identity[VR_LENS_MAX_RING];
+    for (uint32_t i = 0; i < outer_n; ++i) identity[i] = (uint16_t)i;
+    const uint32_t ic = lens_triangulate_mwt(uv_yup_out, outer_n, identity, indices_out);
+    if (ic < 3u) return 0;
+    *index_count_out = ic;
+    return outer_n;
 }
 
 static const VrLensPaddedMesh *lens_padded_mesh(unsigned eye, const XrMaskArea *area, const float fov_tangents[4]) {
@@ -608,8 +618,8 @@ static const VrLensPaddedMesh *lens_padded_mesh(unsigned eye, const XrMaskArea *
     uint16_t outer_idx[VR_LENS_MAX_RING * 3u];
     uint32_t outer_ic = 0;
     const uint32_t outer_n = lens_build_padded_poly(area, fov_tangents, outer_uv, outer_idx, &outer_ic);
-    const uint32_t vcount = outer_n ? outer_n : area->vertex_count;
-    const uint32_t icount = outer_n ? outer_ic : area->index_count;
+    const uint32_t vcount = outer_n ? outer_n : 4u;
+    const uint32_t icount = outer_n ? outer_ic : 6u;
 
     VrLensVertex *vertices = realloc(mesh->vertices, vcount * sizeof *vertices);
     if (vertices) mesh->vertices = vertices;
@@ -625,18 +635,10 @@ static const VrLensPaddedMesh *lens_padded_mesh(unsigned eye, const XrMaskArea *
         memcpy(indices, outer_idx, outer_ic * sizeof *indices);
         mesh->index_count = outer_ic;
     } else {
-        float cu = 0.5f, cv = 0.5f;
-        lens_uv_centroid(area, fov_tangents, &cu, &cv);
-        const float span_x = fov_tangents[1] - fov_tangents[0];
-        const float span_y = fov_tangents[2] - fov_tangents[3];
-        for (uint32_t i = 0; i < area->vertex_count; ++i) {
-            const float u = (area->tangents_xy[2 * i] - fov_tangents[0]) / span_x;
-            const float v = (fov_tangents[2] - area->tangents_xy[2 * i + 1]) / span_y;
-            const float su = cu + (u - cu) * VR_LENS_HAM_PAD_SCALE;
-            const float sv = cv + (v - cv) * VR_LENS_HAM_PAD_SCALE;
-            vertices[i] = (VrLensVertex){{su - 0.5f, 0.5f - sv}, {0, 0, 0, 1}, {su, sv}};
-        }
-        mesh->index_count = lens_copy_ccw_indices(area, indices);
+        // Conservative full-screen quad fallback when containment of an arbitrary mesh cannot be verified.
+        memcpy(vertices, lens_rectangle_vertices, sizeof lens_rectangle_vertices);
+        memcpy(indices, lens_rectangle_indices, sizeof lens_rectangle_indices);
+        mesh->index_count = 6u;
     }
     mesh->area = area;
     memcpy(mesh->fov_tangents, fov_tangents, sizeof mesh->fov_tangents);
@@ -661,8 +663,8 @@ static const VrLensPostMesh *lens_post_mesh(unsigned eye, const XrMaskArea *area
     uint16_t outer_idx[VR_LENS_MAX_RING * 3u];
     uint32_t outer_ic = 0;
     const uint32_t outer_n = lens_build_padded_poly(area, fov_tangents, outer_uv, outer_idx, &outer_ic);
-    const uint32_t vcount = outer_n ? outer_n : area->vertex_count;
-    const uint32_t icount = outer_n ? outer_ic : area->index_count;
+    const uint32_t vcount = outer_n ? outer_n : 4u;
+    const uint32_t icount = outer_n ? outer_ic : 6u;
 
     VrLensPostVertex *vertices = realloc(mesh->vertices, vcount * sizeof *vertices);
     if (vertices) mesh->vertices = vertices;
@@ -678,18 +680,13 @@ static const VrLensPostMesh *lens_post_mesh(unsigned eye, const XrMaskArea *area
         memcpy(indices, outer_idx, outer_ic * sizeof *indices);
         mesh->index_count = outer_ic;
     } else {
-        float cu = 0.5f, cv = 0.5f;
-        lens_uv_centroid(area, fov_tangents, &cu, &cv);
-        const float span_x = fov_tangents[1] - fov_tangents[0];
-        const float span_y = fov_tangents[2] - fov_tangents[3];
-        for (uint32_t i = 0; i < area->vertex_count; ++i) {
-            const float u = (area->tangents_xy[2 * i] - fov_tangents[0]) / span_x;
-            const float v = (fov_tangents[2] - area->tangents_xy[2 * i + 1]) / span_y;
-            const float su = cu + (u - cu) * VR_LENS_HAM_PAD_SCALE;
-            const float sv = cv + (v - cv) * VR_LENS_HAM_PAD_SCALE;
-            vertices[i] = (VrLensPostVertex){{su * 2.0f - 1.0f, sv * 2.0f - 1.0f}};
-        }
-        mesh->index_count = lens_copy_ccw_indices(area, indices);
+        // Conservative full-screen quad fallback when containment of an arbitrary mesh cannot be verified.
+        static const VrLensPostVertex full_quad[4] = {
+            {{-1.0f, -1.0f}}, {{1.0f, -1.0f}}, {{-1.0f, 1.0f}}, {{1.0f, 1.0f}},
+        };
+        memcpy(vertices, full_quad, sizeof full_quad);
+        memcpy(indices, lens_rectangle_indices, sizeof lens_rectangle_indices);
+        mesh->index_count = 6u;
     }
     mesh->area = area;
     memcpy(mesh->fov_tangents, fov_tangents, sizeof mesh->fov_tangents);

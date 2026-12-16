@@ -2601,11 +2601,12 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                        "  return ((i & 2u) == 0u) ? v.xy : v.zw;\n}\n"
                        "uvec4 GLD4(uint i) {\n"
                        "  if (i < 0x%xu) return gmem_.q[i >> 2];\n"
-                       "  return gsnap_.q[min((i - 0x%xu) >> 2, uint(gsnap_.q.length()) - 1u)];\n}\n"
-                       "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
-                       "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
-                       "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n",
+                       "  return gsnap_.q[min((i - 0x%xu) >> 2, uint(gsnap_.q.length()) - 1u)];\n}\n",
                    set, GSNAP_BUFFER_INDEX, gw, gw, gw, gw, gw, gw);
+                if (c->uses_gmem_store)
+                    sp(&s, "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
+                           "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
+                           "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n");
             } else {
                 sp(&s, "layout(std430, set = %d, binding = %d) readonly buffer GSnap { uint w[]; } gsnap_;\n", set, GSNAP_BUFFER_INDEX);
                 sp(&s, "uint GLD(uint i) {\n"
@@ -2623,10 +2624,11 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
             sp(&s, "#define GLD(i) GLD0(i)\n");
             if (v32) {
                 sp(&s, "uvec2 GLD2(uint i) { return ((i & 2u) == 0u) ? gmem_.q[i >> 2].xy : gmem_.q[i >> 2].zw; }\n"
-                       "#define GLD4(i) gmem_.q[(i) >> 2]\n"
-                       "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
-                       "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
-                       "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n");
+                       "#define GLD4(i) gmem_.q[(i) >> 2]\n");
+                if (c->uses_gmem_store)
+                    sp(&s, "#define GST(i, v) { uint gi_ = (i); gmem_.q[gi_ >> 2][gi_ & 3u] = (v); }\n"
+                           "void GST2(uint i, uint a, uint b) { if ((i & 2u) == 0u) gmem_.q[i >> 2].xy = uvec2(a, b); else gmem_.q[i >> 2].zw = uvec2(a, b); }\n"
+                           "#define GST4(i, v) { gmem_.q[(i) >> 2] = (v); }\n");
             } else if (split)
                 sp(&s, "#define GST(i, v) { uint gi_ = (i); if (gi_ < GSPLIT) gmem_.w[gi_] = (v); else gmem2_.w[gi_ - GSPLIT] = (v); }\n");
             else if (maxwell_gmem_bda)

@@ -190,6 +190,11 @@ static void test_rejections(void) {
     q = base; q.ds_test = 1u; CHECK(!vr_fs_ham_classify(&q, &a));
     q = base; q.vp[0] = 10.0f; CHECK(!vr_fs_ham_classify(&q, &a));
     q = base; q.vp[2] = 400.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[2] = 792.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[2] = 1600.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[3] = 891.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[3] = 1800.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[2] = 799.5f; q.vp[3] = 900.5f; CHECK(vr_fs_ham_classify(&q, &a));
     q = base; q.scissor[2] = 700; CHECK(!vr_fs_ham_classify(&q, &a));
 
     // down_depth-specific rejections.
@@ -209,6 +214,8 @@ static void test_rejections(void) {
     q = base; q.depth_rs_group = 0u; CHECK(!vr_fs_ham_classify(&q, &a));
     q = base; q.depth_ok = false; CHECK(!vr_fs_ham_classify(&q, &a));
     q = base; q.ds_func = 3u; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[2] = 792.0f; CHECK(!vr_fs_ham_classify(&q, &a));
+    q = base; q.vp[2] = 1600.0f; CHECK(!vr_fs_ham_classify(&q, &a));
     q = base; q.scissor[0] = 4; CHECK(!vr_fs_ham_classify(&q, &a));
 }
 

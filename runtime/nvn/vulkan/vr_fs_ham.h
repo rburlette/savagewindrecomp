@@ -150,8 +150,11 @@ static inline bool vr_fs_ham_classify(const VrFsHamQuery *q, VrFsHamAction *out)
     }
 
     if (!rt_w || !rt_h) return false;
+    const float vp_w_diff = q->vp[2] - (float)rt_w;
+    const float vp_h_diff = q->vp[3] - (float)rt_h;
     if (q->vp[0] != 0.0f || q->vp[1] != 0.0f ||
-        q->vp[2] < (float)rt_w * 0.99f || q->vp[3] < (float)rt_h * 0.99f)
+        vp_w_diff < -1.0f || vp_w_diff > 1.0f ||
+        vp_h_diff < -1.0f || vp_h_diff > 1.0f)
         return false;
     if (q->scissor[0] > 0 || q->scissor[1] > 0 ||
         (int64_t)q->scissor[0] + (int64_t)q->scissor[2] < (int64_t)rt_w ||

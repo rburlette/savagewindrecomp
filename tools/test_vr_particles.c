@@ -59,9 +59,10 @@ static uint32_t vr_sampler_generation(void) { return 7; }
 uint64_t vk_pending_seq(void) { return mock_seq; }
 VkCommandBuffer vk_cmd(void) { return (VkCommandBuffer)(uintptr_t)0xBEEFu; }
 
-static uint8_t transient_mem[512 * 1024];
+static uint8_t transient_mem[4 * 1024 * 1024];
 static uint64_t transient_off;
 static VkBuffer mock_transient_buf = (VkBuffer)(uintptr_t)0x3333u;
+static bool mock_gsnap_variable = false;
 
 VkSpan vk_transient(uint64_t size, uint64_t align) {
     transient_off = (transient_off + align - 1) & ~(align - 1);
@@ -102,8 +103,23 @@ static void ck_mark(VkCommandBuffer cb, const char *s, uint32_t a, uint32_t b, u
 void dl_note(const char *fmt, ...) { (void)fmt; }
 
 void gsnap_cs_prepare(const ShaderInfo *si) {
-    (void)si;
     memset(&gsnap_cs, 0, sizeof gsnap_cs);
+    if (mock_gsnap_variable) {
+        const uint32_t read = (si->cbuf_rows_all & 1u) ? 0xffffu
+            : (uint32_t)(si->cbuf_rows[0][0] >> 0x21) & 0xffffu;
+        uint64_t total = 0;
+        for (int i = 0; i < 16; i++) {
+            if (!(read & (1u << i)) || !st.ubuf[5][i].addr || !st.ubuf[5][i].size) continue;
+            uint64_t sz = st.ubuf[5][i].size > 0x10000u ? 0x10000u : st.ubuf[5][i].size;
+            gsnap_cs.addr[i] = HEAP_BASE + gmem_size + total;
+            total += (sz + 15u) & ~15ull;
+        }
+        if (total) {
+            VkSpan sp = vk_transient(total, 256);
+            gsnap_cs.bi = (VkDescriptorBufferInfo){sp.buf, sp.off, total};
+        }
+        return;
+    }
     VkSpan sp = vk_transient(0x400, 256);
     const int slots[5] = {5, 6, 7, 8, 12};
     for (int k = 0; k < 5; k++) {
@@ -361,6 +377,84 @@ int main(void) {
     vr_particle_batch_flush();
     CHECK(dispatch_n == 2);
     CHECK(stat_dispatches == 58 + 9 + 1 + 2 + 2 && stat_chain_barriers >= 3);
+
+    // 7. GSnap span must never exceed GSNAP_CS_SPAN (1 MiB), including alignment gaps.
+    //    16 x 64 KiB == GSNAP_CS_SPAN coalesces into 1 dispatch; job 17 flushes first and starts a new batch.
+    mock_gsnap_variable = true;
+    vr_particle_batch_reset();
+    reset_counters();
+    memset(st.ubuf[5], 0, sizeof st.ubuf[5]);
+    si.cbuf_rows[0][0] = (1ull << 38) | (1ull << 49);  // ubuf[5] + sbuf[0]
+    st.ubuf[5][5] = (Range){HEAP_BASE + 0x80000ULL, 65536};
+    for (unsigned j = 0; j < 16; j++) {
+        set_job_sbufs(HEAP_BASE + 0x700000ULL + (uint64_t)j * 0x10000ULL, 1);
+        CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    }
+    CHECK(vr_pbatch.n == 16 && dispatch_n == 0);
+    CHECK(vr_pbatch.gsnap_end - vr_pbatch.gsnap_base == GSNAP_CS_SPAN);
+    // Job 17 pushes span to 1 MiB + 64 KiB -> must flush jobs 1..16 before queueing job 17!
+    set_job_sbufs(HEAP_BASE + 0x700000ULL + 16u * 0x10000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    CHECK(dispatch_n == 1 && last_dx == 16 && last_gsnap_bi.range == GSNAP_CS_SPAN && vr_pbatch.n == 1);
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 2 && last_dx == 1 && last_gsnap_bi.range == 65536u);
+
+    // One 256-byte aligned gap pushing proposed end past GSNAP_CS_SPAN must also flush before accepting.
+    vr_particle_batch_reset();
+    reset_counters();
+    st.ubuf[5][5] = (Range){HEAP_BASE + 0x80000ULL, 65536};
+    for (unsigned j = 0; j < 15; j++) {
+        set_job_sbufs(HEAP_BASE + 0x900000ULL + (uint64_t)j * 0x10000ULL, 1);
+        CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    }
+    st.ubuf[5][5].size = 65280u;  // 64 KiB - 256 B -> span == GSNAP_CS_SPAN - 256
+    set_job_sbufs(HEAP_BASE + 0x900000ULL + 15u * 0x10000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    CHECK(vr_pbatch.n == 16 && dispatch_n == 0 && vr_pbatch.gsnap_end - vr_pbatch.gsnap_base == GSNAP_CS_SPAN - 256u);
+    (void)vk_transient(256u, 256u);  // 256 B intervening gap brings next offset to GSNAP_CS_SPAN
+    st.ubuf[5][5].size = 256u;       // span including gap == GSNAP_CS_SPAN + 256 -> must flush!
+    set_job_sbufs(HEAP_BASE + 0x900000ULL + 16u * 0x10000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    CHECK(dispatch_n == 1 && last_gsnap_bi.range == GSNAP_CS_SPAN - 256u && vr_pbatch.n == 1);
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 2 && last_gsnap_bi.range == 256u);
+
+    // 8. Uniform slot 15 (CB0 row 48) must be validated and packed; addressed zero-size uniform must be rejected.
+    vr_particle_batch_reset();
+    reset_counters();
+    si.cbuf_rows[0][0] = (1ull << 38) | (1ull << 48) | (1ull << 49);
+    st.ubuf[5][5] = (Range){HEAP_BASE + 0x80000ULL, 512};
+    st.ubuf[5][15] = (Range){HEAP_BASE + 0x1a0000ULL, 256};
+    set_job_sbufs(HEAP_BASE + 0xB00000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    const uint64_t expected_u15_0 = gsnap_cs.addr[15];
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 1);
+    const uint32_t *row48 = ((const uint32_t *)(transient_mem + last_cb0_bi.offset)) + 4 * 48;
+    CHECK((((uint64_t)row48[1] << 32) | row48[0]) == expected_u15_0 && row48[2] == 256u);
+
+    // Batched (2 jobs): both jobs' row 48 carry snapped addresses shifted by their GSnap delta.
+    reset_counters();
+    set_job_sbufs(HEAP_BASE + 0xB10000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    const uint64_t base_off = vr_pbatch.gsnap_base;
+    const uint64_t j0_u15 = gsnap_cs.addr[15];
+    set_job_sbufs(HEAP_BASE + 0xB20000ULL, 1);
+    CHECK(vr_particle_batch_try(&cp, 1, 1, 1));
+    const uint64_t j1_u15 = gsnap_cs.addr[15] + (gsnap_cs.bi.offset - base_off);
+    vr_particle_batch_flush();
+    CHECK(dispatch_n == 1 && last_pipe == cp.vr_batch_pipe);
+    const uint32_t *b_cb0 = (const uint32_t *)(transient_mem + last_cb0_bi.offset);
+    CHECK((((uint64_t)b_cb0[0 * 256 + 48 * 4 + 1] << 32) | b_cb0[0 * 256 + 48 * 4 + 0]) == j0_u15);
+    CHECK(b_cb0[0 * 256 + 48 * 4 + 2] == 256u);
+    CHECK((((uint64_t)b_cb0[1 * 256 + 48 * 4 + 1] << 32) | b_cb0[1 * 256 + 48 * 4 + 0]) == j1_u15);
+    CHECK(b_cb0[1 * 256 + 48 * 4 + 2] == 256u);
+
+    // Addressed uniform with zero/unknown size is unbounded and must be rejected.
+    st.ubuf[5][15] = (Range){HEAP_BASE + 0x1a0000ULL, 0};
+    set_job_sbufs(HEAP_BASE + 0xB30000ULL, 1);
+    CHECK(!vr_particle_batch_try(&cp, 1, 1, 1));
+    mock_gsnap_variable = false;
 
     printf("test_vr_particles: %u checks OK\n", checks);
     return 0;

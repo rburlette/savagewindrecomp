@@ -308,7 +308,56 @@ static void clear_packet_counts(void) {
     mock_masked_calls = 0;
 }
 
-int main(void) {
+static void run_no_obj_fast_checks(void) {
+#ifdef _WIN32
+    _putenv("SAVAGEWIND_PC_VR_NO_OBJ_FAST=1");
+#else
+    setenv("SAVAGEWIND_PC_VR_NO_OBJ_FAST", "1", 1);
+#endif
+    vr_exec_fast_reset();
+    NvnDescPool spool = {.count = 16}, tpool = {.count = 64};
+    ShaderInfo base_vi = {.cbuf_mask = (1u << 3), .cbuf_size = {[3] = 256}};
+    ShaderInfo fi = {.ntex = 0, .out_mask = 0xFu};
+    Prog pr = {.vi = &base_vi, .fi = &fi, .layout = (VkPipelineLayout)(uintptr_t)0x5555u, .reuse_mask = {1u << 3, 0}};
+    memset(&st, 0, sizeof st);
+    st.spool = &spool;
+    st.tpool = &tpool;
+    st.nstream = 2;
+    st.stream[0][0] = 32;
+    st.vbuf[0] = (Range){0x100000ULL, 4096};
+    ps.open = true;
+    ps.mvec = -1;
+    dc.epoch = dyn_epoch;
+    dc.layout = pr.layout;
+    dc.sets[0] = (VkDescriptorSet)(uintptr_t)0xA0u;
+    dc.sets[1] = (VkDescriptorSet)(uintptr_t)0xA1u;
+    CmdRec arm_rec = {.x = {4, 1, 360, 0x300000ULL, 0, 0, 1}};
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, false, false, false, false,
+                     0, 0, 0, 0, 0, NULL, 0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    CHECK(fast_draw.valid);
+
+    // Changing an unused stream (stream 2) stays on fast path cleanly.
+    clear_packet_counts();
+    fast_draw.vbuf_dirty = 1u << 2;
+    CmdRec draw_ok = {.x = {4, 1, 360, 0x300400ULL, 0, 0, 1}};
+    CHECK(vr_fast_draw_try(&draw_ok, true));
+    CHECK(fast_draw.valid && rec_bind_vb_n == 0 && rec_draw_n == 1);
+
+    // Changing a used stream (stream 0) in NO_OBJ_FAST=1 mode MUST disarm instead of drawing stale geometry!
+    clear_packet_counts();
+    st.vbuf[0] = (Range){0x502000ULL, 8192};
+    vbuf_slot_gen[0]++;
+    fast_draw.vbuf_dirty = 1u << 0;
+    CHECK(!vr_fast_draw_try(&draw_ok, true));
+    CHECK(!fast_draw.valid && rec_bind_vb_n == 0 && rec_draw_n == 0);
+    printf("test_vr_fast_draw (--no-obj-fast): %u checks OK\n", checks);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--no-obj-fast")) {
+        run_no_obj_fast_checks();
+        return 0;
+    }
     vr_exec_fast_reset();
     TexBackend scene_tb = {.rs_group = 1, .scalable = true, .feedback_ok = true, .feedback_seen = true};
     NvnTexture scene_rt = {.width = 1600, .height = 900, .backend = &scene_tb};
@@ -692,6 +741,59 @@ int main(void) {
     ndyn = 0;
     VkDescriptorSet vs2 = vr_stage0_set(&pr, sl0, &mvec_prog_vi, dyn, &ndyn);
     CHECK(vs2 != vs0 && stage_set_calls[0] == 2);
+
+    // 13. Upscaled shadows (drw.sdw_fix.s > 1): vr_stage1_set records sdw_fix so vr_fast_draw_arm disarms even
+    //     after exec.c clears drw.sdw_fix.s = 0 before arming.
+    drw.sdw_fix.s = 2.0f;
+    ndyn = 0;
+    (void)vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_a, dyn, &ndyn);
+    drw.sdw_fix.s = 0.0f;  // simulates exec.c resetting drw.sdw_fix.s right after vr_stage1_set
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, false, false, false, false,
+                     0, 0, 0, 0, 0, NULL, 0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    CHECK(!fast_draw.valid);
+    // Next draw with drw.sdw_fix.s == 0 arms cleanly again.
+    ndyn = 0;
+    (void)vr_stage1_set(&pr, sl1, &fi, rs0, tint, fii_a, dyn, &ndyn);
+    vr_fast_draw_arm(&arm_rec, &pr, &base_vi, 0x1u, true, true, false, false, false, false, false,
+                     0, 0, 0, 0, 0, NULL, 0, -1, true, true, false, 4, VK_INDEX_TYPE_UINT16, 360);
+    CHECK(fast_draw.valid);
+
+    // 14. Program memo mixes vlid into the set index (no 1-set collapse) and keeps distinct rt_kinds resident.
+    vr_exec_fast_reset();
+    NvnProgram np_mix = {.stage_mask = 3, .stages = {[0] = {.code_addr = 0x11110000ULL}, [1] = {.code_addr = 0x22220000ULL}}};
+    st.program = &np_mix;
+    int seen_sets[VR_KEY_MEMO_SETS] = {0}, used_sets = 0;
+    for (int i = 1; i <= VR_VLAYOUT_MAX; i++) {
+        const unsigned s = vr_prog_memo_set(&np_mix, (uint8_t)i, 1);
+        if (!seen_sets[s]++) used_sets++;
+    }
+    CHECK(used_sets > 64);
+    Prog pr_rot[5] = {0};
+    st.nstream = 1;
+    st.nattrib = 0;
+    int rot_hits = 0;
+    for (int pass = 0; pass < 10; pass++) {
+        for (int i = 0; i < 5; i++) {
+            st.stream[0][0] = (uint32_t)(16 + i * 4);
+            fast_draw.dyn_dirty |= VR_KEY_VLAYOUT;
+            Prog *hit = vr_prog_memo_lookup(0, 1, false);
+            if (hit) { CHECK(hit == &pr_rot[i]); rot_hits++; }
+            else vr_prog_memo_store(0, 1, false, &pr_rot[i]);
+        }
+    }
+    CHECK(rot_hits == 45);
+    // Same (np, vlid, flags, lean) with two different rt_kinds must coexist in the 4-way set without self-evicting.
+    NvnTexture rt_float = {.format = 0x0}, rt_uint = {.format = 0x27};
+    Prog pr_rt_f = {0}, pr_rt_u = {0};
+    st.rt.ncolor = 1;
+    st.rt.color[0] = &rt_float; rt_gen++;
+    vr_prog_memo_store(0, 1, false, &pr_rt_f);
+    st.rt.color[0] = &rt_uint; rt_gen++;
+    vr_prog_memo_store(0, 1, false, &pr_rt_u);
+    st.rt.color[0] = &rt_float; rt_gen++;
+    CHECK(vr_prog_memo_lookup(0, 1, false) == &pr_rt_f);
+    st.rt.color[0] = &rt_uint; rt_gen++;
+    CHECK(vr_prog_memo_lookup(0, 1, false) == &pr_rt_u);
 
     (void)stat_vr_vbuf_hits; (void)stat_vr_ftex_hits;
     (void)stat_vr_stage0_calls; (void)stat_vr_stage1_calls;

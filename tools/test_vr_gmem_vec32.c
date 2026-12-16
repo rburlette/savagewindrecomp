@@ -7,12 +7,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <shaderc/shaderc.h>
 
 #include "../runtime/nvn/maxwell/shader.h"
 
 static unsigned checks;
 #define CHECK(x) do { ++checks; if (!(x)) { \
     fprintf(stderr, "VR gmem_vec32 check failed line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+static void check_glsl_compiles(shaderc_compiler_t comp, const char *src, int stage, const char *label) {
+    shaderc_compile_options_t opt = shaderc_compile_options_initialize();
+    shaderc_compile_options_set_target_env(opt, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_3);
+    shaderc_compile_options_set_optimization_level(opt, shaderc_optimization_level_zero);
+    const shaderc_shader_kind kind = stage == STAGE_COMPUTE ? shaderc_compute_shader : shaderc_vertex_shader;
+    shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind, label, "main", opt);
+    shaderc_compile_options_release(opt);
+    const bool ok = shaderc_result_get_compilation_status(r) == shaderc_compilation_status_success &&
+                    shaderc_result_get_length(r) > 0;
+    if (!ok) {
+        fprintf(stderr, "GLSL compile failed (%s):\n%s\n%s\n", label, shaderc_result_get_error_message(r), src);
+    }
+    shaderc_result_release(r);
+    CHECK(ok);
+}
 
 static void append_insns(uint8_t *buf, size_t *pos, const uint64_t *insns, size_t n) {
     // Maxwell code: 0x80-byte header followed by 4-instruction packets (1 control word + 3 instructions).
@@ -132,6 +149,43 @@ int main(void) {
     CHECK(strstr(cs_off->msl, "buffer GMem { uint w[]; } gmem_;") != NULL);
     CHECK(strstr(cs_off->msl, "uint64_t ga =") != NULL);
     maxwell_free(cs_off);
+
+    // 5. Compile the full {v32=0,1} x {snap=0,1} x {read-only,read-write} x {vertex,compute} matrix through shaderc.
+    //    Read-only shaders must keep `readonly buffer GMem` and omit write helper `GST2` so GLSL compiles cleanly.
+    uint8_t rw_vs_code[1024];
+    memset(rw_vs_code, 0, sizeof rw_vs_code);
+    size_t rw_vpos = 0x80;
+    append_insns(rw_vs_code, &rw_vpos, insns, sizeof insns / sizeof insns[0]);
+    shaderc_compiler_t comp = shaderc_compiler_initialize();
+    CHECK(comp != NULL);
+    for (int v32 = 0; v32 < 2; v32++) {
+        for (int snap = 0; snap < 2; snap++) {
+            for (int rw = 0; rw < 2; rw++) {
+                for (int is_cs = 0; is_cs < 2; is_cs++) {
+                    maxwell_gmem_vec32 = v32 != 0;
+                    maxwell_gmem_snap = snap != 0;
+                    const uint8_t *prog = rw ? (is_cs ? code : rw_vs_code) : (is_cs ? vs_code + 0x80 : vs_code);
+                    const size_t psz = rw ? (is_cs ? pos : rw_vpos) : (is_cs ? vpos - 0x80 : vpos);
+                    const int stage = is_cs ? STAGE_COMPUTE : STAGE_VERTEX;
+                    ShaderInfo *si = maxwell_translate(prog, psz, stage, &key);
+                    CHECK(si != NULL && si->msl != NULL && si->uses_gmem && si->writes_gmem == (rw != 0));
+                    if (!rw) {
+                        CHECK(strstr(si->msl, "readonly buffer GMem") != NULL);
+                        CHECK(strstr(si->msl, "void GST2(") == NULL);
+                    } else {
+                        CHECK(strstr(si->msl, "readonly buffer GMem") == NULL);
+                        if (v32) CHECK(strstr(si->msl, "void GST2(") != NULL);
+                    }
+                    char label[64];
+                    snprintf(label, sizeof label, "v32_%d_snap_%d_%s_%s", v32, snap, rw ? "rw" : "ro",
+                             is_cs ? "comp" : "vert");
+                    check_glsl_compiles(comp, si->msl, stage, label);
+                    maxwell_free(si);
+                }
+            }
+        }
+    }
+    shaderc_compiler_release(comp);
 
     printf("test_vr_gmem_vec32: %u checks OK\n", checks);
     return 0;

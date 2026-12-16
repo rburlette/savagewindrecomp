@@ -80,7 +80,7 @@ static struct {
     VkPipelineLayout layout;
     uint64_t fpool_epoch;
     uint32_t gw_gen;
-    uint16_t used_streams;
+    uint16_t used_streams, static_vbuf_mask;
     uint16_t static_ubuf_mask[2];
     VrDynUboBindings dyn_bind[2];
     bool has_mdp, mvec_draw, mvec_masked, in_mvec_pass, short_quad, is_terrain_fb;
@@ -117,6 +117,7 @@ static inline void vr_emit_feedback_loop_barrier(VkCommandBuffer cb) {
 }
 
 static uint32_t vr_fast_sampler_gen;
+static bool vr_stage1_had_sdw_fix;
 static inline void vr_fast_bind_sets(VkCommandBuffer cb, uint8_t rebind_mask, const uint32_t *new_dyn) {
     const uint32_t n_vs_dyn = (uint32_t)__builtin_popcount(vr_fast_ext.dyn_bind[0].mask);
     if (OPT_ON(SET_BIND_ONE) && dc.ndyn0 == n_vs_dyn && dc.ndyn0 <= dc.ndyn && rebind_mask != 3u) {
@@ -142,7 +143,8 @@ static inline bool vr_fast_draw_try(CmdRec *r, bool indexed) {
         (vr_fast_ext.fbk_loop_mask && (ps.feedback & vr_fast_ext.fbk_loop_mask) != vr_fast_ext.fbk_loop_mask) ||
         vr_fast_ext.gw_gen != gw_gen || vr_fast_ext.fpool_epoch != fpool_cur()->epoch ||
         (fast_draw.ubuf0_dirty & vr_fast_ext.static_ubuf_mask[0]) != 0 ||
-        (fast_draw.ubuf1_dirty & vr_fast_ext.static_ubuf_mask[1]) != 0 ||
+        ((fast_draw.ubuf1_dirty & vr_fast_ext.static_ubuf_mask[1]) |
+         (fast_draw.vbuf_dirty & vr_fast_ext.static_vbuf_mask)) != 0 ||
         (oq_counting && oq_nrun < OQ_RUN && oq_on()) ||
         g_debug_frame || g_gpuprof_frame || profd || prof_enabled() ||
         vr_lens_is_polygon(vr_draw_layer_draw, r->x[3], r->x[2])) {
@@ -377,7 +379,9 @@ static inline void vr_fast_draw_arm(CmdRec *r, Prog *pr, const ShaderInfo *base_
     static int no_obj_fast = -1, nofbl = -1;
     if (no_obj_fast < 0) no_obj_fast = getenv("SAVAGEWIND_PC_VR_NO_OBJ_FAST") != NULL;
     if (nofbl < 0) nofbl = getenv("SAVAGEWIND_VK_FEEDBACK_COPY") != NULL;
-    if (!pc_vr_enabled() || !indexed || !native || lens_draw || special_disarm || rt_cap_kind ||
+    const bool sdw_disarm = vr_stage1_had_sdw_fix | (drw.sdw_fix.s > 1);
+    vr_stage1_had_sdw_fix = false;
+    if (!pc_vr_enabled() || !indexed || !native || lens_draw || (special_disarm | sdw_disarm) || rt_cap_kind ||
         (no_obj_fast && (mvec_draw || has_mdp || mvec_masked_draw || fbk.draw || count <= 6 ||
                          (pipe_used_streams & (1u << ZERO_BINDING)))) ||
         g_cur_fs_hash == UINT64_C(0x90b79e85a3d120e3) ||
@@ -476,18 +480,20 @@ static inline void vr_fast_draw_arm(CmdRec *r, Prog *pr, const ShaderInfo *base_
     vr_fast_ext.layout = pr->layout;
     vr_fast_ext.fpool_epoch = fpool_cur()->epoch;
     vr_fast_ext.gw_gen = gw_gen;
-    vr_fast_ext.used_streams = (uint16_t)(pipe_used_streams & 0xFFFFu);
     if (no_obj_fast) {
         vr_fast_ext.dyn_bind[0] = (VrDynUboBindings){0};
         vr_fast_ext.dyn_bind[1] = (VrDynUboBindings){0};
         vr_fast_ext.static_ubuf_mask[0] = 0x3FFFu;
         vr_fast_ext.static_ubuf_mask[1] = 0x3FFFu;
         vr_fast_ext.used_streams = 0;
+        vr_fast_ext.static_vbuf_mask = (uint16_t)(pipe_used_streams & 0xFFFFu);
     } else {
         vr_fast_ext.dyn_bind[0] = vr_last_dyn_ubo[0];
         vr_fast_ext.dyn_bind[1] = vr_last_dyn_ubo[1];
         vr_fast_ext.static_ubuf_mask[0] = (uint16_t)(bound_ubufs0 & ~vr_last_dyn_ubo[0].mask);
         vr_fast_ext.static_ubuf_mask[1] = (uint16_t)(bound_ubufs1 & ~vr_last_dyn_ubo[1].mask);
+        vr_fast_ext.used_streams = (uint16_t)(pipe_used_streams & 0xFFFFu);
+        vr_fast_ext.static_vbuf_mask = 0;
     }
     vr_fast_ext.has_mdp = has_mdp;
     vr_fast_ext.mvec_draw = mvec_draw;
@@ -743,7 +749,7 @@ static uint8_t vr_prog_memo_rr[VR_KEY_MEMO_SETS];
 static inline unsigned vr_prog_memo_set(const NvnProgram *np, uint8_t vlid, uint8_t flags) {
     const uint64_t h = ((np->stages[0].code_addr >> 8) * 0x9E3779B97F4A7C15ULL) ^
                        ((np->stages[1].code_addr >> 7) * 0xBF58476D1CE4E5B9ULL) ^
-                       ((uint64_t)vlid << 8) ^ flags;
+                       ((uint64_t)vlid * 0x94D049BB133111EBULL) ^ flags;
     return (unsigned)((h ^ (h >> 29)) & (VR_KEY_MEMO_SETS - 1));
 }
 
@@ -779,7 +785,7 @@ static inline void vr_prog_memo_store(uint32_t origin, uint32_t dmode, bool poin
     for (int w = 0; w < VR_KEY_MEMO_WAYS; w++) {
         const VrProgMemoEnt *e = &vr_prog_memo[set][w];
         if (!e->pr || e->intern_epoch != ep ||
-            (e->np == np && e->vlayout_id == vlid && e->flags == flags && e->lean == lean)) {
+            (e->np == np && e->vlayout_id == vlid && e->flags == flags && e->lean == lean && e->rt_kinds == rtk)) {
             victim = w;
             break;
         }
@@ -1312,6 +1318,7 @@ static inline VkDescriptorSet vr_stage1_set(Prog *p, VkDescriptorSetLayout layou
     static int off = -1, no_obj = -1;
     if (off < 0) off = getenv("SAVAGEWIND_VK_NO_SET_CACHE") != NULL || getenv("SAVAGEWIND_PC_VR_NO_STAGE_CACHE") != NULL;
     if (no_obj < 0) no_obj = getenv("SAVAGEWIND_PC_VR_NO_OBJ_FAST") != NULL;
+    vr_stage1_had_sdw_fix = drw.sdw_fix.s > 1;
     if (!pc_vr_enabled() || off || !p->reuse_stage[1] || si->uses_gmem || si->writes_gmem ||
         si->ntex < 0 || si->ntex > VR_STAGE1_MAX_TEX || !pre_ii || !rscale_row0 || !tint || !st.program ||
         drw.sdw_fix.s > 1 || drw.up_fix.sx > 0 || drw.fxaa_off || vr_draw_rune_test || fbk.n) {
@@ -1421,6 +1428,7 @@ static inline void vr_exec_fast_reset(void) {
     fast_draw.ubuf0_dirty = 0;
     fast_draw.ubuf1_dirty = 0;
     fast_draw.vbuf_dirty = 0;
+    vr_stage1_had_sdw_fix = false;
     memset(&vr_fast_ext, 0, sizeof vr_fast_ext);
     memset(vr_last_dyn_ubo, 0, sizeof vr_last_dyn_ubo);
     memset(&vr_dyn_track, 0, sizeof vr_dyn_track);

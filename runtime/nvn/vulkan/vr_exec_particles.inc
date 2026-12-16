@@ -157,6 +157,7 @@ static void vr_particle_cs_make(CsBuild *c) {
     const uint64_t mlk = mvk_modules_lock(bm, VK_NULL_HANDLE);
     const VkResult r = vk_create_compute_pipelines(g_vk.pcache, 1, &ci, &pipe);
     mvk_modules_unlock(mlk);
+    vkDestroyShaderModule(g_vk.dev, bm, NULL);
     if (r == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
         cache_feedback(&fb);
         c->vr_batch_pipe = pipe;
@@ -356,17 +357,18 @@ static bool vr_particle_sbuf_bounds_ok(const ShaderInfo *si, const Range s[16], 
     return true;
 }
 
-// Verifies every uniform buffer referenced by the shader (cb0 rows 33..47) was snapshotted into read-only GSnap
+// Verifies every uniform buffer referenced by the shader (cb0 rows 33..48) was snapshotted into read-only GSnap
 // so no batched job can read live GPU-written memory aliased by another job's storage buffers.
 static bool vr_particle_ubufs_snapped_ok(const ShaderInfo *si) {
     if (!si || !gsnap_cs.bi.buffer || !gsnap_cs.bi.range) return false;
-    const uint32_t read = (si->cbuf_rows_all & 1u) ? 0x7fffu
-        : (uint32_t)(si->cbuf_rows[0][0] >> 0x21) & 0x7fffu;
+    const uint32_t read = (si->cbuf_rows_all & 1u) ? 0xffffu
+        : (uint32_t)(si->cbuf_rows[0][0] >> 0x21) & 0xffffu;
     if (!read) return false;
     bool any = false;
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 16; i++) {
         if (!(read & (1u << i))) continue;
-        if (!st.ubuf[5][i].addr || !st.ubuf[5][i].size) continue;
+        if (!st.ubuf[5][i].addr) continue;
+        if (!st.ubuf[5][i].size) return false;
         if (!gsnap_cs.addr[i]) return false;
         any = true;
     }
@@ -441,18 +443,24 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
         return false;
     }
 
+    const uint64_t max_gsnap = g_vk.props.limits.maxStorageBufferRange < GSNAP_CS_SPAN
+        ? g_vk.props.limits.maxStorageBufferRange : (uint64_t)GSNAP_CS_SPAN;
+
     if (vr_pbatch.n > 0) {
-        const bool same_buf = gsnap_cs.bi.buffer == vr_pbatch.gsnap_buf &&
-                              gsnap_cs.bi.offset >= vr_pbatch.gsnap_base &&
-                              ((gsnap_cs.bi.offset - vr_pbatch.gsnap_base) & 15u) == 0 &&
-                              (gsnap_cs.bi.offset + gsnap_cs.bi.range) - vr_pbatch.gsnap_base <=
-                                  g_vk.props.limits.maxStorageBufferRange;
-        bool addr_ok = same_buf;
+        bool addr_ok = gsnap_cs.bi.buffer == vr_pbatch.gsnap_buf &&
+                       gsnap_cs.bi.offset >= vr_pbatch.gsnap_base &&
+                       ((gsnap_cs.bi.offset - vr_pbatch.gsnap_base) & 15u) == 0;
         if (addr_ok) {
             const uint64_t delta = gsnap_cs.bi.offset - vr_pbatch.gsnap_base;
+            const uint64_t cur_span = vr_pbatch.gsnap_end - vr_pbatch.gsnap_base;
+            const uint64_t new_span = (delta <= max_gsnap && gsnap_cs.bi.range <= max_gsnap - delta)
+                ? (delta + gsnap_cs.bi.range) : UINT64_MAX;
+            const uint64_t batch_span = new_span > cur_span ? new_span : cur_span;
+            addr_ok = batch_span <= max_gsnap;
             for (int i = 0; i < 16 && addr_ok; i++)
                 if (gsnap_cs.addr[i])
-                    addr_ok = (gsnap_cs.addr[i] + delta) >= HEAP_BASE &&
+                    addr_ok = gsnap_cs.addr[i] <= UINT64_MAX - delta &&
+                              (gsnap_cs.addr[i] + delta) >= HEAP_BASE &&
                               ((gsnap_cs.addr[i] + delta) - HEAP_BASE) < (1ull << 34);
         }
         if (!addr_ok) {
@@ -462,7 +470,7 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     }
 
     if (vr_pbatch.n == 0) {
-        if (gsnap_cs.bi.range > g_vk.props.limits.maxStorageBufferRange) return false;
+        if (gsnap_cs.bi.range > max_gsnap) return false;
         for (int i = 0; i < 16; i++)
             if (gsnap_cs.addr[i] &&
                 (gsnap_cs.addr[i] < HEAP_BASE || (gsnap_cs.addr[i] - HEAP_BASE) >= (1ull << 34)))
@@ -529,12 +537,14 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     drv[0x204 / 4] = 1;
     drv[0x208 / 4] = 1;
     const uint64_t delta = gsnap_cs.bi.offset - vr_pbatch.gsnap_base;
-    for (int i = 0; i < 15; i++) {
+    for (int i = 0; i < 16; i++) {
         uint32_t *u = &drv[(0x210 + 16 * i) / 4];
         const uint64_t ua = gsnap_cs.addr[i] ? (gsnap_cs.addr[i] + delta) : st.ubuf[5][i].addr;
         u[0] = (uint32_t)ua;
         u[1] = (uint32_t)(ua >> 32);
         u[2] = (uint32_t)st.ubuf[5][i].size;
+    }
+    for (int i = 0; i < 15; i++) {
         uint32_t *e = &drv[(0x310 + 16 * i) / 4];
         e[0] = (uint32_t)st.sbuf[5][i].addr;
         e[1] = (uint32_t)(st.sbuf[5][i].addr >> 32);
@@ -547,7 +557,8 @@ static bool vr_particle_batch_try(CsProg *cp, uint32_t gx, uint32_t gy, uint32_t
     if (lo < vr_pbatch.sbuf_min_lo) vr_pbatch.sbuf_min_lo = lo;
     if (hi > vr_pbatch.sbuf_max_hi) vr_pbatch.sbuf_max_hi = hi;
     vr_pbatch.total_gx += gx;
-    vr_pbatch.gsnap_end = gsnap_cs.bi.offset + gsnap_cs.bi.range;
+    const VkDeviceSize job_end = gsnap_cs.bi.offset + gsnap_cs.bi.range;
+    if (job_end > vr_pbatch.gsnap_end) vr_pbatch.gsnap_end = job_end;
     vr_pbatch.n = idx + 1;
     stat_dispatches++;
     barr.chunk_draws++;

@@ -333,7 +333,11 @@ static void test_ham_visible_and_post(void) {
         const VrLensVertex base = vr_lens_vertex(vis_xy[2 * i], vis_xy[2 * i + 1], fov);
         const float exp_u = center_v.texture[0] + (base.texture[0] - center_v.texture[0]) * VR_LENS_HAM_PAD_SCALE;
         const float exp_v = center_v.texture[1] + (base.texture[1] - center_v.texture[1]) * VR_LENS_HAM_PAD_SCALE;
-        CHECK(near(pv[i].texture[0], exp_u) && near(pv[i].texture[1], exp_v));
+        bool matched = false;
+        for (unsigned j = 0; j < 4; ++j) {
+            if (near(pv[j].texture[0], exp_u) && near(pv[j].texture[1], exp_v)) { matched = true; break; }
+        }
+        CHECK(matched);
         CHECK(near(pv[i].position[0], pv[i].texture[0] - 0.5f));
         CHECK(near(pv[i].position[1], 0.5f - pv[i].texture[1]));
         CHECK(pv[i].constants[3] == 1.0f);
@@ -473,12 +477,82 @@ static void test_mwt_and_outer_hull_fan(void) {
     areas[0][0] = NULL;
 }
 
+static void test_concave_and_fallback_masks(void) {
+    // 1. Concave 4-triangle L-shape (bottom-right quarter cut away below v=0.25): scaling the raw mesh about its
+    //    centroid shrinks the right arm inward, whereas the convex hull strictly encloses every original vertex.
+    const float fov[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+    const VrEyeTag tag = vr_eye_tag_make(13, 0);
+    stereo_frame = (VrStereoFrame){0};
+    atomic_store(&stereo_frame.serial, 13);
+    atomic_store(&stereo_frame.ready_eyes, 3);
+    memcpy(stereo_frame.eyes[0].fov_tangents, fov, sizeof fov);
+    stereo_known = true;
+    static const float l_xy[] = {-1, 1, 1, 1, 1, 0.5f, 0.5f, 0.5f, 0.5f, -1, -1, -1};
+    static const uint32_t l_idx[] = {0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 5, 4};
+    static const XrMaskArea l_vis = {6, 12, l_xy, l_idx};
+    areas[0][0] = &l_vis;
+    areas[1][0] = NULL;
+
+    VrLensDraw padded, post;
+    CHECK(vr_lens_visible_draw(tag, true, &padded));
+    CHECK(vr_lens_post_draw(0, fov, &post));
+    const uint32_t nv = (uint32_t)(padded.vertex_size / sizeof(VrLensVertex));
+    CHECK(nv >= 3u && nv <= VR_LENS_OUTER_MAX_VERTS);
+    CHECK(post.vertex_size == nv * sizeof(VrLensPostVertex) && post.index_count == padded.index_count);
+    const VrLensVertex *pv = (const VrLensVertex *)(uintptr_t)padded.vertex_address;
+    const VrLensPostVertex *postv = (const VrLensPostVertex *)(uintptr_t)post.vertex_address;
+    for (uint32_t k = 0; k < 6u; ++k) {
+        const VrLensVertex orig = vr_lens_vertex(l_xy[2 * k], l_xy[2 * k + 1], fov);
+        const double pt[2] = {orig.position[0], orig.position[1]};
+        const double post_pt[2] = {orig.texture[0] * 2.0 - 1.0, 1.0 - orig.texture[1] * 2.0};
+        for (uint32_t e = 0; e < nv; ++e) {
+            const uint32_t e2 = (e + 1u) % nv;
+            const double a[2] = {pv[e].position[0], pv[e].position[1]};
+            const double b[2] = {pv[e2].position[0], pv[e2].position[1]};
+            CHECK(mask_cross2(a, b, pt) > 0.0);
+            const double pa[2] = {postv[e].ndc[0], -postv[e].ndc[1]};
+            const double pb[2] = {postv[e2].ndc[0], -postv[e2].ndc[1]};
+            CHECK(mask_cross2(pa, pb, post_pt) > 0.0);
+        }
+    }
+
+    // 2. Mesh exceeding VR_LENS_MAX_HULL_IN unique vertices falls back conservatively to the full-screen quad.
+    static float big_xy[260 * 2];
+    static uint32_t big_idx[258 * 3];
+    big_xy[0] = 0.0f; big_xy[1] = 0.0f;
+    for (uint32_t i = 1; i < 260u; ++i) {
+        const double ang = (double)(i - 1u) * (6.283185307179586 / 259.0);
+        big_xy[2 * i] = (float)(0.8 * cos(ang));
+        big_xy[2 * i + 1] = (float)(0.8 * sin(ang));
+    }
+    for (uint32_t i = 0; i < 258u; ++i) {
+        big_idx[3 * i + 0] = 0u;
+        big_idx[3 * i + 1] = i + 1u;
+        big_idx[3 * i + 2] = i + 2u;
+    }
+    static const XrMaskArea big_vis = {260u, 258u * 3u, big_xy, big_idx};
+    areas[0][0] = &big_vis;
+    VrLensDraw fb_pad, fb_post;
+    CHECK(vr_lens_visible_draw(tag, true, &fb_pad));
+    CHECK(vr_lens_post_draw(0, fov, &fb_post));
+    CHECK(fb_pad.vertex_size == 4u * sizeof(VrLensVertex) && fb_pad.index_count == 6u);
+    CHECK(fb_post.vertex_size == 4u * sizeof(VrLensPostVertex) && fb_post.index_count == 6u);
+    const VrLensVertex *fv = (const VrLensVertex *)(uintptr_t)fb_pad.vertex_address;
+    CHECK(near(fv[0].texture[0], 0.0f) && near(fv[0].texture[1], 0.0f));
+    CHECK(near(fv[3].texture[0], 1.0f) && near(fv[3].texture[1], 1.0f));
+    const VrLensPostVertex *fpv = (const VrLensPostVertex *)(uintptr_t)fb_post.vertex_address;
+    CHECK(near(fpv[0].ndc[0], -1.0f) && near(fpv[0].ndc[1], -1.0f));
+    CHECK(near(fpv[3].ndc[0], 1.0f) && near(fpv[3].ndc[1], 1.0f));
+    areas[0][0] = NULL;
+}
+
 int main(void) {
     test_vertex();
     test_draw();
     test_hidden_overlap_filter();
     test_ham_visible_and_post();
     test_mwt_and_outer_hull_fan();
+    test_concave_and_fallback_masks();
     printf("vr_lens_mask fixture: %u checks, %u failures\n", checks, failures);
     return failures ? 1 : 0;
 }
